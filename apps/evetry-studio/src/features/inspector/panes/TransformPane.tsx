@@ -29,7 +29,7 @@ import { PreviewGridCard } from "@/components/ui/preview-card";
 import { SelectRow } from "@/components/ui/select";
 import { SwitchRow } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
-import type { LayerSummary, StudioState } from "@/lib/rona-types";
+import { SCRIPT_MASK, type LayerSummary, type ScriptControlMask, type StudioState } from "@/lib/rona-types";
 
 const ANCHOR_GRID: Array<[number, number, string]> = [
   [0, 0, "Top Left"],
@@ -201,6 +201,7 @@ function TransformNumberRow({
   onPrevKf,
   onToggleKf,
   onNextKf,
+  scriptState = null,
 }: {
   label: string;
   hideLabel?: boolean;
@@ -219,7 +220,14 @@ function TransformNumberRow({
   onPrevKf?: () => void;
   onToggleKf?: () => void;
   onNextKf?: () => void;
+  scriptState?: "locked" | "relative" | null;
 }) {
+  const scriptTooltip =
+    scriptState === "locked"
+      ? "Overwritten by live script"
+      : scriptState === "relative"
+        ? "Animated by live script (relative)"
+        : null;
   return (
     <div
       className={
@@ -229,12 +237,31 @@ function TransformNumberRow({
       }
     >
       {!hideLabel && (
-        <span className="min-w-0 flex-1 truncate text-[12px] font-normal text-[#a1a1aa]">
-          {label}
+        <span
+          className={
+            scriptState
+              ? "flex min-w-0 flex-1 items-center gap-1.5 truncate text-[12px] font-normal text-[#f59e0b]"
+              : "min-w-0 flex-1 truncate text-[12px] font-normal text-[#a1a1aa]"
+          }
+          title={scriptTooltip ?? undefined}
+        >
+          {scriptState && (
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]" />
+          )}
+          <span className="truncate">{label}</span>
         </span>
       )}
       <div className="flex shrink-0 items-center gap-1">
-        <div className="flex h-[26px] w-[96px] items-center overflow-hidden rounded-[6px] border border-[#26262e] bg-[#141418] transition-colors focus-within:border-[#3f3f4a] hover:border-[#32323b]">
+        <div
+          className={
+            scriptState === "locked"
+              ? "flex h-[26px] w-[96px] items-center overflow-hidden rounded-[6px] border border-[#f59e0b]/45 bg-[#141418] transition-colors focus-within:border-[#f59e0b] hover:border-[#f59e0b]/70"
+              : scriptState === "relative"
+                ? "flex h-[26px] w-[96px] items-center overflow-hidden rounded-[6px] border border-[#f59e0b]/30 bg-[#141418] transition-colors focus-within:border-[#f59e0b]/70 hover:border-[#f59e0b]/50"
+                : "flex h-[26px] w-[96px] items-center overflow-hidden rounded-[6px] border border-[#26262e] bg-[#141418] transition-colors focus-within:border-[#3f3f4a] hover:border-[#32323b]"
+          }
+          title={scriptTooltip ?? undefined}
+        >
           <div className="min-w-0 flex-1">
             <DragNumberInput
               value={value}
@@ -589,6 +616,17 @@ export function TransformPane({
         </PanelGroup>
 
         {/* Position & Size */}
+        {(() => {
+          const sm: ScriptControlMask | undefined = state.script_controlled_nodes?.[layer.id];
+          const bitState = (bit: number): "locked" | "relative" | null => {
+            if (!sm) return null;
+            if ((sm.overwrite & bit) !== 0) return "locked";
+            if ((sm.relative & bit) !== 0) return "relative";
+            return null;
+          };
+          const wState = bitState(SCRIPT_MASK.WIDTH);
+          const hState = bitState(SCRIPT_MASK.HEIGHT);
+          return (
         <PanelSection title="Position & Size" defaultOpen>
           <TransformNumberRow
             label="X"
@@ -596,6 +634,7 @@ export function TransformPane({
             step={1}
             unit="px"
             onChange={(v) => onPatchNode(layer.id, { x: v })}
+            scriptState={bitState(SCRIPT_MASK.POS_X)}
             {...propKfProps("frame.x", layer.x)}
           />
           <TransformNumberRow
@@ -604,13 +643,18 @@ export function TransformPane({
             step={1}
             unit="px"
             onChange={(v) => onPatchNode(layer.id, { y: v })}
+            scriptState={bitState(SCRIPT_MASK.POS_Y)}
             {...propKfProps("frame.y", layer.y)}
           />
           <div className="flex items-stretch justify-between gap-1.5">
             <div className="flex min-w-0 flex-1 items-center justify-between gap-1">
               <div className="flex flex-col justify-between self-stretch py-1.5">
-                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">W</span>
-                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">H</span>
+                <span className={wState ? "flex items-center gap-1.5 text-[12px] font-normal leading-none text-[#f59e0b]" : "text-[12px] font-normal leading-none text-[#a1a1aa]"}>
+                  {wState && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]" />}W
+                </span>
+                <span className={hState ? "flex items-center gap-1.5 text-[12px] font-normal leading-none text-[#f59e0b]" : "text-[12px] font-normal leading-none text-[#a1a1aa]"}>
+                  {hState && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]" />}H
+                </span>
               </div>
               <div className="flex flex-col items-center justify-center">
                 <div
@@ -652,6 +696,7 @@ export function TransformPane({
                 step={1}
                 unit="px"
                 onChange={handleWidthChange}
+                scriptState={wState}
                 {...propKfProps("frame.width", layer.w)}
               />
               <TransformNumberRow
@@ -663,13 +708,29 @@ export function TransformPane({
                 step={1}
                 unit="px"
                 onChange={handleHeightChange}
+                scriptState={hState}
                 {...propKfProps("frame.height", layer.h)}
               />
             </div>
           </div>
         </PanelSection>
+          );
+        })()}
 
         {/* Transform */}
+        {(() => {
+          const sm: ScriptControlMask | undefined = state.script_controlled_nodes?.[layer.id];
+          const bitState = (bit: number): "locked" | "relative" | null => {
+            if (!sm) return null;
+            if ((sm.overwrite & bit) !== 0) return "locked";
+            if ((sm.relative & bit) !== 0) return "relative";
+            return null;
+          };
+          const sxState = bitState(SCRIPT_MASK.SCALE_X);
+          const syState = bitState(SCRIPT_MASK.SCALE_Y);
+          const rotState = bitState(SCRIPT_MASK.ROTATION);
+          const skewState = bitState(SCRIPT_MASK.SKEW);
+          return (
         <PanelSection
           title="Transform"
           defaultOpen
@@ -698,8 +759,12 @@ export function TransformPane({
           <div className="flex items-stretch justify-between gap-1.5">
             <div className="flex min-w-0 flex-1 items-center justify-between gap-1">
               <div className="flex flex-col justify-between self-stretch py-1.5">
-                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">Scale X</span>
-                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">Scale Y</span>
+                <span className={sxState ? "flex items-center gap-1.5 text-[12px] font-normal leading-none text-[#f59e0b]" : "text-[12px] font-normal leading-none text-[#a1a1aa]"}>
+                  {sxState && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]" />}Scale X
+                </span>
+                <span className={syState ? "flex items-center gap-1.5 text-[12px] font-normal leading-none text-[#f59e0b]" : "text-[12px] font-normal leading-none text-[#a1a1aa]"}>
+                  {syState && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]" />}Scale Y
+                </span>
               </div>
               <div className="flex flex-col items-center justify-center">
                 <div
@@ -741,6 +806,7 @@ export function TransformPane({
                 step={1}
                 unit="%"
                 onChange={handleScaleXChange}
+                scriptState={sxState}
                 {...propKfProps("transform.scale.x", scaleX)}
               />
               <TransformNumberRow
@@ -752,6 +818,7 @@ export function TransformPane({
                 step={1}
                 unit="%"
                 onChange={handleScaleYChange}
+                scriptState={syState}
                 {...propKfProps("transform.scale.y", scaleY)}
               />
             </div>
@@ -763,6 +830,7 @@ export function TransformPane({
             decimals={1}
             unit="°"
             onChange={(v) => onPatchNode(layer.id, { rotation: v })}
+            scriptState={rotState}
             {...propKfProps("transform.rotation", layer.rotation)}
           />
           <TransformNumberRow
@@ -774,6 +842,7 @@ export function TransformPane({
             decimals={1}
             unit="°"
             onChange={(v) => onPatchNode(layer.id, { skew_x: v })}
+            scriptState={skewState}
             {...propKfProps("transform.skew.x", skewX)}
           />
           <TransformNumberRow
@@ -785,6 +854,7 @@ export function TransformPane({
             decimals={1}
             unit="°"
             onChange={(v) => onPatchNode(layer.id, { skew_y: v })}
+            scriptState={skewState}
             {...propKfProps("transform.skew.y", skewY)}
           />
           <div className="space-y-1.5 pt-0.5">
@@ -819,6 +889,8 @@ export function TransformPane({
             </div>
           </div>
         </PanelSection>
+          );
+        })()}
 
         {/* Anchor (compact 9-point grid) */}
         <PanelSection

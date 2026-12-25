@@ -212,6 +212,7 @@ fn stateless_script_runtime_and_jsonrpc_dispatch_work() {
                 overrides,
                 logs: vec!["ran mock".to_string()],
                 mutations_applied: 1,
+                controlled_nodes: Default::default(),
             })
         }
     }

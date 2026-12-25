@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::primitives::Vec2;
 use crate::scene::{Scene, Timing};
-use crate::script_runtime::{ScriptAssetInfo, ScriptEvalContext, ScriptRuntime};
+use crate::script_runtime::{ScriptAssetInfo, ScriptControlMask, ScriptEvalContext, ScriptRuntime};
 
 use eval::{collect_hidden_mask_ids, eval_node, has_any_script, run_scripts_recursive, ParentCtx};
 use matrix::Mat2D;
@@ -216,6 +216,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
     }
 
     // Jika ada skrip aktif & ScriptRuntime disuntikkan, jalankan pada salinan kerja Scene.
+    let mut script_controlled_nodes: HashMap<Uuid, ScriptControlMask> = HashMap::new();
     let owned_scene;
     let active_scene = if let Some(runtime) = ctx.script_runtime {
         if has_any_script(&scene.root) {
@@ -231,7 +232,13 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
                 current_node_id: None,
                 local_time: time,
             };
-            run_scripts_recursive(&mut working, runtime, &sctx, &mut merged_inputs);
+            run_scripts_recursive(
+                &mut working,
+                runtime,
+                &sctx,
+                &mut merged_inputs,
+                &mut script_controlled_nodes,
+            );
             owned_scene = working;
             &owned_scene
         } else {
@@ -300,6 +307,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
         height: active_scene.height,
         items,
         audio_items,
+        script_controlled_nodes,
     }
 }
 

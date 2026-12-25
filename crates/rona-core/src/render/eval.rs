@@ -9,7 +9,7 @@ use crate::anim::{eval_speed_at, integrate_speed_curve, prop, EvalAnimation};
 use crate::content::{Content, ShapeGeometry};
 use crate::primitives::Vec2;
 use crate::scene::{Node, Scene};
-use crate::script_runtime::{ScriptEvalContext, ScriptRuntime};
+use crate::script_runtime::{ScriptControlMask, ScriptEvalContext, ScriptRuntime};
 use crate::style::{BlendMode, MaskCombineMode, MaskKind, Paint};
 
 use super::geometry::Rect2D;
@@ -53,6 +53,7 @@ pub(super) fn run_scripts_recursive(
     runtime: &dyn ScriptRuntime,
     ctx: &ScriptEvalContext,
     merged_inputs: &mut HashMap<String, Value>,
+    controlled_nodes: &mut HashMap<Uuid, ScriptControlMask>,
 ) {
     // 1. Jalankan Scene Script (root.script) terlebih dahulu.
     if let Some(root_src) = scene.root.script.clone() {
@@ -64,6 +65,11 @@ pub(super) fn run_scripts_recursive(
             if let Ok(out) = runtime.run_eval(&root_src, scene, &root_ctx) {
                 for (k, v) in out.overrides {
                     merged_inputs.insert(k, v);
+                }
+                for (id, mask) in out.controlled_nodes {
+                    let entry = controlled_nodes.entry(id).or_default();
+                    entry.overwrite |= mask.overwrite;
+                    entry.relative |= mask.relative;
                 }
             }
             for def in &scene.inputs {
@@ -90,6 +96,11 @@ pub(super) fn run_scripts_recursive(
         if let Ok(out) = runtime.run_eval(&src, scene, &node_ctx) {
             for (k, v) in out.overrides {
                 merged_inputs.insert(k, v);
+            }
+            for (id, mask) in out.controlled_nodes {
+                let entry = controlled_nodes.entry(id).or_default();
+                entry.overwrite |= mask.overwrite;
+                entry.relative |= mask.relative;
             }
         }
         for def in &scene.inputs {

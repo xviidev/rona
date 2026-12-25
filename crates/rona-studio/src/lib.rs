@@ -338,13 +338,15 @@ impl StudioCore {
     pub fn snapshot_with_meta(&mut self, meta: StudioSnapshotMeta) -> Value {
         let overlay = self.session.overlay();
         let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
-        let eval_sizes: std::collections::HashMap<Uuid, (f32, f32)> = self
-            .session
-            .evaluate()
-            .items
-            .iter()
-            .map(|it| (it.node_id, (it.local_bounds.width(), it.local_bounds.height())))
-            .collect();
+        let (eval_sizes, script_controlled_nodes) = {
+            let plan = self.session.evaluate();
+            let sizes: std::collections::HashMap<Uuid, (f32, f32)> = plan
+                .items
+                .iter()
+                .map(|it| (it.node_id, (it.local_bounds.width(), it.local_bounds.height())))
+                .collect();
+            (sizes, plan.script_controlled_nodes.clone())
+        };
         let layers: Vec<Value> = self
             .session
             .scene
@@ -547,6 +549,7 @@ impl StudioCore {
             "recent_projects": meta.recent_projects,
             "needs_render": self.session.needs_render(),
             "selected": self.session.gizmo.selected,
+            "script_controlled_nodes": script_controlled_nodes,
             "overlay": overlay,
             "layers": layers,
             "media_count": media_count,

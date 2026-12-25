@@ -52,6 +52,7 @@ pub struct GizmoStyle {
     pub marquee_fill_rgba: [u8; 4],
     pub marquee_stroke_rgba: [u8; 4],
     pub erase_accent_rgba: [u8; 4],
+    pub script_accent_rgba: [u8; 4],
 }
 
 impl Default for GizmoStyle {
@@ -79,6 +80,7 @@ impl Default for GizmoStyle {
             marquee_fill_rgba: [255, 255, 255, 20],
             marquee_stroke_rgba: [250, 250, 250, 192],
             erase_accent_rgba: [248, 113, 113, 242],
+            script_accent_rgba: [245, 158, 11, 255],
         }
     }
 }
@@ -154,18 +156,28 @@ pub fn extract_sdf_gizmo_handles(
         }
         let cx = viewport_origin[0] + h.screen_pos.x * d;
         let cy = viewport_origin[1] + h.screen_pos.y * d;
+        let handle_fill = if h.script_controlled {
+            style.script_accent_rgba
+        } else {
+            style.handle_fill_rgba
+        };
+        let rotate_stroke = if h.script_controlled {
+            style.script_accent_rgba
+        } else {
+            style.rotate_stroke_rgba
+        };
         let item = match h.kind {
             GizmoHandleKind::Pivot => rona_render::GizmoHandleGpu {
                 geom: [cx, cy, 0.0, 3.0],
                 size: [5.0 * d, 1.8 * d, 0.0, 1.5 * d],
-                fill: to_f(style.handle_fill_rgba),
+                fill: to_f(handle_fill),
                 stroke: [0.0; 4],
             },
             GizmoHandleKind::Rotate => rona_render::GizmoHandleGpu {
                 geom: [cx, cy, 0.0, 2.0],
                 size: [12.0 * d, 12.0 * d, 12.0 * d, 1.15 * d],
                 fill: to_f(style.rotate_fill_rgba),
-                stroke: to_f(style.rotate_stroke_rgba),
+                stroke: to_f(rotate_stroke),
             },
             GizmoHandleKind::North
             | GizmoHandleKind::South
@@ -186,7 +198,7 @@ pub fn extract_sdf_gizmo_handles(
                 rona_render::GizmoHandleGpu {
                     geom: [cx, cy, sel_rot_rad, 1.0],
                     size: [hw, hh, rr, 1.0 * d],
-                    fill: to_f(style.handle_fill_rgba),
+                    fill: to_f(handle_fill),
                     stroke: to_f(style.handle_stroke_rgba),
                 }
             }
@@ -196,19 +208,19 @@ pub fn extract_sdf_gizmo_handles(
                     HandleShape::Circle => rona_render::GizmoHandleGpu {
                         geom: [cx, cy, 0.0, 0.0],
                         size: [r, r, r, 1.0 * d],
-                        fill: to_f(style.handle_fill_rgba),
+                        fill: to_f(handle_fill),
                         stroke: to_f(style.handle_stroke_rgba),
                     },
                     HandleShape::Square => rona_render::GizmoHandleGpu {
                         geom: [cx, cy, sel_rot_rad, 4.0],
                         size: [r, r, 0.0, 1.0 * d],
-                        fill: to_f(style.handle_fill_rgba),
+                        fill: to_f(handle_fill),
                         stroke: to_f(style.handle_stroke_rgba),
                     },
                     HandleShape::RoundedSquare => rona_render::GizmoHandleGpu {
                         geom: [cx, cy, sel_rot_rad, 5.0],
                         size: [r, r, 2.0 * d, 1.0 * d],
-                        fill: to_f(style.handle_fill_rgba),
+                        fill: to_f(handle_fill),
                         stroke: to_f(style.handle_stroke_rgba),
                     },
                 }
@@ -407,6 +419,11 @@ pub fn build_overlay_vello_scene_ex(
     if let Some(sb) = &overlay.selection_box {
         let p = box_path(sb);
         let halo_w = (style.selection_stroke_width * 2.0) as f64;
+        let box_col = if sb.script_controlled {
+            rgba(style.script_accent_rgba)
+        } else {
+            rgba(style.selection_box_rgba)
+        };
         scene.stroke(
             &Stroke::new(halo_w),
             xf,
@@ -417,7 +434,7 @@ pub fn build_overlay_vello_scene_ex(
         scene.stroke(
             &Stroke::new(style.selection_stroke_width as f64),
             xf,
-            rgba(style.selection_box_rgba),
+            box_col,
             None,
             &p,
         );
@@ -430,27 +447,41 @@ pub fn build_overlay_vello_scene_ex(
         let hy = h.screen_pos.y as f64;
         let sh_xf = xf * Affine::translate((hx, hy + 1.0));
         let local_xf = xf * Affine::translate((hx, hy));
+        let h_fill = if h.script_controlled {
+            rgba(style.script_accent_rgba)
+        } else {
+            rgba(style.handle_fill_rgba)
+        };
 
         match h.kind {
             GizmoHandleKind::Pivot => {
                 let outer = Circle::new((0.0, 0.0), 5.0);
                 let inner = Circle::new((0.0, 0.0), 1.8);
                 scene.stroke(&Stroke::new(2.5), sh_xf, rgba(style.handle_shadow_rgba), None, &outer);
-                scene.stroke(&Stroke::new(1.5), local_xf, rgba(style.handle_fill_rgba), None, &outer);
-                scene.fill(Fill::NonZero, local_xf, rgba(style.handle_fill_rgba), None, &inner);
+                scene.stroke(&Stroke::new(1.5), local_xf, h_fill, None, &outer);
+                scene.fill(Fill::NonZero, local_xf, h_fill, None, &inner);
             }
             GizmoHandleKind::Rotate => {
                 let disc = Circle::new((0.0, 0.0), 12.0);
+                let rot_stroke = if h.script_controlled {
+                    rgba(style.script_accent_rgba)
+                } else {
+                    rgba(style.rotate_stroke_rgba)
+                };
                 if style.rotate_fill_rgba[3] > 0 {
                     scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
                     scene.fill(Fill::NonZero, local_xf, rgba(style.rotate_fill_rgba), None, &disc);
                 } else {
                     scene.stroke(&Stroke::new(2.0), sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
                 }
-                scene.stroke(&Stroke::new(1.0), local_xf, rgba(style.rotate_stroke_rgba), None, &disc);
+                scene.stroke(&Stroke::new(1.0), local_xf, rot_stroke, None, &disc);
 
                 let icon_st = Stroke::new(1.4).with_caps(Cap::Round).with_join(Join::Round);
-                let icon_col = rgba(style.rotate_icon_rgba);
+                let icon_col = if h.script_controlled {
+                    rgba(style.script_accent_rgba)
+                } else {
+                    rgba(style.rotate_icon_rgba)
+                };
                 let arc = Arc {
                     center: Point::ZERO,
                     radii: KVec2::new(4.8, 4.8),
@@ -484,7 +515,7 @@ pub fn build_overlay_vello_scene_ex(
                 let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
                 let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
                 scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &rr);
-                scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &rr);
+                scene.fill(Fill::NonZero, rot_xf, h_fill, None, &rr);
                 scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &rr);
             }
             _ => {
@@ -493,7 +524,7 @@ pub fn build_overlay_vello_scene_ex(
                     HandleShape::Circle => {
                         let c = Circle::new((0.0, 0.0), r);
                         scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &c);
-                        scene.fill(Fill::NonZero, local_xf, rgba(style.handle_fill_rgba), None, &c);
+                        scene.fill(Fill::NonZero, local_xf, h_fill, None, &c);
                         scene.stroke(&Stroke::new(1.0), local_xf, rgba(style.handle_stroke_rgba), None, &c);
                     }
                     HandleShape::Square => {
@@ -501,7 +532,7 @@ pub fn build_overlay_vello_scene_ex(
                         let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
                         let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
                         scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &sq);
-                        scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &sq);
+                        scene.fill(Fill::NonZero, rot_xf, h_fill, None, &sq);
                         scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &sq);
                     }
                     HandleShape::RoundedSquare => {
@@ -509,7 +540,7 @@ pub fn build_overlay_vello_scene_ex(
                         let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
                         let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
                         scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &sq);
-                        scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &sq);
+                        scene.fill(Fill::NonZero, rot_xf, h_fill, None, &sq);
                         scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &sq);
                     }
                 }
@@ -847,27 +878,36 @@ mod tests {
                     Vec2::new(100.0, 220.0),
                 ],
                 rotation_deg: 15.0,
+                script_controlled: false,
             }),
             handles: vec![
                 GizmoHandle {
                     kind: GizmoHandleKind::NorthWest,
                     screen_pos: Vec2::new(100.0, 100.0),
                     cursor: CursorHint::ResizeNwSe,
+                    script_controlled: false,
+                    script_locked: false,
                 },
                 GizmoHandle {
                     kind: GizmoHandleKind::North,
                     screen_pos: Vec2::new(200.0, 100.0),
                     cursor: CursorHint::ResizeNs,
+                    script_controlled: false,
+                    script_locked: false,
                 },
                 GizmoHandle {
                     kind: GizmoHandleKind::Rotate,
                     screen_pos: Vec2::new(200.0, 70.0),
                     cursor: CursorHint::Rotate,
+                    script_controlled: false,
+                    script_locked: false,
                 },
                 GizmoHandle {
                     kind: GizmoHandleKind::Pivot,
                     screen_pos: Vec2::new(200.0, 160.0),
                     cursor: CursorHint::Move,
+                    script_controlled: false,
+                    script_locked: false,
                 },
             ],
             guides: vec![GuideLine {

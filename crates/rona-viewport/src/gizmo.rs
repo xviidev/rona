@@ -1,7 +1,7 @@
 //! Pengendali gizmo transform, seleksi multi-objek, marquee, dan penghasil `OverlayFrame`
 //! dalam koordinat layar (*screen-space*) yang tajam 1px di semua UI host.
 
-use rona_core::{Rect2D, RenderItem, RenderPlan, ResolvedContent, Vec2};
+use rona_core::{Rect2D, RenderItem, RenderPlan, ResolvedContent, ScriptControlMask, Vec2};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -59,6 +59,12 @@ pub struct GizmoHandle {
     /// Posisi handle dalam koordinat layar logis (px).
     pub screen_pos: Vec2,
     pub cursor: CursorHint,
+    /// `true` jika sumbu/properti handle ini sedang dikontrol Live Script (`overwrite` atau `relative`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_controlled: bool,
+    /// `true` jika sumbu/properti handle ini di-overwrite penuh oleh Live Script (drag diblokir).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_locked: bool,
 }
 
 /// Kotak batas objek di koordinat layar logis (px).
@@ -70,6 +76,9 @@ pub struct OverlayBox {
     /// 4 titik sudut sejati `[TL, TR, BR, BL]` di koordinat layar CSS (px) yang mengikuti rotasi objek (OBB).
     pub corners: [Vec2; 4],
     pub rotation_deg: f32,
+    /// `true` jika posisi (`POS_X` atau `POS_Y`) dikontrol Live Script (outline gizmo berwarna amber).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_controlled: bool,
 }
 
 /// Perubahan transformasi yang dihasilkan oleh drag gizmo (siap diterapkan ke `Scene` & undo stack).
@@ -407,8 +416,19 @@ impl GizmoController {
     }
 
     /// Membangun daftar 10 handle gizmo yang mengikuti 4 sudut terotasi (OBB) dan titik `pivot_screen`.
+    fn selection_script_mask(&self, plan: &RenderPlan) -> ScriptControlMask {
+        let mut combined = ScriptControlMask::default();
+        for id in &self.selected {
+            if let Some(m) = plan.script_controlled_nodes.get(id) {
+                combined.overwrite |= m.overwrite;
+                combined.relative |= m.relative;
+            }
+        }
+        combined
+    }
+
     pub fn build_handles_from_corners(&self, corners: [Vec2; 4], pivot_screen: Vec2) -> Vec<GizmoHandle> {
-        self.build_handles_from_corners_ext(corners, pivot_screen, true, 0.0)
+        self.build_handles_from_corners_ext(corners, pivot_screen, true, 0.0, ScriptControlMask::default())
     }
 
     fn build_handles_from_corners_ext(
@@ -417,6 +437,7 @@ impl GizmoController {
         pivot_screen: Vec2,
         include_vertical_edges: bool,
         rotation_deg: f32,
+        script_mask: ScriptControlMask,
     ) -> Vec<GizmoHandle> {
         let [tl, tr, br, bl] = corners;
         let north = midpoint(tl, tr);
@@ -448,6 +469,16 @@ impl GizmoController {
         };
 
         let mut out = Vec::with_capacity(10);
+        let push_handle = |out: &mut Vec<GizmoHandle>, kind: GizmoHandleKind, pos: Vec2, cursor: CursorHint| {
+            let (script_controlled, script_locked) = handle_script_state(kind, script_mask);
+            out.push(GizmoHandle {
+                kind,
+                screen_pos: pos,
+                cursor,
+                script_controlled,
+                script_locked,
+            });
+        };
         if self.interaction.can_resize() && self.config.show_corner_handles {
             for (kind, pos) in [
                 (GizmoHandleKind::NorthWest, tl),
@@ -455,60 +486,32 @@ impl GizmoController {
                 (GizmoHandleKind::SouthEast, br),
                 (GizmoHandleKind::SouthWest, bl),
             ] {
-                out.push(GizmoHandle {
-                    kind,
-                    screen_pos: pos,
-                    cursor: rotated_resize_cursor(kind, rotation_deg),
-                });
+                push_handle(&mut out, kind, pos, rotated_resize_cursor(kind, rotation_deg));
             }
         }
         // Sembunyikan edge handle saat sisi kotak di layar terlalu sempit (< 40px) agar tidak menumpuk di atas body
         if self.interaction.can_resize() && self.config.show_edge_handles {
             if include_vertical_edges && w_px >= 40.0 {
-                out.push(GizmoHandle {
-                    kind: GizmoHandleKind::North,
-                    screen_pos: north,
-                    cursor: rotated_resize_cursor(GizmoHandleKind::North, rotation_deg),
-                });
+                push_handle(&mut out, GizmoHandleKind::North, north, rotated_resize_cursor(GizmoHandleKind::North, rotation_deg));
             }
             if h_px >= 40.0 {
-                out.push(GizmoHandle {
-                    kind: GizmoHandleKind::East,
-                    screen_pos: east,
-                    cursor: rotated_resize_cursor(GizmoHandleKind::East, rotation_deg),
-                });
+                push_handle(&mut out, GizmoHandleKind::East, east, rotated_resize_cursor(GizmoHandleKind::East, rotation_deg));
             }
             if include_vertical_edges && w_px >= 40.0 {
-                out.push(GizmoHandle {
-                    kind: GizmoHandleKind::South,
-                    screen_pos: south,
-                    cursor: rotated_resize_cursor(GizmoHandleKind::South, rotation_deg),
-                });
+                push_handle(&mut out, GizmoHandleKind::South, south, rotated_resize_cursor(GizmoHandleKind::South, rotation_deg));
             }
             if h_px >= 40.0 {
-                out.push(GizmoHandle {
-                    kind: GizmoHandleKind::West,
-                    screen_pos: west,
-                    cursor: rotated_resize_cursor(GizmoHandleKind::West, rotation_deg),
-                });
+                push_handle(&mut out, GizmoHandleKind::West, west, rotated_resize_cursor(GizmoHandleKind::West, rotation_deg));
             }
         }
         if self.interaction.can_rotate() && self.config.show_rotate_handle {
-            out.push(GizmoHandle {
-                kind: GizmoHandleKind::Rotate,
-                screen_pos: rotate_pos,
-                cursor: GizmoHandleKind::Rotate.cursor_hint(),
-            });
+            push_handle(&mut out, GizmoHandleKind::Rotate, rotate_pos, GizmoHandleKind::Rotate.cursor_hint());
         }
         if self.interaction.can_pivot()
             && self.config.show_pivot_handle
             && ((w_px >= 24.0 && h_px >= 24.0) || self.last_modifiers.edit_pivot)
         {
-            out.push(GizmoHandle {
-                kind: GizmoHandleKind::Pivot,
-                screen_pos: pivot_screen,
-                cursor: GizmoHandleKind::Pivot.cursor_hint(),
-            });
+            push_handle(&mut out, GizmoHandleKind::Pivot, pivot_screen, GizmoHandleKind::Pivot.cursor_hint());
         }
         out
     }
@@ -589,7 +592,7 @@ impl GizmoController {
         let hit_r = self.config.handle_hit_radius_px.clamp(4.0, 48.0);
         let r2 = hit_r * hit_r;
         let mut best: Option<(f32, GizmoHandleKind)> = None;
-        for h in self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot) {
+        for h in self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot, self.selection_script_mask(plan)) {
             // Pivot hanya dapat digeser saat 1 objek terpilih & tombol modifier `edit_pivot` ditahan (jika diwajibkan).
             if h.kind == GizmoHandleKind::Pivot {
                 if self.selected.len() != 1 {
@@ -650,6 +653,12 @@ impl GizmoController {
 
         // 1. Prioritas tertinggi: handle gizmo seleksi aktif
         if let Some(handle) = self.hit_test_handle_with_modifiers(screen_pos, modifiers, plan, camera) {
+            let script_mask = self.selection_script_mask(plan);
+            let (_, script_locked) = handle_script_state(handle, script_mask);
+            if script_locked {
+                // Handle terkunci oleh Live Script: konsumsi klik tanpa deselect / marquee.
+                return false;
+            }
             let allowed = match handle {
                 GizmoHandleKind::Rotate => self.interaction.can_rotate(),
                 GizmoHandleKind::Pivot => {
@@ -712,7 +721,12 @@ impl GizmoController {
                 selection_changed = true;
             }
 
-            if self.interaction.can_move() {
+            let all_move_locked = !self.selected.is_empty()
+                && self.selected.iter().all(|id| {
+                    let m = plan.script_controlled_nodes.get(id).copied().unwrap_or_default();
+                    m.is_locked(ScriptControlMask::POS_X) && m.is_locked(ScriptControlMask::POS_Y)
+                });
+            if self.interaction.can_move() && !all_move_locked {
                 if let Some(sel_rect) = plan.selection_bounds(&self.selected) {
                     let node_origins = capture_node_origins(&self.selected, plan);
                     self.active_drag = Some(ActiveDrag {
@@ -794,9 +808,21 @@ impl GizmoController {
                         }
                         drag.move_activated = true;
                     }
-                    let mut raw_dx = world_pos.x - drag.start_world.x;
-                    let mut raw_dy = world_pos.y - drag.start_world.y;
-                    if modifiers.constrain {
+                    let all_lock_x = !self.selected.is_empty()
+                        && self.selected.iter().all(|id| {
+                            plan.script_controlled_nodes
+                                .get(id)
+                                .is_some_and(|m| m.is_locked(ScriptControlMask::POS_X))
+                        });
+                    let all_lock_y = !self.selected.is_empty()
+                        && self.selected.iter().all(|id| {
+                            plan.script_controlled_nodes
+                                .get(id)
+                                .is_some_and(|m| m.is_locked(ScriptControlMask::POS_Y))
+                        });
+                    let mut raw_dx = if all_lock_x { 0.0 } else { world_pos.x - drag.start_world.x };
+                    let mut raw_dy = if all_lock_y { 0.0 } else { world_pos.y - drag.start_world.y };
+                    if modifiers.constrain && !all_lock_x && !all_lock_y {
                         if raw_dx.abs() >= raw_dy.abs() {
                             raw_dy = 0.0;
                         } else {
@@ -819,31 +845,43 @@ impl GizmoController {
                     );
                     self.active_guides_world = snap_res.guides;
                     let snapped_move = !self.active_guides_world.is_empty();
-                    let target_dx = raw_dx + snap_res.adjustment.x;
-                    let target_dy = raw_dy + snap_res.adjustment.y;
+                    let target_dx = if all_lock_x { 0.0 } else { raw_dx + snap_res.adjustment.x };
+                    let target_dy = if all_lock_y { 0.0 } else { raw_dy + snap_res.adjustment.y };
                     let cur_x = (drag.start_selection_rect.min_x + target_dx).round() as i32;
                     let cur_y = (drag.start_selection_rect.min_y + target_dy).round() as i32;
-                    self.active_hud = Some((format!("X: {cur_x}  Y: {cur_y}"), snapped_move));
+                    let hud_text = match (all_lock_x, all_lock_y) {
+                        (true, false) => format!("X: script  Y: {cur_y}"),
+                        (false, true) => format!("X: {cur_x}  Y: script"),
+                        _ => format!("X: {cur_x}  Y: {cur_y}"),
+                    };
+                    self.active_hud = Some((hud_text, snapped_move));
 
                     let total_deltas: Vec<NodeDelta> = self
                         .selected
                         .iter()
-                        .map(|&node_id| NodeDelta {
-                            node_id,
-                            dx: target_dx,
-                            dy: target_dy,
-                            dw: 0.0,
-                            dh: 0.0,
-                            drotation_deg: 0.0,
-                            danchor_x: 0.0,
-                            danchor_y: 0.0,
-                            is_corner_resize: false,
-                            is_group_resize: false,
-                            is_scale_tool: false,
-                            target_scale: None,
-                            flip_x: false,
-                            flip_y: false,
-                            target_scale_xy: None,
+                        .map(|&node_id| {
+                            let mask = plan
+                                .script_controlled_nodes
+                                .get(&node_id)
+                                .copied()
+                                .unwrap_or_default();
+                            NodeDelta {
+                                node_id,
+                                dx: if mask.is_locked(ScriptControlMask::POS_X) { 0.0 } else { target_dx },
+                                dy: if mask.is_locked(ScriptControlMask::POS_Y) { 0.0 } else { target_dy },
+                                dw: 0.0,
+                                dh: 0.0,
+                                drotation_deg: 0.0,
+                                danchor_x: 0.0,
+                                danchor_y: 0.0,
+                                is_corner_resize: false,
+                                is_group_resize: false,
+                                is_scale_tool: false,
+                                target_scale: None,
+                                flip_x: false,
+                                flip_y: false,
+                                target_scale_xy: None,
+                            }
                         })
                         .collect();
                     drag.accumulated_deltas = total_deltas.clone();
@@ -1284,6 +1322,25 @@ impl GizmoController {
                     } else {
                         format!("W: {cur_w} × H: {cur_h}")
                     };
+                    let mut total_deltas = total_deltas;
+                    for d in &mut total_deltas {
+                        if let Some(mask) = plan.script_controlled_nodes.get(&d.node_id) {
+                            if mask.is_locked(ScriptControlMask::WIDTH | ScriptControlMask::SCALE_X) {
+                                d.dw = 0.0;
+                                d.flip_x = false;
+                            }
+                            if mask.is_locked(ScriptControlMask::HEIGHT | ScriptControlMask::SCALE_Y) {
+                                d.dh = 0.0;
+                                d.flip_y = false;
+                            }
+                            if mask.is_locked(ScriptControlMask::POS_X) {
+                                d.dx = 0.0;
+                            }
+                            if mask.is_locked(ScriptControlMask::POS_Y) {
+                                d.dy = 0.0;
+                            }
+                        }
+                    }
                     self.active_hud = Some((label, snapped_resize || (keep_aspect && is_corner) || is_flipped));
                     drag.accumulated_deltas = total_deltas.clone();
                     return (None, total_deltas, false);
@@ -1382,13 +1439,18 @@ impl GizmoController {
                             } else {
                                 (0.0, 0.0)
                             };
+                            let mask = plan
+                                .script_controlled_nodes
+                                .get(&orig.node_id)
+                                .copied()
+                                .unwrap_or_default();
                             NodeDelta {
                                 node_id: orig.node_id,
-                                dx,
-                                dy,
+                                dx: if mask.is_locked(ScriptControlMask::POS_X) { 0.0 } else { dx },
+                                dy: if mask.is_locked(ScriptControlMask::POS_Y) { 0.0 } else { dy },
                                 dw: 0.0,
                                 dh: 0.0,
-                                drotation_deg: snapped,
+                                drotation_deg: if mask.is_locked(ScriptControlMask::ROTATION) { 0.0 } else { snapped },
                                 danchor_x: 0.0,
                                 danchor_y: 0.0,
                                 is_corner_resize: false,
@@ -1517,6 +1579,10 @@ impl GizmoController {
                             screen_rect,
                             corners,
                             rotation_deg: it.rotation,
+                            script_controlled: plan
+                                .script_controlled_nodes
+                                .get(&hid)
+                                .is_some_and(|m| m.is_driven(ScriptControlMask::POS_X | ScriptControlMask::POS_Y)),
                         },
                     })
                 } else {
@@ -1540,6 +1606,10 @@ impl GizmoController {
                             screen_rect,
                             corners,
                             rotation_deg: it.rotation,
+                            script_controlled: plan
+                                .script_controlled_nodes
+                                .get(&sid)
+                                .is_some_and(|m| m.is_driven(ScriptControlMask::POS_X | ScriptControlMask::POS_Y)),
                         },
                     });
                 }
@@ -1548,6 +1618,7 @@ impl GizmoController {
 
         let (selection_box, handles) = if self.interaction.can_select() {
             if let Some((sr, corners, pivot, rot)) = self.selection_geometry(plan, camera) {
+                let script_mask = self.selection_script_mask(plan);
                 let sbox = if self.config.show_selection_box {
                     Some(OverlayBox {
                         node_id: if self.selected.len() == 1 {
@@ -1558,11 +1629,12 @@ impl GizmoController {
                         screen_rect: sr,
                         corners,
                         rotation_deg: rot,
+                        script_controlled: script_mask.is_driven(ScriptControlMask::POS_X | ScriptControlMask::POS_Y),
                     })
                 } else {
                     None
                 };
-                (sbox, self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot))
+                (sbox, self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot, script_mask))
             } else {
                 (None, Vec::new())
             }
@@ -2695,4 +2767,39 @@ fn item_effective_overlay_geometry(
         .collect();
 
     (screen_rect, corners, paths)
+}
+
+
+/// Memetakan jenis handle gizmo ke status kontrol skrip `(script_controlled, script_locked)`.
+/// - `script_controlled = true` bila sumbu terkait aktif digerakkan skrip (`overwrite` maupun `relative`).
+/// - `script_locked = true` bila sumbu terkait di-overwrite penuh sehingga drag handle diblokir.
+fn handle_script_state(kind: GizmoHandleKind, mask: ScriptControlMask) -> (bool, bool) {
+    match kind {
+        GizmoHandleKind::Rotate => (
+            mask.is_driven(ScriptControlMask::ROTATION),
+            mask.is_locked(ScriptControlMask::ROTATION),
+        ),
+        GizmoHandleKind::East | GizmoHandleKind::West => (
+            mask.is_driven(ScriptControlMask::WIDTH | ScriptControlMask::SCALE_X),
+            mask.is_locked(ScriptControlMask::WIDTH | ScriptControlMask::SCALE_X),
+        ),
+        GizmoHandleKind::North | GizmoHandleKind::South => (
+            mask.is_driven(ScriptControlMask::HEIGHT | ScriptControlMask::SCALE_Y),
+            mask.is_locked(ScriptControlMask::HEIGHT | ScriptControlMask::SCALE_Y),
+        ),
+        GizmoHandleKind::NorthWest
+        | GizmoHandleKind::NorthEast
+        | GizmoHandleKind::SouthEast
+        | GizmoHandleKind::SouthWest => (
+            mask.is_driven(
+                ScriptControlMask::WIDTH
+                    | ScriptControlMask::HEIGHT
+                    | ScriptControlMask::SCALE_X
+                    | ScriptControlMask::SCALE_Y,
+            ),
+            mask.is_locked(ScriptControlMask::WIDTH | ScriptControlMask::SCALE_X)
+                && mask.is_locked(ScriptControlMask::HEIGHT | ScriptControlMask::SCALE_Y),
+        ),
+        GizmoHandleKind::Pivot => (false, false),
+    }
 }

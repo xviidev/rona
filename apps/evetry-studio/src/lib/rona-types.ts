@@ -59,13 +59,39 @@ export interface OverlayBox {
   screen_rect: Rect2D;
   corners: [Vec2, Vec2, Vec2, Vec2];
   rotation_deg: number;
+  script_controlled?: boolean;
 }
 
 export interface GizmoHandle {
   kind: string;
   screen_pos: Vec2;
   rotation_deg: number;
+  script_controlled?: boolean;
+  script_locked?: boolean;
 }
+
+export interface ScriptControlMask {
+  overwrite: number;
+  relative: number;
+}
+
+export const SCRIPT_MASK = {
+  POS_X: 1 << 0,
+  POS_Y: 1 << 1,
+  WIDTH: 1 << 2,
+  HEIGHT: 1 << 3,
+  Z: 1 << 4,
+  ROTATION: 1 << 5,
+  SCALE_X: 1 << 6,
+  SCALE_Y: 1 << 7,
+  SKEW: 1 << 8,
+  STYLE: 1 << 9,
+  TEXT: 1 << 10,
+  AUDIO: 1 << 11,
+  MEDIA: 1 << 12,
+  PATH: 1 << 13,
+  TIMING: 1 << 14,
+} as const;
 
 export interface GuideLine {
   from: Vec2;
@@ -774,6 +800,7 @@ export interface StudioState {
   recent_projects?: RecentProjectEntry[];
   needs_render: boolean;
   selected: string[];
+  script_controlled_nodes?: Record<string, ScriptControlMask>;
   overlay: OverlayFrame;
   layers: LayerSummary[];
   media_count: number;

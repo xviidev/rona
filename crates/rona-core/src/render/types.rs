@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::script_runtime::ScriptControlMask;
+
 use crate::anim::{EasingKind, EvalAnimation};
 use crate::content::{
     FillRule, MediaFit, ShaderSource, TextAlign, TextBackgroundMode, TextOverflow, TextPathAlign,
@@ -149,6 +151,9 @@ pub struct RenderPlan {
     pub height: u32,
     pub items: Vec<RenderItem>,
     pub audio_items: Vec<AudioMixItem>,
+    /// Peta node -> `ScriptControlMask` yang aktif dimutasi oleh live script pada frame ini.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub script_controlled_nodes: HashMap<Uuid, ScriptControlMask>,
 }
 
 /// Satu node aktif hasil evaluasi pada waktu tertentu (termasuk container `Empty` untuk gizmo/seleksi).

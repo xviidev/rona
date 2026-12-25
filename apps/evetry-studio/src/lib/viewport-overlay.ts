@@ -298,13 +298,14 @@ export function drawOverlayCanvas(
   }
 
   // 7. Selection OBB double hairline
+  const SCRIPT_AMBER = "#f59e0b";
   if (overlay.selection_box) {
     ctx.save();
     traceBoxPath(ctx, overlay.selection_box);
     ctx.strokeStyle = "rgba(0,0,0,0.55)";
     ctx.lineWidth = 2.5;
     ctx.stroke();
-    ctx.strokeStyle = "#ffffff";
+    ctx.strokeStyle = overlay.selection_box.script_controlled ? SCRIPT_AMBER : "#ffffff";
     ctx.lineWidth = 1.25;
     ctx.stroke();
     ctx.restore();
@@ -313,6 +314,8 @@ export function drawOverlayCanvas(
   // 8. Gizmo handles
   for (const h of overlay.handles) {
     const { x, y } = h.screen_pos;
+    const isScript = Boolean(h.script_controlled);
+    const fillCol = isScript ? SCRIPT_AMBER : "#ffffff";
     ctx.save();
     ctx.shadowColor = "rgba(0,0,0,0.45)";
     ctx.shadowBlur = 3;
@@ -320,19 +323,19 @@ export function drawOverlayCanvas(
     ctx.shadowOffsetY = 1;
 
     if (h.kind === "pivot") {
-      ctx.strokeStyle = "#ffffff";
+      ctx.strokeStyle = fillCol;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(x, y, 5, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = fillCol;
       ctx.beginPath();
       ctx.arc(x, y, 1.8, 0, Math.PI * 2);
       ctx.fill();
     } else if (h.kind === "rotate") {
       ctx.translate(x, y);
       ctx.fillStyle = "#18181b";
-      ctx.strokeStyle = "rgba(255,255,255,0.65)";
+      ctx.strokeStyle = isScript ? SCRIPT_AMBER : "rgba(255,255,255,0.65)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(0, 0, 12, 0, Math.PI * 2);
@@ -340,7 +343,7 @@ export function drawOverlayCanvas(
       ctx.stroke();
 
       ctx.shadowColor = "transparent";
-      ctx.strokeStyle = "#ffffff";
+      ctx.strokeStyle = isScript ? SCRIPT_AMBER : "#ffffff";
       ctx.lineWidth = 1.4;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -359,13 +362,13 @@ export function drawOverlayCanvas(
       ctx.translate(x, y);
       ctx.rotate((h.rotation_deg * Math.PI) / 180);
       traceRoundedRect(ctx, -rw * 0.5, -rh * 0.5, rw, rh, 2.5);
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = fillCol;
       ctx.fill();
       ctx.strokeStyle = "rgba(24,24,27,0.4)";
       ctx.lineWidth = 1;
       ctx.stroke();
     } else {
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = fillCol;
       ctx.strokeStyle = "rgba(24,24,27,0.4)";
       ctx.lineWidth = 1;
       ctx.beginPath();

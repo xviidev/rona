@@ -2060,3 +2060,182 @@ fn warped_rounded_path_outline_matches_fillet_corners_not_sharp_polygon() {
         panic!("expected Path with VectorNetwork");
     }
 }
+
+
+#[test]
+fn script_control_mask_colors_and_clamps_per_axis_gizmo() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use crate::GizmoHandleKind;
+    use rona_core::{ScriptControlMask, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
+
+    struct FixedMaskRuntime {
+        node_id: uuid::Uuid,
+        mask: ScriptControlMask,
+    }
+    impl ScriptRuntime for FixedMaskRuntime {
+        fn engine_name(&self) -> &'static str {
+            "mock"
+        }
+        fn run_eval(
+            &self,
+            _source: &str,
+            _scene: &mut Scene,
+            _ctx: &ScriptEvalContext,
+        ) -> Result<ScriptRuntimeOutput, String> {
+            let mut controlled_nodes = HashMap::new();
+            controlled_nodes.insert(self.node_id, self.mask);
+            Ok(ScriptRuntimeOutput {
+                controlled_nodes,
+                ..Default::default()
+            })
+        }
+    }
+
+    // Case A: Rotation-only overwrite — Rotate handle is amber+locked, selection box is normal, Move is free.
+    {
+        let mut scene = Scene::new("rot-only", 1000, 1000, 30);
+        let node = make_box_node("RotBox", 200.0, 200.0, 200.0, 120.0);
+        let nid = node.id;
+        scene.root.children.push(node);
+        scene.root.script = Some("// mock".to_string());
+
+        let mut session = ViewportSession::new(scene, 1000, 1000).with_script_runtime(Arc::new(
+            FixedMaskRuntime {
+                node_id: nid,
+                mask: ScriptControlMask {
+                    overwrite: ScriptControlMask::ROTATION,
+                    relative: 0,
+                },
+            },
+        ));
+        session.camera.zoom = 1.0;
+        session.camera.pan = Vec2::ZERO;
+        session.gizmo.set_selection(vec![nid]);
+
+        let ov = session.overlay();
+        assert!(!ov.selection_box.as_ref().unwrap().script_controlled);
+        let rot_handle = ov
+            .handles
+            .iter()
+            .find(|h| h.kind == GizmoHandleKind::Rotate)
+            .expect("rotate handle");
+        assert!(rot_handle.script_controlled);
+        assert!(rot_handle.script_locked);
+        let east_handle = ov
+            .handles
+            .iter()
+            .find(|h| h.kind == GizmoHandleKind::East)
+            .expect("east handle");
+        assert!(!east_handle.script_controlled);
+        assert!(!east_handle.script_locked);
+
+        // Attempting to drag the locked rotate handle does NOT start DragMode::Rotate.
+        session.apply_input(ViewportInput::PointerDown {
+            pos: rot_handle.screen_pos,
+            pan: false,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(session.gizmo.drag_mode(), crate::gizmo::DragMode::None);
+
+        // Moving body on X & Y still works freely.
+        session.apply_input(ViewportInput::PointerDown {
+            pos: Vec2::new(260.0, 260.0),
+            pan: false,
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerMove {
+            pos: Vec2::new(340.0, 310.0),
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerUp {
+            pos: Vec2::new(340.0, 310.0),
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(session.scene.root.children[0].frame.x, Length::Px(280.0));
+        assert_eq!(session.scene.root.children[0].frame.y, Length::Px(250.0));
+    }
+
+    // Case B: POS_X overwrite, POS_Y free — selection box is amber, drag clamps X=0 while Y moves freely.
+    {
+        let mut scene = Scene::new("x-only", 1000, 1000, 30);
+        let node = make_box_node("XLockBox", 200.0, 200.0, 200.0, 120.0);
+        let nid = node.id;
+        scene.root.children.push(node);
+        scene.root.script = Some("// mock".to_string());
+
+        let mut session = ViewportSession::new(scene, 1000, 1000).with_script_runtime(Arc::new(
+            FixedMaskRuntime {
+                node_id: nid,
+                mask: ScriptControlMask {
+                    overwrite: ScriptControlMask::POS_X,
+                    relative: 0,
+                },
+            },
+        ));
+        session.camera.zoom = 1.0;
+        session.camera.pan = Vec2::ZERO;
+        session.gizmo.set_selection(vec![nid]);
+
+        let ov = session.overlay();
+        assert!(ov.selection_box.as_ref().unwrap().script_controlled);
+
+        session.apply_input(ViewportInput::PointerDown {
+            pos: Vec2::new(260.0, 260.0),
+            pan: false,
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerMove {
+            pos: Vec2::new(360.0, 330.0),
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerUp {
+            pos: Vec2::new(360.0, 330.0),
+            modifiers: Modifiers::default(),
+        });
+        // X stays locked at 200.0, Y moves by +70.0 to 270.0
+        assert_eq!(session.scene.root.children[0].frame.x, Length::Px(200.0));
+        assert_eq!(session.scene.root.children[0].frame.y, Length::Px(270.0));
+    }
+
+    // Case C: POS_X relative (+=) — selection box is amber, yet BOTH X and Y remain draggable.
+    {
+        let mut scene = Scene::new("x-rel", 1000, 1000, 30);
+        let node = make_box_node("XRelBox", 200.0, 200.0, 200.0, 120.0);
+        let nid = node.id;
+        scene.root.children.push(node);
+        scene.root.script = Some("// mock".to_string());
+
+        let mut session = ViewportSession::new(scene, 1000, 1000).with_script_runtime(Arc::new(
+            FixedMaskRuntime {
+                node_id: nid,
+                mask: ScriptControlMask {
+                    overwrite: 0,
+                    relative: ScriptControlMask::POS_X,
+                },
+            },
+        ));
+        session.camera.zoom = 1.0;
+        session.camera.pan = Vec2::ZERO;
+        session.gizmo.set_selection(vec![nid]);
+
+        let ov = session.overlay();
+        assert!(ov.selection_box.as_ref().unwrap().script_controlled);
+
+        session.apply_input(ViewportInput::PointerDown {
+            pos: Vec2::new(260.0, 260.0),
+            pan: false,
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerMove {
+            pos: Vec2::new(310.0, 290.0),
+            modifiers: Modifiers::default(),
+        });
+        session.apply_input(ViewportInput::PointerUp {
+            pos: Vec2::new(310.0, 290.0),
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(session.scene.root.children[0].frame.x, Length::Px(250.0));
+        assert_eq!(session.scene.root.children[0].frame.y, Length::Px(230.0));
+    }
+}
