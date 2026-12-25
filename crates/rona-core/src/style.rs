@@ -542,7 +542,7 @@ pub fn eval_warp_surface(
         let top = Vec2::new(p00.x + (p10.x - p00.x) * u, p00.y + (p10.y - p00.y) * u);
         let bot = Vec2::new(p01.x + (p11.x - p01.x) * u, p01.y + (p11.y - p01.y) * u);
         Vec2::new(top.x + (bot.x - top.x) * v, top.y + (bot.y - top.y) * v)
-    } else if (c - 1) % 3 == 0 && (r - 1) % 3 == 0 {
+    } else if (c - 1).is_multiple_of(3) && (r - 1).is_multiple_of(3) {
         let patches_x = (c - 1) / 3;
         let patches_y = (r - 1) / 3;
         let fx = u * patches_x as f32;
@@ -554,15 +554,15 @@ pub fn eval_warp_surface(
         let bu = bernstein3(lu);
         let bv = bernstein3(lv);
         let mut out = Vec2::ZERO;
-        for j in 0..4 {
+        for (j, bvj) in bv.iter().enumerate() {
             let mut row_pt = Vec2::ZERO;
-            for i in 0..4 {
+            for (i, bui) in bu.iter().enumerate() {
                 let p = at(px * 3 + i, py * 3 + j);
-                row_pt.x += p.x * bu[i];
-                row_pt.y += p.y * bu[i];
+                row_pt.x += p.x * bui;
+                row_pt.y += p.y * bui;
             }
-            out.x += row_pt.x * bv[j];
-            out.y += row_pt.y * bv[j];
+            out.x += row_pt.x * bvj;
+            out.y += row_pt.y * bvj;
         }
         out
     } else {
@@ -974,8 +974,8 @@ mod warp_and_path_tests {
             .with_frame(crate::scene::Frame::rect(100.0, 200.0, 400.0, 100.0))
             .with_timing(0.0, Some(5.0));
         let mut mesh = WarpMesh::identity(4, 4);
-        for c in 0..4usize {
-            mesh.points[c].y -= 0.4; // dorong sisi atas ke y = -0.4
+        for pt in mesh.points.iter_mut().take(4) {
+            pt.y -= 0.4; // dorong sisi atas ke y = -0.4
         }
         node.style.warp = Some(mesh);
 

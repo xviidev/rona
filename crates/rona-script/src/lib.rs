@@ -18,20 +18,20 @@ mod tests;
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
-use boa_engine::{js_string, Context, JsValue, Source};
+use boa_engine::property::PropertyKey;
+use boa_engine::{js_string, Context, JsObject, JsString, JsValue, Source};
 use rona_core::{Scene, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
 use serde_json::Value;
 use uuid::Uuid;
 
-use helpers::{js_to_json, json_to_js, register_helpers};
+use helpers::{js_to_json, json_to_js, register_helpers, seed_from_eval};
 pub use manifest::{
     build_script_catalog, validate_script_syntax, ScriptCatalog, ScriptEffectDoc, ScriptParamDoc,
     ScriptSymbolDoc, ScriptTransitionDoc, ScriptValidationResult,
@@ -41,7 +41,8 @@ use host::{
 };
 
 const MAX_FN_CACHE_ENTRIES: usize = 512;
-const FN_CACHE_GLOBAL: &str = "__evetry_fn_cache";
+/// Batas maksimum ukuran teks sumber skrip (512 KiB) untuk mencegah kelelahan memori parser.
+const MAX_SCRIPT_SOURCE_BYTES: usize = 512 * 1024;
 
 /// Batasan sandbox eksekusi ECMAScript untuk mencegah infinite loop / stack overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,9 @@ impl Default for ScriptLimits {
 struct ScriptSession {
     ctx: Context,
     bridge: Rc<RefCell<BridgeState>>,
+    fn_cache: JsObject,
     cache_len: usize,
+    initial_globals: HashSet<JsString>,
 }
 
 impl ScriptSession {
@@ -76,14 +79,41 @@ impl ScriptSession {
             inner: bridge.clone(),
         });
         register_helpers(&mut ctx).map_err(|e| format!("Init helpers error: {e}"))?;
-        let cache_obj = ObjectInitializer::new(&mut ctx).build();
-        ctx.register_global_property(js_string!(FN_CACHE_GLOBAL), cache_obj, Attribute::all())
-            .map_err(|e| format!("Init fn cache error: {e}"))?;
+        // Bekukan objek global bersama agar skrip tidak dapat meracuni sesi berikutnya di thread yang sama.
+        ctx.eval(Source::from_bytes(
+            b"Object.freeze(Math); Object.freeze(JSON); Object.freeze(ease); Object.freeze(console);",
+        ))
+        .map_err(|e| format!("Freeze intrinsics error: {e}"))?;
+
+        let mut initial_globals = HashSet::new();
+        if let Ok(keys) = ctx.global_object().own_property_keys(&mut ctx) {
+            for k in keys {
+                if let PropertyKey::String(s) = k {
+                    initial_globals.insert(s);
+                }
+            }
+        }
+        let fn_cache = ObjectInitializer::new(&mut ctx).build();
         Ok(Self {
             ctx,
             bridge,
+            fn_cache,
             cache_len: 0,
+            initial_globals,
         })
+    }
+
+    fn scrub_global_leaks(&mut self) {
+        let global = self.ctx.global_object();
+        if let Ok(keys) = global.own_property_keys(&mut self.ctx) {
+            for k in keys {
+                if let PropertyKey::String(ref s) = k {
+                    if !self.initial_globals.contains(s) {
+                        let _ = global.delete_property_or_throw(k, &mut self.ctx);
+                    }
+                }
+            }
+        }
     }
 
     fn apply_limits(&mut self, limits: ScriptLimits) {
@@ -101,39 +131,28 @@ impl ScriptSession {
     }
 
     fn get_cached_fn(&mut self, key: &str) -> Option<JsFunction> {
-        let cache_val = self
-            .ctx
-            .global_object()
-            .get(js_string!(FN_CACHE_GLOBAL), &mut self.ctx)
-            .ok()?;
-        let cache_obj = cache_val.as_object()?;
-        let entry = cache_obj.get(js_string!(key), &mut self.ctx).ok()?;
+        let entry = self.fn_cache.get(js_string!(key), &mut self.ctx).ok()?;
         let obj = entry.as_object()?;
         JsFunction::from_object(obj.clone())
     }
 
     fn put_cached_fn(&mut self, key: &str, func: &JsFunction) {
         if self.cache_len >= MAX_FN_CACHE_ENTRIES {
-            let fresh = ObjectInitializer::new(&mut self.ctx).build();
-            let _ = self
-                .ctx
-                .global_object()
-                .set(js_string!(FN_CACHE_GLOBAL), fresh, false, &mut self.ctx);
+            self.fn_cache = ObjectInitializer::new(&mut self.ctx).build();
             self.cache_len = 0;
         }
-        if let Ok(cache_val) = self
-            .ctx
-            .global_object()
-            .get(js_string!(FN_CACHE_GLOBAL), &mut self.ctx)
-        {
-            if let Some(cache_obj) = cache_val.as_object() {
-                let _ = cache_obj.set(js_string!(key), func.clone(), false, &mut self.ctx);
-                self.cache_len += 1;
-            }
-        }
+        let _ = self
+            .fn_cache
+            .set(js_string!(key), func.clone(), false, &mut self.ctx);
+        self.cache_len += 1;
     }
 
     fn get_or_compile_script(&mut self, source: &str) -> Result<JsFunction, String> {
+        if source.len() > MAX_SCRIPT_SOURCE_BYTES {
+            return Err(format!(
+                "Ukuran skrip melebihi batas maksimum ({MAX_SCRIPT_SOURCE_BYTES} byte)"
+            ));
+        }
         let key = Self::hash_key(1, source);
         if let Some(f) = self.get_cached_fn(&key) {
             return Ok(f);
@@ -162,6 +181,11 @@ impl ScriptSession {
     }
 
     fn get_or_compile_expr(&mut self, expr: &str) -> Result<JsFunction, String> {
+        if expr.len() > MAX_SCRIPT_SOURCE_BYTES {
+            return Err(format!(
+                "Ukuran ekspresi melebihi batas maksimum ({MAX_SCRIPT_SOURCE_BYTES} byte)"
+            ));
+        }
         let key = Self::hash_key(2, expr);
         if let Some(f) = self.get_cached_fn(&key) {
             return Ok(f);
@@ -271,6 +295,9 @@ impl ScriptRuntime for BoaScriptRuntime {
                 std::mem::swap(&mut b.scene, scene);
                 b.detached_nodes.clear();
                 b.eval_ctx = eval_ctx.clone();
+                b.rng_state = seed_from_eval(eval_ctx);
+                b.read_masks.clear();
+                b.controlled_nodes.clear();
                 b.mutations_enabled = true;
                 b.overrides.clear();
                 b.logs.clear();
@@ -278,33 +305,46 @@ impl ScriptRuntime for BoaScriptRuntime {
                 b.created_nodes_count = 0;
             }
 
-            let scene_obj = build_scene_root_object(&mut session.ctx)
-                .map_err(|e| format!("Build scene object error: {e}"))?;
-            let inputs_obj = build_inputs_object(&mut session.ctx)
-                .map_err(|e| format!("Build inputs object error: {e}"))?;
-            let node_val = if let Some(ref nid) = eval_ctx.current_node_id {
-                if let Ok(uuid) = Uuid::parse_str(nid) {
-                    JsValue::from(build_node_proxy(uuid, &mut session.ctx))
+            // Siapkan argumen skrip. Jika gagal, `scene` WAJIB ditukar kembali ke pemanggil;
+            // tanpa ini dokumen pemanggil akan tergantikan scene kosong.
+            let prepared = (|| -> Result<[JsValue; 8], String> {
+                let scene_obj = build_scene_root_object(&mut session.ctx)
+                    .map_err(|e| format!("Build scene object error: {e}"))?;
+                let inputs_obj = build_inputs_object(&mut session.ctx)
+                    .map_err(|e| format!("Build inputs object error: {e}"))?;
+                let node_val = if let Some(ref nid) = eval_ctx.current_node_id {
+                    if let Ok(uuid) = Uuid::parse_str(nid) {
+                        JsValue::from(build_node_proxy(uuid, &mut session.ctx))
+                    } else {
+                        JsValue::null()
+                    }
                 } else {
-                    JsValue::null()
+                    let root_id = session.bridge.borrow().scene.root.id;
+                    JsValue::from(build_node_proxy(root_id, &mut session.ctx))
+                };
+                Ok([
+                    JsValue::from(scene_obj),
+                    node_val,
+                    JsValue::from(inputs_obj),
+                    JsValue::from(eval_ctx.time),
+                    JsValue::from(local_time),
+                    JsValue::from(duration),
+                    JsValue::from(progress),
+                    JsValue::from(f64::from(eval_ctx.fps.max(1))),
+                ])
+            })();
+            let args = match prepared {
+                Ok(args) => args,
+                Err(e) => {
+                    let mut b = session.bridge.borrow_mut();
+                    std::mem::swap(&mut b.scene, scene);
+                    b.detached_nodes.clear();
+                    return Err(e);
                 }
-            } else {
-                let root_id = session.bridge.borrow().scene.root.id;
-                JsValue::from(build_node_proxy(root_id, &mut session.ctx))
             };
 
-            let args = [
-                JsValue::from(scene_obj),
-                node_val,
-                JsValue::from(inputs_obj),
-                JsValue::from(eval_ctx.time),
-                JsValue::from(local_time),
-                JsValue::from(duration),
-                JsValue::from(progress),
-                JsValue::from(f64::from(eval_ctx.fps.max(1))),
-            ];
-
             let call_res = func.call(&JsValue::undefined(), &args, &mut session.ctx);
+            session.scrub_global_leaks();
 
             // Selalu tukar `scene` kembali ke pemanggil sebelum mengembalikan Result.
             let (mut overrides, mutations_applied, logs, controlled_nodes) = {
@@ -370,6 +410,9 @@ impl ScriptRuntime for BoaScriptRuntime {
                 b.scene = scene.clone();
                 b.detached_nodes.clear();
                 b.eval_ctx = eval_ctx.clone();
+                b.rng_state = seed_from_eval(eval_ctx);
+                b.read_masks.clear();
+                b.controlled_nodes.clear();
                 b.mutations_enabled = false; // Read-only untuk ekspresi inline ${...}
                 b.overrides.clear();
                 b.logs.clear();
@@ -403,8 +446,9 @@ impl ScriptRuntime for BoaScriptRuntime {
             ];
 
             let ret = func
-                .call(&JsValue::undefined(), &args, &mut session.ctx)
-                .map_err(|e| format!("Eval expr error: {e}"))?;
+                .call(&JsValue::undefined(), &args, &mut session.ctx);
+            session.scrub_global_leaks();
+            let ret = ret.map_err(|e| format!("Eval expr error: {e}"))?;
             if ret.is_undefined() {
                 return Ok(None);
             }
@@ -463,9 +507,9 @@ pub fn eval_expr(expr: &str, inputs: &HashMap<String, Value>) -> Result<Value, S
             args.push(json_to_js(v, &mut session.ctx).map_err(|e| e.to_string())?);
         }
 
-        let res = func
-            .call(&JsValue::undefined(), &args, &mut session.ctx)
-            .map_err(|e| format!("Eval expr error: {e}"))?;
+        let res = func.call(&JsValue::undefined(), &args, &mut session.ctx);
+        session.scrub_global_leaks();
+        let res = res.map_err(|e| format!("Eval expr error: {e}"))?;
         js_to_json(&res, &mut session.ctx).map_err(|e| format!("Convert expr error: {e}"))
     })
 }
@@ -495,13 +539,7 @@ pub fn eval_script(
 pub fn clear_thread_script_cache() {
     THREAD_SESSION.with(|cell| {
         if let Some(session) = cell.borrow_mut().as_mut() {
-            let fresh = ObjectInitializer::new(&mut session.ctx).build();
-            let _ = session.ctx.global_object().set(
-                js_string!(FN_CACHE_GLOBAL),
-                fresh,
-                false,
-                &mut session.ctx,
-            );
+            session.fn_cache = ObjectInitializer::new(&mut session.ctx).build();
             session.cache_len = 0;
         }
     });

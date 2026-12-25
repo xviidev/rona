@@ -86,7 +86,7 @@ impl Mat2D {
         Some(Self { a, b, c, d, tx, ty })
     }
 
-    pub(super) fn to_array(&self) -> [f32; 6] {
+    pub(super) fn to_array(self) -> [f32; 6] {
         [
             self.a as f32,
             self.b as f32,

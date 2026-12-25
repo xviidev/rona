@@ -703,6 +703,7 @@ export function TimelineDock({
     // Sinkronisasi dua arah: saat node.frame.z berubah dari luar (LayersPanel / Undo / Redo),
     // perbarui lane overlay agar posisi bar Timeline selalu cocok dengan urutan Z di Rona.
     for (const clip of buckets.overlay) {
+      if (clip.z === undefined) continue;
       const prevZ = lastSeenOverlayZRef.current.get(clip.id);
       if (prevZ !== clip.z) {
         lastSeenOverlayZRef.current.set(clip.id, clip.z);

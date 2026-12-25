@@ -379,7 +379,7 @@ export function ScriptPanel({
       setRunning(true);
       setConsoleOpen(true);
       try {
-        const res = await ronaBridge.runScript(src, state?.scene.time);
+        const res = await ronaBridge.runScript(src, state?.clock.time);
         setRunResult(res);
       } catch (err) {
         setRunResult({
@@ -393,7 +393,7 @@ export function ScriptPanel({
         setRunning(false);
       }
     },
-    [scriptDraft, state?.scene.time]
+    [scriptDraft, state?.clock.time]
   );
 
   const handleBakeOnce = useCallback(
@@ -402,7 +402,7 @@ export function ScriptPanel({
       setRunning(true);
       setConsoleOpen(true);
       try {
-        const res = await ronaBridge.bakeScript(src, state?.scene.time ?? 0);
+        const res = await ronaBridge.bakeScript(src, state?.clock.time ?? 0);
         setRunResult(res);
         if (res.ok && res.mutations_applied > 0) {
           const fresh = await ronaBridge.getState();
@@ -420,7 +420,7 @@ export function ScriptPanel({
         setRunning(false);
       }
     },
-    [scriptDraft, state?.scene.time, onStateSync]
+    [scriptDraft, state?.clock.time, onStateSync]
   );
 
   const handleApplyAndRun = useCallback(
@@ -612,8 +612,8 @@ export function ScriptPanel({
                   >
                     <div className="mono text-[10.5px] text-[#f4f4f5]">
                       {g.name}
-                      {g.signature ? (
-                        <span className="text-[#7e7e88]"> — {g.signature}</span>
+                      {g.detail ? (
+                        <span className="text-[#7e7e88]"> — {g.detail}</span>
                       ) : null}
                     </div>
                     {g.doc ? <div className="text-[10px] text-[#8a8a93]">{g.doc}</div> : null}
@@ -627,7 +627,7 @@ export function ScriptPanel({
                 <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">scene.*</div>
                 <div className="flex flex-wrap gap-1">
                   {catalog!.scene_members.map((m) => (
-                    <Tooltip key={m.name} label={m.doc || m.signature || m.name}>
+                    <Tooltip key={m.name} label={m.doc || m.detail || m.name}>
                       <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
                         {m.name}
                       </span>
@@ -642,7 +642,7 @@ export function ScriptPanel({
                 <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">node.*</div>
                 <div className="flex flex-wrap gap-1">
                   {catalog!.node_members.map((m) => (
-                    <Tooltip key={m.name} label={m.doc || m.signature || m.name}>
+                    <Tooltip key={m.name} label={m.doc || m.detail || m.name}>
                       <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
                         {m.name}
                       </span>
@@ -764,7 +764,7 @@ export function ScriptPanel({
             {!runResult ? (
               <div className="text-[#71717a]">
                 Press Run or Ctrl+Enter to evaluate at t ={" "}
-                {(state?.scene.time ?? 0).toFixed(2)}s.
+                {(state?.clock.time ?? 0).toFixed(2)}s.
               </div>
             ) : (
               <div className="space-y-1.5">

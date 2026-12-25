@@ -12,3 +12,4 @@ rona_export_reel.mp4
 /apps/rona-app/node_modules/
 **/node_modules/
 **/target/
+**/dist/

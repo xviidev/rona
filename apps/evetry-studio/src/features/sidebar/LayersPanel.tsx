@@ -1146,7 +1146,7 @@ export function LayersPanel({
             const isSectionHover =
               dragState?.target?.kind === "section" &&
               dragState.target.role === role;
-            const sectionValid = isSectionHover && dragState.target.valid;
+            const sectionValid = isSectionHover && Boolean(dragState?.target?.valid);
 
             return (
               <section

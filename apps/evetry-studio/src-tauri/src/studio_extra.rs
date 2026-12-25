@@ -157,3 +157,228 @@ pub fn save_settings(val: &Value) -> Result<(), String> {
     std::fs::write(p, text).map_err(|e| e.to_string())
 }
 
+/// Menormalkan nama berkas dari input UI/clipboard/paket menjadi satu komponen nama berkas aman.
+pub fn sanitize_single_filename(raw: &str, fallback: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return fallback.to_string();
+    }
+    cleaned.chars().take(120).collect()
+}
+
+/// Memastikan URL endpoint AI memakai skema `http://` atau `https://` tanpa karakter kontrol.
+pub fn validate_http_endpoint_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} tidak boleh kosong"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{label} mengandung karakter kontrol yang tidak valid"));
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| format!("{label} harus diawali http:// atau https://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(format!("{label} tidak memiliki host yang valid"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_local_verbatim_drive(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 7
+        && &bytes[0..4] == b"\\\\?\\"
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && (bytes[6] == b'\\' || bytes[6] == b'/')
+}
+
+/// Memeriksa invarian keamanan dasar pada path dari IPC JS: menolak path kosong, karakter kontrol,
+/// skema URL (`file://`), path jaringan UNC (`\\server\share`), dan segmen traversal `..`.
+fn parse_safe_ipc_path(raw: &str, label: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(format!("Path {label} tidak boleh kosong"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("Path {label} mengandung karakter kontrol"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("file:") {
+        return Err(format!("Path {label} harus berupa path lokal, bukan URL"));
+    }
+    if (trimmed.starts_with("\\\\") || trimmed.starts_with("//")) && !is_local_verbatim_drive(trimmed)
+    {
+        return Err(format!(
+            "Path jaringan UNC tidak diizinkan untuk {label}"
+        ));
+    }
+    let pb = PathBuf::from(trimmed);
+    for comp in pb.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "Path {label} tidak boleh mengandung segmen traversal '..'"
+            ));
+        }
+    }
+    Ok(pb)
+}
+
+/// Memvalidasi path berkas masukan yang sudah ada di disk (mis. `import_media`, `open_project`).
+pub fn validate_input_file_path(
+    raw: &str,
+    allowed_exts: Option<&[&str]>,
+) -> Result<PathBuf, String> {
+    let pb = parse_safe_ipc_path(raw, "berkas masukan")?;
+    if let Some(exts) = allowed_exts {
+        let ext = pb
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !exts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&ext)) {
+            return Err(format!(
+                "Ekstensi berkas '.{ext}' tidak diizinkan (harus salah satu dari: {})",
+                exts.join(", ")
+            ));
+        }
+    }
+    let canonical = std::fs::canonicalize(&pb)
+        .map_err(|e| format!("Berkas '{}' tidak ditemukan atau tidak dapat diakses: {e}", pb.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("'{}' bukan berkas biasa", pb.display()));
+    }
+    Ok(canonical)
+}
+
+/// Memvalidasi path berkas keluaran (`save_project`, `export_*`) dan membatasi ekstensi yang boleh ditulis.
+pub fn validate_output_file_path(
+    raw: &str,
+    allowed_exts: &[&str],
+    default_ext: Option<&str>,
+) -> Result<PathBuf, String> {
+    let mut pb = parse_safe_ipc_path(raw, "berkas keluaran")?;
+    if pb.extension().is_none() {
+        if let Some(def) = default_ext {
+            pb.set_extension(def);
+        }
+    }
+    let file_name = pb
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Path keluaran tidak memiliki nama berkas yang valid".to_string())?
+        .to_string();
+    let ext = pb
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !allowed_exts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&ext))
+    {
+        return Err(format!(
+            "Ekstensi keluaran '.{ext}' tidak diizinkan (harus salah satu dari: {})",
+            allowed_exts.join(", ")
+        ));
+    }
+    if let Some(parent) = pb.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Gagal menyiapkan direktori keluaran '{}': {e}",
+                    parent.display()
+                )
+            })?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+                format!(
+                    "Direktori keluaran '{}' tidak valid: {e}",
+                    parent.display()
+                )
+            })?;
+            return Ok(canon_parent.join(file_name));
+        }
+    }
+    Ok(pb)
+}
+
+/// Memvalidasi path direktori (`load_external_packages`, `export_image_sequence`).
+pub fn validate_dir_path(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
+    let pb = parse_safe_ipc_path(raw, "direktori")?;
+    if must_exist {
+        let canonical = std::fs::canonicalize(&pb).map_err(|e| {
+            format!(
+                "Direktori '{}' tidak ditemukan atau tidak dapat diakses: {e}",
+                pb.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(format!("'{}' bukan direktori", pb.display()));
+        }
+        Ok(canonical)
+    } else {
+        let non_root_depth = pb
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        if non_root_depth == 0 {
+            return Err("Tidak diizinkan menulis urutan frame langsung ke root drive".to_string());
+        }
+        Ok(pb)
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_filenames_against_traversal_and_reserved_devices() {
+        assert_eq!(sanitize_single_filename("..\\..\\evil.png", "fb.png"), "evil.png");
+        assert_eq!(sanitize_single_filename("NUL.png", "fb.png"), "fb.png");
+        assert_eq!(sanitize_single_filename("...", "fb.png"), "fb.png");
+        assert_eq!(sanitize_single_filename("clip 01.png", "fb.png"), "clip 01.png");
+    }
+
+    #[test]
+    fn rejects_unc_schemes_parent_traversal_and_dangerous_output_extensions() {
+        assert!(validate_input_file_path("\\\\attacker\\share\\a.png", None).is_err());
+        assert!(validate_input_file_path("file:///C:/a.png", None).is_err());
+        assert!(validate_input_file_path("C:\\temp\\..\\secret.rona", Some(&["rona"])).is_err());
+
+        let tmp = std::env::temp_dir().join("evetry_cmd_sec_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let bad_exe = tmp.join("payload.exe");
+        assert!(validate_output_file_path(bad_exe.to_str().unwrap(), &["png"], None).is_err());
+
+        let ok_png = tmp.join("frame.png");
+        assert!(validate_output_file_path(ok_png.to_str().unwrap(), &["png"], Some("png")).is_ok());
+        assert!(validate_dir_path("C:\\", false).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_http_urls() {
+        assert!(validate_http_endpoint_url("https://api.openai.com/v1", "base_url").is_ok());
+        assert!(validate_http_endpoint_url("http://localhost:11434/v1", "base_url").is_ok());
+        assert!(validate_http_endpoint_url("file:///etc/passwd", "base_url").is_err());
+        assert!(validate_http_endpoint_url("-K /tmp/curlrc", "base_url").is_err());
+    }
+}
+

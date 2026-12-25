@@ -94,8 +94,8 @@ export function MaskWarpPane({
         onPatchNode(layer.id, { crop: null });
         return;
       }
-      const w = Math.max(1, layer.width || 100);
-      const h = Math.max(1, layer.height || 100);
+      const w = Math.max(1, layer.w || 100);
+      const h = Math.max(1, layer.h || 100);
       const curRatio = w / h;
       if (Math.abs(curRatio - ratio) < 0.005) {
         onPatchNode(layer.id, { crop: null });

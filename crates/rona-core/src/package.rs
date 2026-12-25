@@ -21,6 +21,36 @@ pub const RONA_EXTENSION: &str = "rona";
 /// Versi skema dokumen `.rona` saat ini (Schema v1; skema pra-rilis lama adalah `v0`).
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Jumlah entri maksimum dalam satu arsip `.rona` (perlindungan zip-bomb).
+pub const MAX_PACKAGE_ENTRIES: usize = 100_000;
+/// Ukuran maksimum hasil dekompresi `manifest.json` / `scene.json`.
+pub const MAX_JSON_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+/// Ukuran maksimum hasil dekompresi satu aset atau thumbnail.
+pub const MAX_ASSET_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+/// Total byte hasil dekompresi seluruh arsip.
+pub const MAX_PACKAGE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Memastikan nama entri arsip relatif, memakai `/`, dan tidak mengandung `.`/`..`/kosong.
+fn is_safe_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains(['\\', ':', '\0'])
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn read_limited<R: Read>(reader: R, limit: u64, name: &str) -> Result<Vec<u8>, RonaError> {
+    let mut buf = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(RonaError::InvalidPackage(format!(
+            "Entri `{name}` melebihi batas ukuran {limit} byte"
+        )));
+    }
+    Ok(buf)
+}
+
 /// Tag tujuan (aplikasi / ekosistem) terbuka yang selalu dinormalisasi ke huruf kecil.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -168,12 +198,20 @@ pub fn save_package(path: impl AsRef<Path>, pkg: &Package) -> Result<(), RonaErr
         }
     }
     let tmp = path.with_extension("rona.tmp");
-    {
+    let write_result = (|| -> Result<(), RonaError> {
         let mut file = File::create(&tmp)?;
         write_package_zip(pkg, &mut file)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -214,6 +252,11 @@ fn write_package_zip<W: Write + Seek>(pkg: &Package, writer: W) -> Result<(), Ro
         } else {
             format!("assets/{rel}")
         };
+        if !is_safe_entry_name(&entry_name) {
+            return Err(RonaError::InvalidPackage(format!(
+                "Nama aset tidak aman: `{rel}`"
+            )));
+        }
         zip.start_file(entry_name, opts)?;
         zip.write_all(&pkg.assets[rel])?;
     }
@@ -224,6 +267,13 @@ fn write_package_zip<W: Write + Seek>(pkg: &Package, writer: W) -> Result<(), Ro
 
 fn read_package_zip<R: Read + Seek>(reader: R) -> Result<Package, RonaError> {
     let mut archive = ZipArchive::new(reader)?;
+    if archive.len() > MAX_PACKAGE_ENTRIES {
+        return Err(RonaError::InvalidPackage(format!(
+            "Arsip memiliki terlalu banyak entri ({} > {MAX_PACKAGE_ENTRIES})",
+            archive.len()
+        )));
+    }
+    let mut total_bytes: u64 = 0;
     let mut manifest_raw: Option<Vec<u8>> = None;
     let mut scene_raw: Option<Vec<u8>> = None;
     let mut thumbnail_png: Option<Vec<u8>> = None;
@@ -235,8 +285,28 @@ fn read_package_zip<R: Read + Seek>(reader: R) -> Result<Package, RonaError> {
             continue;
         }
         let name = entry.name().to_string();
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        if !is_safe_entry_name(&name) {
+            return Err(RonaError::InvalidPackage(format!(
+                "Nama entri arsip tidak aman: `{name}`"
+            )));
+        }
+        let limit = if name == "manifest.json" || name == "scene.json" {
+            MAX_JSON_ENTRY_BYTES
+        } else {
+            MAX_ASSET_ENTRY_BYTES
+        };
+        if entry.size() > limit {
+            return Err(RonaError::InvalidPackage(format!(
+                "Entri `{name}` melebihi batas ukuran {limit} byte"
+            )));
+        }
+        let buf = read_limited(&mut entry, limit, &name)?;
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+            return Err(RonaError::InvalidPackage(
+                "Total ukuran arsip melebihi batas yang diizinkan".into(),
+            ));
+        }
         match name.as_str() {
             "manifest.json" => manifest_raw = Some(buf),
             "scene.json" => scene_raw = Some(buf),
@@ -256,6 +326,12 @@ fn read_package_zip<R: Read + Seek>(reader: R) -> Result<Package, RonaError> {
         Some(bytes) => serde_json::from_slice(&bytes)?,
         None => Manifest::from_scene(&scene),
     };
+    if manifest.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(RonaError::InvalidPackage(format!(
+            "schema_version {} tidak didukung (maksimum {CURRENT_SCHEMA_VERSION}); perbarui aplikasi",
+            manifest.schema_version
+        )));
+    }
 
     Ok(Package {
         manifest,
@@ -263,4 +339,86 @@ fn read_package_zip<R: Read + Seek>(reader: R) -> Result<Package, RonaError> {
         assets,
         thumbnail_png,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn scene_json() -> Vec<u8> {
+        serde_json::to_vec(&Scene::new("T", 640, 360, 30)).unwrap()
+    }
+
+    #[test]
+    fn roundtrip_preserves_scene_and_assets() {
+        let mut pkg = Package::from_scene(Scene::new("T", 640, 360, 30));
+        pkg.assets.insert("assets/a.bin".into(), vec![1, 2, 3]);
+        let bytes = save_package_bytes(&pkg).unwrap();
+        let loaded = load_package_bytes(&bytes).unwrap();
+        assert_eq!(loaded.scene, pkg.scene);
+        assert_eq!(loaded.assets.get("assets/a.bin"), Some(&vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn rejects_path_traversal_entries_on_read() {
+        let scene = scene_json();
+        for bad in ["assets/../evil", "/abs", "assets\\x", "assets//x", "C:/x"] {
+            let bytes = zip_with(&[("scene.json", &scene), (bad, b"x")]);
+            assert!(
+                matches!(load_package_bytes(&bytes), Err(RonaError::InvalidPackage(_))),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_asset_name_on_write() {
+        let mut pkg = Package::from_scene(Scene::new("T", 64, 64, 30));
+        pkg.assets.insert("../evil".into(), vec![0]);
+        assert!(matches!(
+            save_package_bytes(&pkg),
+            Err(RonaError::InvalidPackage(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_future_schema_version() {
+        let pkg = Package::from_scene(Scene::new("T", 64, 64, 30));
+        let mut manifest = serde_json::to_value(&pkg.manifest).unwrap();
+        manifest["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION + 1);
+        let bytes = zip_with(&[
+            ("scene.json", &scene_json()),
+            ("manifest.json", &serde_json::to_vec(&manifest).unwrap()),
+        ]);
+        assert!(matches!(
+            load_package_bytes(&bytes),
+            Err(RonaError::InvalidPackage(_))
+        ));
+    }
+
+    #[test]
+    fn read_limited_enforces_limit() {
+        assert!(read_limited(&[0u8; 10][..], 10, "x").is_ok());
+        assert!(read_limited(&[0u8; 11][..], 10, "x").is_err());
+    }
+
+    #[test]
+    fn missing_scene_is_invalid() {
+        let bytes = zip_with(&[("manifest.json", b"{}")]);
+        assert!(load_package_bytes(&bytes).is_err());
+    }
 }

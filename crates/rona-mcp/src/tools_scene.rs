@@ -109,17 +109,39 @@ impl RonaMcpSession {
         {
             self.scene.root.name = name.to_string();
         }
-        if let Some(w) = args.get("width").and_then(Value::as_u64) {
-            self.scene.width = (w as u32).max(64);
+        if let Some(w_val) = args.get("width") {
+            let w = w_val
+                .as_u64()
+                .ok_or_else(|| "'width' harus berupa bilangan bulat positif (64..=16384)".to_string())?;
+            if !(64..=16_384).contains(&w) {
+                return Err(format!("'width' ({w}) di luar rentang yang diizinkan (64..=16384)"));
+            }
+            self.scene.width = w as u32;
         }
-        if let Some(h) = args.get("height").and_then(Value::as_u64) {
-            self.scene.height = (h as u32).max(64);
+        if let Some(h_val) = args.get("height") {
+            let h = h_val
+                .as_u64()
+                .ok_or_else(|| "'height' harus berupa bilangan bulat positif (64..=16384)".to_string())?;
+            if !(64..=16_384).contains(&h) {
+                return Err(format!("'height' ({h}) di luar rentang yang diizinkan (64..=16384)"));
+            }
+            self.scene.height = h as u32;
         }
-        if let Some(fps) = args.get("fps").and_then(Value::as_u64) {
-            self.scene.fps = (fps as u32).max(1);
+        if let Some(fps_val) = args.get("fps") {
+            let fps = fps_val
+                .as_u64()
+                .ok_or_else(|| "'fps' harus berupa bilangan bulat positif (1..=240)".to_string())?;
+            if !(1..=240).contains(&fps) {
+                return Err(format!("'fps' ({fps}) di luar rentang yang diizinkan (1..=240)"));
+            }
+            self.scene.fps = fps as u32;
         }
-        if let Some(dur) = args.get("duration").and_then(Value::as_f64) {
-            self.scene.root.timing.duration = Some(dur.max(0.0));
+        if let Some(dur_val) = args.get("duration") {
+            let dur = dur_val
+                .as_f64()
+                .filter(|d| d.is_finite() && (0.0..=86_400.0).contains(d))
+                .ok_or_else(|| "'duration' harus berupa angka finit dalam rentang 0..=86400 detik".to_string())?;
+            self.scene.root.timing.duration = Some(dur);
         }
         Ok(json!({
             "ok": true,
@@ -501,15 +523,24 @@ impl RonaMcpSession {
             .get("words")
             .and_then(Value::as_array)
             .ok_or_else(|| "Missing 'words' array".to_string())?;
-        let words_per_caption = args
+        let raw_wpc = args
             .get("words_per_caption")
             .and_then(Value::as_u64)
-            .unwrap_or(4)
-            .max(1) as usize;
+            .unwrap_or(4);
+        if !(1..=64).contains(&raw_wpc) {
+            return Err(format!(
+                "'words_per_caption' ({raw_wpc}) harus berada dalam rentang 1..=64"
+            ));
+        }
+        let words_per_caption = raw_wpc as usize;
         let font_size = args
             .get("font_size")
             .and_then(Value::as_f64)
-            .unwrap_or(54.0) as f32;
+            .unwrap_or(54.0);
+        if !font_size.is_finite() || !(4.0..=1024.0).contains(&font_size) {
+            return Err("'font_size' harus berada dalam rentang 4..=1024".to_string());
+        }
+        let font_size = font_size as f32;
         let highlight_hex = args
             .get("highlight_color")
             .and_then(Value::as_str)
@@ -669,16 +700,30 @@ impl RonaMcpSession {
             .max(0.0);
         let doc_w = self.scene.width.max(1);
         let doc_h = self.scene.height.max(1);
-        let out_w = args
-            .get("width")
-            .and_then(Value::as_u64)
-            .map(|w| (w as u32).max(1))
-            .unwrap_or(doc_w);
-        let out_h = args
-            .get("height")
-            .and_then(Value::as_u64)
-            .map(|h| (h as u32).max(1))
-            .unwrap_or(doc_h);
+        let out_w = match args.get("width") {
+            Some(v) => {
+                let w = v
+                    .as_u64()
+                    .ok_or_else(|| "'width' preview harus berupa bilangan bulat positif (1..=8192)".to_string())?;
+                if !(1..=8192).contains(&w) {
+                    return Err(format!("'width' preview ({w}) melebihi batas 1..=8192"));
+                }
+                w as u32
+            }
+            None => doc_w.min(8192),
+        };
+        let out_h = match args.get("height") {
+            Some(v) => {
+                let h = v
+                    .as_u64()
+                    .ok_or_else(|| "'height' preview harus berupa bilangan bulat positif (1..=8192)".to_string())?;
+                if !(1..=8192).contains(&h) {
+                    return Err(format!("'height' preview ({h}) melebihi batas 1..=8192"));
+                }
+                h as u32
+            }
+            None => doc_h.min(8192),
+        };
         let bg_hex = args.get("bg_hex").and_then(Value::as_str);
 
         let mut eval_ctx = EvalContext::new().with_inputs(self.inputs.clone());
@@ -691,8 +736,9 @@ impl RonaMcpSession {
             .with_background_opt(bg_hex.map(ToOwned::to_owned));
         let mut ctx = RenderContext::new_headless(cfg)
             .map_err(|e| format!("Failed to initialize headless RenderContext: {e}"))?;
+        let store = AssetStore::empty().with_allowed_roots(&self.input_roots);
         let rgba = ctx
-            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .render_to_rgba(&plan, None, &store)
             .map_err(|e| format!("Headless frame render failed: {e}"))?;
 
         let img = image::RgbaImage::from_raw(out_w, out_h, rgba)

@@ -166,7 +166,7 @@ impl StudioController {
 
     pub fn load_external_packages(&mut self, dir: Option<&str>) -> Result<Value, String> {
         let path = match dir {
-            Some(d) if !d.trim().is_empty() => std::path::PathBuf::from(d.trim()),
+            Some(d) if !d.trim().is_empty() => studio_extra::validate_dir_path(d, true)?,
             _ => Self::default_external_packages_dir()
                 .ok_or_else(|| "Direktori home tidak ditemukan".to_string())?,
         };
@@ -175,7 +175,29 @@ impl StudioController {
     }
 
     pub fn register_package_files(&mut self, files: Vec<(String, String)>) -> Result<Value, String> {
-        let _ = self.core.register_package_files(files);
+        const MAX_PACKAGE_FILES: usize = 2_048;
+        const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
+        if files.len() > MAX_PACKAGE_FILES {
+            return Err(format!("Terlalu banyak berkas paket ({} > {MAX_PACKAGE_FILES})", files.len()));
+        }
+        let mut total = 0usize;
+        let mut sanitized = Vec::with_capacity(files.len());
+        for (rel, content) in files {
+            let norm = rel.replace('\\', "/");
+            if norm.is_empty()
+                || norm.starts_with('/')
+                || norm.contains([':', '\0'])
+                || norm.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return Err(format!("Path berkas paket tidak aman: '{rel}'"));
+            }
+            total = total.saturating_add(norm.len()).saturating_add(content.len());
+            if total > MAX_PACKAGE_BYTES {
+                return Err("Ukuran total berkas paket melebihi batas 32 MiB".to_string());
+            }
+            sanitized.push((norm, content));
+        }
+        let _ = self.core.register_package_files(sanitized);
         Ok(self.snapshot())
     }
 
@@ -444,13 +466,11 @@ impl StudioController {
     /// Menyimpan proyek aktif sebagai paket portabel `.rona` (ZIP: manifest + scene + assets).
     pub fn save_project(&mut self, path_opt: Option<&str>) -> Result<Value, String> {
         let target: PathBuf = match path_opt.map(|p| p.trim().trim_matches('"')).filter(|p| !p.is_empty()) {
-            Some(p) => {
-                let mut pb = PathBuf::from(p);
-                if pb.extension().is_none() {
-                    pb.set_extension(rona_core::RONA_EXTENSION);
-                }
-                pb
-            }
+            Some(p) => studio_extra::validate_output_file_path(
+                p,
+                &[rona_core::RONA_EXTENSION],
+                Some(rona_core::RONA_EXTENSION),
+            )?,
             None => self
                 .current_path
                 .clone()
@@ -461,7 +481,8 @@ impl StudioController {
         // Sematkan file media yang sudah diimpor agar paket .rona bersifat portabel.
         for info in self.media.assets.values() {
             if let Ok(bytes) = std::fs::read(&info.path) {
-                let rel = format!("{}-{}", info.id, info.name);
+                let safe_name = studio_extra::sanitize_single_filename(&info.name, "asset.bin");
+                let rel = format!("{}-{safe_name}", info.id);
                 pkg.assets.insert(rel, bytes);
             }
         }
@@ -476,14 +497,54 @@ impl StudioController {
         Ok(self.snapshot())
     }
 
-    /// Membuka paket `.rona` dari disk dan memuat ulang `ViewportSession`.
+    /// Membuka paket `.rona` dari disk dan memuat ulang `ViewportSession` beserta aset terbundel.
     pub fn open_project(&mut self, path_str: &str) -> Result<Value, String> {
-        let trimmed = path_str.trim().trim_matches('"');
-        if trimmed.is_empty() {
-            return Err("Path file .rona tidak boleh kosong".to_string());
-        }
-        let target = PathBuf::from(trimmed);
+        let target = studio_extra::validate_input_file_path(
+            path_str,
+            Some(&[rona_core::RONA_EXTENSION]),
+        )?;
         let pkg = load_package(&target).map_err(|e| e.to_string())?;
+
+        // Pulihkan aset media terbundel dari paket `.rona` dengan mempertahankan UUID aslinya.
+        let mut restored_media = StudioMediaStore::new();
+        if !pkg.assets.is_empty() {
+            let cache_dir = std::env::temp_dir()
+                .join("evetry-studio-pkg")
+                .join(pkg.manifest.id.to_string());
+            if std::fs::create_dir_all(&cache_dir).is_ok() {
+                let mut sorted_keys: Vec<&String> = pkg.assets.keys().collect();
+                sorted_keys.sort();
+                for key in sorted_keys {
+                    let bytes = &pkg.assets[key];
+                    let rel = key.strip_prefix("assets/").unwrap_or(key.as_str());
+                    let (parsed_id, raw_name) = if rel.len() > 37 && rel.as_bytes()[36] == b'-' {
+                        match Uuid::parse_str(&rel[..36]) {
+                            Ok(uid) => (Some(uid), &rel[37..]),
+                            Err(_) => (None, rel),
+                        }
+                    } else {
+                        (None, rel)
+                    };
+                    let safe_name = studio_extra::sanitize_single_filename(raw_name, "asset.bin");
+                    let disk_name = match parsed_id {
+                        Some(uid) => format!("{uid}_{safe_name}"),
+                        None => safe_name.clone(),
+                    };
+                    let extracted_path = cache_dir.join(disk_name);
+                    if std::fs::write(&extracted_path, bytes).is_ok() {
+                        if let Ok(mut prepared) =
+                            StudioMediaStore::prepare_import_file(&extracted_path, |_, _| {})
+                        {
+                            if let Some(uid) = parsed_id {
+                                prepared.info.id = uid;
+                            }
+                            prepared.info.name = safe_name;
+                            restored_media.commit_prepared_media(prepared);
+                        }
+                    }
+                }
+            }
+        }
 
         let vw = self.core.session.camera.viewport_size.0.max(1);
         let vh = self.core.session.camera.viewport_size.1.max(1);
@@ -508,6 +569,8 @@ impl StudioController {
             session.scene.height,
         );
         self.stop_playback();
+        self.media.clear();
+        self.media = restored_media;
         self.core.session = session;
         self.sync_timeline_duration();
         self.current_path = Some(target);
@@ -972,10 +1035,7 @@ fn collect_audio_clips(
 
 /// Merender frame tunggal dari `ExportSnapshot` tanpa mengunci `StudioController`.
 pub fn run_export_png(snap: ExportSnapshot, output_path: &str) -> Result<String, String> {
-    let trimmed = output_path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return Err("Path output PNG tidak boleh kosong".to_string());
-    }
+    let target = studio_extra::validate_output_file_path(output_path, &["png"], Some("png"))?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
@@ -983,7 +1043,7 @@ pub fn run_export_png(snap: ExportSnapshot, output_path: &str) -> Result<String,
         &snap.scene,
         snap.current_time,
         Some(snap.bg_hex.clone()),
-        Path::new(trimmed),
+        &target,
         &assets,
         Some(&mut video_provider),
         Some(&script_rt),
@@ -993,11 +1053,8 @@ pub fn run_export_png(snap: ExportSnapshot, output_path: &str) -> Result<String,
 
 /// Merender mixdown audio WAV 48kHz stereo dari `ExportSnapshot` tanpa mengunci `StudioController`.
 pub fn run_export_wav(snap: ExportSnapshot, output_path: &str) -> Result<String, String> {
-    let trimmed = output_path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return Err("Path output WAV tidak boleh kosong".to_string());
-    }
-    rona_export::export_wav(&snap.scene, &snap.audio_clips, Path::new(trimmed))
+    let target = studio_extra::validate_output_file_path(output_path, &["wav"], Some("wav"))?;
+    rona_export::export_wav(&snap.scene, &snap.audio_clips, &target)
         .map_err(|e| e.to_string())
 }
 
@@ -1015,14 +1072,14 @@ pub fn run_export_image_sequence_with_progress<F>(
 where
     F: FnMut(rona_export::ExportProgress),
 {
-    let trimmed = dir_path.trim().trim_matches('"');
+    let target_dir = studio_extra::validate_dir_path(dir_path, false)?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
     let stats = rona_export::export_image_sequence(
         &snap.scene,
         Some(snap.bg_hex.clone()),
-        Path::new(trimmed),
+        &target_dir,
         &assets,
         Some(&mut video_provider),
         Some(&script_rt),
@@ -1051,7 +1108,7 @@ pub fn run_export_mp4_with_progress<F>(
 where
     F: FnMut(rona_export::ExportProgress),
 {
-    let trimmed = output_path.trim().trim_matches('"');
+    let target = studio_extra::validate_output_file_path(output_path, &["mp4"], Some("mp4"))?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
@@ -1062,7 +1119,7 @@ where
     let stats = rona_export::export_mp4(
         &snap.scene,
         &snap.audio_clips,
-        Path::new(trimmed),
+        &target,
         opts,
         &assets,
         Some(&mut video_provider),
@@ -1132,7 +1189,11 @@ pub fn run_export_image(
     output_path: &str,
     params: ImageExportParams,
 ) -> Result<String, String> {
-    let trimmed = output_path.trim().trim_matches('"');
+    let target = studio_extra::validate_output_file_path(
+        output_path,
+        &["png", "jpg", "jpeg", "webp", "svg"],
+        None,
+    )?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
@@ -1146,7 +1207,7 @@ pub fn run_export_image(
         &snap.scene,
         snap.current_time,
         opts,
-        Path::new(trimmed),
+        &target,
         &assets,
         Some(&mut video_provider),
         Some(&script_rt),
@@ -1164,7 +1225,11 @@ pub fn run_export_video_with_progress<F>(
 where
     F: FnMut(rona_export::ExportProgress),
 {
-    let trimmed = output_path.trim().trim_matches('"');
+    let target = studio_extra::validate_output_file_path(
+        output_path,
+        &["mp4", "mov", "webm", "gif"],
+        None,
+    )?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
@@ -1192,7 +1257,7 @@ where
     let stats = rona_export::export_video(
         &snap.scene,
         &snap.audio_clips,
-        Path::new(trimmed),
+        &target,
         opts,
         &assets,
         Some(&mut video_provider),

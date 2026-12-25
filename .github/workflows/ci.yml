@@ -5,16 +5,65 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
-    name: Build & Test (Windows)
-    runs-on: windows-latest
+  frontend:
+    name: Frontend Typecheck & Build (Bun)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/evetry-studio
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript check & Vite production build
+        run: bun run build
+
+  security-audit:
+    name: Rust Dependency Audit
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  build-and-test:
+    name: Build, Clippy & Test (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Setup Bun (for Tauri frontend dist)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Build frontend dist for Tauri check
+        working-directory: apps/evetry-studio
+        run: |
+          bun install --frozen-lockfile
+          bun run build
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -24,22 +73,38 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\ffmpeg
-          key: ffmpeg-n9.1-win64-lgpl-shared-v2
+          key: ffmpeg-n7.1-win64-lgpl-shared-v3
 
-      - name: Setup FFmpeg SDK & LLVM (Windows)
+      - name: Setup FFmpeg SDK & LLVM with SHA-256 verification (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ffmpegRoot = "C:\ffmpeg"
           if (-not (Test-Path (Join-Path $ffmpegRoot "include"))) {
-            $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+            $baseUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+            $assetName = "ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+            $zipPath = Join-Path $env:RUNNER_TEMP $assetName
+            $sumsPath = Join-Path $env:RUNNER_TEMP "checksums.sha256"
             $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
-            Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip" -OutFile $zipPath
+
+            Invoke-WebRequest -Uri "$baseUrl/$assetName" -OutFile $zipPath
+            Invoke-WebRequest -Uri "$baseUrl/checksums.sha256" -OutFile $sumsPath
+
+            $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match [regex]::Escape($assetName) } | Select-Object -First 1
+            if (-not $expectedLine -or $expectedLine -notmatch '^([0-9a-fA-F]{64})\s+') {
+              throw "Gagal menemukan entri SHA-256 valid untuk $assetName di checksums.sha256"
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Verifikasi SHA-256 FFmpeg gagal! Expected=$expectedHash Actual=$actualHash"
+            }
+
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
             if (Test-Path $ffmpegRoot) { Remove-Item -Recurse -Force $ffmpegRoot }
             Move-Item -Path $inner.FullName -Destination $ffmpegRoot
-            Remove-Item -Force $zipPath
+            Remove-Item -Force $zipPath, $sumsPath
             Remove-Item -Recurse -Force $extractDir
           }
           "FFMPEG_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -50,13 +115,18 @@ jobs:
           }
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Check workspace
-        run: cargo check --workspace
+      - name: Clippy workspace (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run rona-core unit tests
-        run: cargo test -p rona-core
+      - name: Run workspace unit tests
+        run: cargo test --workspace
 
       - name: Run rona-render golden visual regression tests
         env:
           WGPU_BACKEND: dx12
         run: cargo test -p rona-render --test golden -- --test-threads=1 --nocapture
+
+      - name: Check & test Evetry Studio Tauri host
+        run: |
+          cargo clippy --manifest-path apps/evetry-studio/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path apps/evetry-studio/src-tauri/Cargo.toml --lib

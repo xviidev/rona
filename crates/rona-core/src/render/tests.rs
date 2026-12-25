@@ -556,3 +556,74 @@ fn composition_propagates_internal_audio_to_main_plan() {
     assert!((plan.audio_items[0].volume - 0.5).abs() < 1e-4);
     assert!((plan.audio_items[0].speed - 1.5).abs() < 1e-4);
 }
+
+#[test]
+fn mutual_mask_cycle_and_excessive_tree_depth_are_caught_and_never_overflow() {
+    use crate::style::{eval_warp_surface, MaskCombineMode, MaskKind, MaskSpec};
+    use crate::validate::{ValidationCode, MAX_SCENE_DEPTH};
+
+    // 1. Siklus mask 2-node (A -> B -> A)
+    let mut scene = Scene::new("MaskCycleTest", 640, 360, 30);
+    let mut a = Node::new("A", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0));
+    let mut b = Node::new("B", Content::Shape(ShapeGeometry::Ellipse))
+        .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0));
+    let a_id = a.id;
+    let b_id = b.id;
+    a.style.masks.push(MaskSpec {
+        mask_node_id: Some(b_id),
+        kind: MaskKind::Alpha,
+        mode: MaskCombineMode::Add,
+        feather: 0.0,
+        keep_mask_visible: true,
+    });
+    b.style.masks.push(MaskSpec {
+        mask_node_id: Some(a_id),
+        kind: MaskKind::Alpha,
+        mode: MaskCombineMode::Add,
+        feather: 0.0,
+        keep_mask_visible: true,
+    });
+    scene.root.children.push(a);
+    scene.root.children.push(b);
+
+    let issues = scene.validate();
+    assert!(
+        issues.iter().any(|i| i.code == ValidationCode::MaskCycle),
+        "expected MaskCycle validation error, got {issues:?}"
+    );
+    // Evaluator juga harus selamat tanpa stack overflow meskipun dipanggil langsung.
+    let plan = evaluate_scene(&scene, 0.0, &EvalContext::default());
+    assert!(plan.items.len() >= 2);
+
+    // 2. Pohon melebihi MAX_SCENE_DEPTH
+    let mut leaf = Node::new("Leaf", Content::Shape(ShapeGeometry::Rect));
+    for idx in 0..(MAX_SCENE_DEPTH + 10) {
+        leaf = Node::empty(format!("Wrap {idx}")).with_child(leaf);
+    }
+    let mut deep_scene = Scene::new("Deep", 320, 320, 30);
+    deep_scene.root.children.push(leaf);
+    let deep_issues = deep_scene.validate();
+    assert!(
+        deep_issues
+            .iter()
+            .any(|i| i.code == ValidationCode::MaxDepthExceeded),
+        "expected MaxDepthExceeded, got {deep_issues:?}"
+    );
+    let deep_plan = evaluate_scene(&deep_scene, 0.0, &EvalContext::default());
+    assert!(deep_plan.items.len() <= MAX_SCENE_DEPTH + 2);
+
+    // 3. eval_warp_surface aman untuk grid tak valid (0x0, 1x4, panjang points salah)
+    assert_eq!(
+        eval_warp_surface(0, 0, &[], 0.25, 0.75, 1.0),
+        Vec2::new(0.25, 0.75)
+    );
+    assert_eq!(
+        eval_warp_surface(1, 4, &[Vec2::ZERO; 4], 0.5, 0.5, 1.0),
+        Vec2::new(0.5, 0.5)
+    );
+    assert_eq!(
+        eval_warp_surface(4, 4, &[Vec2::ZERO; 3], 0.3, 0.6, 1.0),
+        Vec2::new(0.3, 0.6)
+    );
+}

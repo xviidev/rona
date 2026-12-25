@@ -563,10 +563,15 @@ export interface KeymapConfig {
   from_center: KeyChoice;
   bypass_snap: KeyChoice;
   edit_pivot?: KeyChoice;
+  scale_mode?: KeyChoice;
   pan_button: "middle" | "right";
 }
 
-export type TextResizeBehavior = "hybrid" | "box_only";
+export type TextResizeBehavior =
+  | "hybrid"
+  | "box_only"
+  | "reflow_only"
+  | "scale_font_always";
 
 export interface InteractionConfig {
   read_only: boolean;
@@ -1021,6 +1026,13 @@ export interface ScriptValidationResult {
   column?: number | null;
 }
 
+export type PackagePreviewKind =
+  | "effect"
+  | "transition"
+  | "animation"
+  | "shape"
+  | "element";
+
 export interface ScriptRunResult {
   ok: boolean;
   error?: string | null;
@@ -1028,6 +1040,7 @@ export interface ScriptRunResult {
   overrides: Record<string, unknown>;
   mutations_applied: number;
   engine?: string;
+  state?: StudioState;
 }
 
 

@@ -207,6 +207,25 @@ pub fn evaluate_scene_simple(scene: &Scene, time: f64) -> RenderPlan {
 
 /// Evaluasi deterministik & *stateless* sebuah `Scene` pada `time` (detik).
 pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> RenderPlan {
+    evaluate_scene_with_depth(scene, time, ctx, 0)
+}
+
+pub(super) fn evaluate_scene_with_depth(
+    scene: &Scene,
+    time: f64,
+    ctx: &EvalContext<'_>,
+    base_depth: usize,
+) -> RenderPlan {
+    if base_depth > crate::validate::MAX_SCENE_DEPTH {
+        return RenderPlan {
+            time,
+            width: scene.width,
+            height: scene.height,
+            items: Vec::new(),
+            audio_items: Vec::new(),
+            script_controlled_nodes: HashMap::new(),
+        };
+    }
     let mut merged_inputs = HashMap::new();
     for def in &scene.inputs {
         merged_inputs.insert(def.key.clone(), def.default_value.clone());
@@ -266,7 +285,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
     let mut items = Vec::new();
     let mut audio_items = Vec::new();
     let mut mask_hidden: HashSet<Uuid> = HashSet::new();
-    collect_hidden_mask_ids(&active_scene.root, &mut mask_hidden);
+    collect_hidden_mask_ids(&active_scene.root, base_depth, &mut mask_hidden);
 
     let text_script_ctx = ctx.script_runtime.map(|_| ScriptEvalContext {
         time,
@@ -280,6 +299,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
         local_time: time,
     });
 
+    let mut active_masks: HashSet<Uuid> = HashSet::new();
     eval_node(
         active_scene,
         &active_scene.root,
@@ -293,6 +313,8 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
         &mut items,
         &mut audio_items,
         None,
+        base_depth,
+        &mut active_masks,
     );
 
     // Sembunyikan node masker yang tidak menandai `keep_mask_visible`.

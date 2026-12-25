@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, Poll, Waker};
 
 pub(crate) const COMPOSITE_WGSL: &str = include_str!("shaders/composite.wgsl");
 pub(crate) const MASK_WGSL: &str = include_str!("shaders/mask.wgsl");
@@ -14,20 +14,11 @@ pub(crate) const GLYPH_ATLAS_WGSL: &str = include_str!("shaders/glyph_atlas.wgsl
 
 const PIPELINE_CACHE_CAP: usize = 64;
 
-pub(crate) fn block_on_sync<F: Future>(mut fut: F) -> F::Output {
-    fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    fn wake(_: *const ()) {}
-    fn wake_by_ref(_: *const ()) {}
-    fn drop_waker(_: *const ()) {}
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
-
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+pub(crate) fn block_on_sync<F: Future>(fut: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(fut);
     loop {
-        match Pin::as_mut(&mut fut).poll(&mut cx) {
+        match fut.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::yield_now(),
         }

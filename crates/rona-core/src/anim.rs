@@ -440,13 +440,12 @@ fn spring_eval(t: f32, stiffness: f32, damping: f32, mass: f32) -> f32 {
     let c = damping.max(0.01);
     let omega0 = (k / m).sqrt();
     let zeta = c / (2.0 * (k * m).sqrt());
-    let val = if zeta < 1.0 {
+    if zeta < 1.0 {
         let wd = omega0 * (1.0 - zeta * zeta).sqrt();
         1.0 - (-zeta * omega0 * t).exp() * ((wd * t).cos() + (zeta * omega0 / wd) * (wd * t).sin())
     } else {
         1.0 - (-omega0 * t).exp() * (1.0 + omega0 * t)
-    };
-    val
+    }
 }
 
 fn cubic_bezier_eval(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {

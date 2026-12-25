@@ -8,7 +8,7 @@ use rona_core::{Bindable, Content, Frame, MediaFit, Node, ScriptEvalContext, Vec
 use serde_json::{json, Value};
 
 use crate::helpers::{
-    find_node_by_id, find_node_by_id_mut, parse_ai_capability, serialize_ai_output, slugify,
+    find_node_by_id, find_node_by_id_mut, parse_ai_capability, sanitize_filename, serialize_ai_output, slugify,
 };
 use crate::RonaMcpSession;
 
@@ -43,6 +43,32 @@ fn collect_asset_refs(node: &Node, out: &mut Vec<Value>) {
 }
 
 impl RonaMcpSession {
+    /// Memvalidasi path berkas masukan dari agen sebelum dikirim ke provider AI.
+    ///
+    /// Path harus ada, berupa berkas, dan berada di bawah salah satu `input_roots` atau
+    /// `asset_output_dir`. Tanpa root yang dikonfigurasi, semua path ditolak (aman secara
+    /// default: agen tidak boleh mengirim berkas lokal sembarang ke layanan cloud).
+    pub(crate) fn resolve_input_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let canonical = std::fs::canonicalize(raw)
+            .map_err(|e| format!("File '{raw}' tidak dapat diakses: {e}"))?;
+        if !canonical.is_file() {
+            return Err(format!("'{raw}' bukan berkas"));
+        }
+        let allowed = self
+            .input_roots
+            .iter()
+            .chain(self.asset_output_dir.iter())
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .any(|root| canonical.starts_with(&root));
+        if allowed {
+            Ok(canonical)
+        } else {
+            Err(format!(
+                "File '{raw}' berada di luar direktori yang diizinkan; konfigurasikan input_roots atau asset_output_dir"
+            ))
+        }
+    }
+
     pub(crate) fn tool_get_rona_api(&self, _args: &Value) -> Result<Value, String> {
         let catalog = rona_script::build_script_catalog(&self.catalog);
         Ok(json!({
@@ -95,7 +121,11 @@ impl RonaMcpSession {
             local_time: time,
         };
 
-        let out = runtime.run_eval(script, &mut self.scene, &ctx)?;
+        // Jalankan pada salinan kerja: skrip yang gagal di tengah jalan tidak boleh meninggalkan
+        // scene dalam keadaan termutasi sebagian.
+        let mut working = self.scene.clone();
+        let out = runtime.run_eval(script, &mut working, &ctx)?;
+        self.scene = working;
         for (k, v) in &out.overrides {
             self.inputs.insert(k.clone(), v.clone());
         }
@@ -191,7 +221,7 @@ impl RonaMcpSession {
         let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
         let mut inputs = Vec::new();
         if let Some(fp) = args.get("file_path").and_then(Value::as_str) {
-            inputs.push(AiMediaInput::FilePath(PathBuf::from(fp)));
+            inputs.push(AiMediaInput::FilePath(self.resolve_input_path(fp)?));
         }
 
         let req = AiRequest {
@@ -248,12 +278,12 @@ impl RonaMcpSession {
         };
 
         let saved_path = if let Some(ref dir) = self.asset_output_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let out_name = if filename.is_empty() {
-                format!("{}.png", slugify(name))
-            } else {
-                filename.clone()
-            };
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create asset directory: {e}"))?;
+            // `filename` berasal dari provider AI (tak tepercaya): wajib dinormalisasi agar
+            // tidak bisa menulis ke luar `asset_output_dir`.
+            let out_name = sanitize_filename(&filename)
+                .unwrap_or_else(|| format!("{}.png", slugify(name)));
             let full = dir.join(&out_name);
             std::fs::write(&full, &bytes)
                 .map_err(|e| format!("Failed to write generated asset: {e}"))?;
@@ -312,7 +342,7 @@ impl RonaMcpSession {
             provider_id,
             prompt: None,
             params: args.get("params").cloned().unwrap_or_else(|| json!({})),
-            inputs: vec![AiMediaInput::FilePath(PathBuf::from(file_path))],
+            inputs: vec![AiMediaInput::FilePath(self.resolve_input_path(file_path)?)],
         };
         let cancel = AtomicBool::new(false);
         let output = self

@@ -182,7 +182,7 @@ export default function App() {
       const isMainVideo = mode === "reel" && role === REEL_TRACK_VIDEO;
       const videoClips = isMainVideo ? partitionReelLayers(layers).video : [];
       const startTime = isMainVideo
-        ? computeVideoTrackTail(videoClips, asset?.duration ?? 5.0)
+        ? computeVideoTrackTail(videoClips, asset?.duration_secs ?? 5.0)
         : null;
       await runAction(
         asOverlay ? "Ditambahkan sebagai overlay" : "Ditambahkan ke timeline",

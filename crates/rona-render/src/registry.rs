@@ -299,7 +299,11 @@ fn resolve_shader_source(
             .bundled_asset(path)
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(ToOwned::to_owned)
-            .or_else(|| file_loader(path)),
+            .or_else(|| {
+                assets
+                    .resolve_local_path(path)
+                    .and_then(|p| p.to_str().and_then(file_loader))
+            }),
         _ => None,
     }
 }
@@ -331,14 +335,9 @@ fn resolve_pass_asset_textures(
                 .bundled_asset(trimmed)
                 .map(|b| b.to_vec())
                 .or_else(|| {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        std::fs::read(trimmed).ok()
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        None
-                    }
+                    assets
+                        .resolve_local_path(trimmed)
+                        .and_then(|p| std::fs::read(p).ok())
                 });
             let Some(bytes) = bytes_owned else {
                 continue;

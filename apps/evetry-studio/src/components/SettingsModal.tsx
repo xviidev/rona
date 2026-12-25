@@ -1011,7 +1011,7 @@ export function SettingsModal({
                       <div className="grid grid-cols-2 gap-4 pt-1">
                         <StackedSliderRow
                           label="Hit Radius"
-                          value={gizmo.handle_hit_radius_px}
+                          value={gizmo.handle_hit_radius_px ?? 12}
                           min={6}
                           max={28}
                           step={1}
@@ -1020,7 +1020,7 @@ export function SettingsModal({
                         />
                         <StackedSliderRow
                           label="Rotate Stem"
-                          value={gizmo.rotate_stem_px}
+                          value={gizmo.rotate_stem_px ?? 30}
                           min={12}
                           max={64}
                           step={2}
@@ -1050,7 +1050,7 @@ export function SettingsModal({
                     />
                     <SwitchRow
                       label="Modifier for Pivot"
-                      checked={interaction.require_modifier_for_pivot}
+                      checked={Boolean(interaction.require_modifier_for_pivot)}
                       onCheckedChange={(v) => patchInteraction("require_modifier_for_pivot", v)}
                     />
                     <SwitchRow
@@ -1083,7 +1083,7 @@ export function SettingsModal({
                       <div key={field} className="py-1">
                         <SelectRow
                           label={label}
-                          value={keymap[field]}
+                          value={keymap[field] ?? "shift"}
                           controlWidth={104}
                           options={KEY_OPTIONS.map((k) => ({ value: k, label: k.toUpperCase() }))}
                           onChange={(v) => setKey(field, v as KeyChoice)}

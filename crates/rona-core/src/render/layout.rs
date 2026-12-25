@@ -108,22 +108,27 @@ pub(super) fn compute_hybrid_layout(
             }
 
             // Pecah ke baris/kolom (lines) jika `wrap` aktif.
-            let mut lines: Vec<Vec<(usize, f32, f32)>> = vec![Vec::new()];
+            let mut lines: Vec<Vec<(usize, f32, f32)>> = Vec::new();
+            let mut cur_line: Vec<(usize, f32, f32)> = Vec::new();
             let mut cur_main = 0.0_f32;
             for item in sizes {
                 let item_main = if is_row { item.1 } else { item.2 };
-                let need = if lines.last().unwrap().is_empty() {
+                let need = if cur_line.is_empty() {
                     item_main
                 } else {
                     cur_main + main_gap + item_main
                 };
-                if layout.wrap && main_limit > 0.0 && !lines.last().unwrap().is_empty() && need > main_limit {
-                    lines.push(vec![item]);
+                if layout.wrap && main_limit > 0.0 && !cur_line.is_empty() && need > main_limit {
+                    lines.push(cur_line);
+                    cur_line = vec![item];
                     cur_main = item_main;
                 } else {
-                    lines.last_mut().unwrap().push(item);
+                    cur_line.push(item);
                     cur_main = need;
                 }
+            }
+            if !cur_line.is_empty() {
+                lines.push(cur_line);
             }
 
             let mut cross_cursor = 0.0_f32;

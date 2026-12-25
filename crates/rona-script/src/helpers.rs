@@ -619,8 +619,30 @@ fn fn_span(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
     json_to_js(&make_rich_span(v, patch), ctx)
 }
 
+/// Waktu referensi deterministik (`2026-01-01 00:00:00` + `eval_ctx.time`, atau override `inputs.__now_iso`)
+/// agar `now()` dan `format_date()` menghasilkan frame identik di preview, scrubbing, dan ekspor.
+fn deterministic_datetime_from_ctx(ctx: &Context) -> NaiveDateTime {
+    let base = NaiveDate::from_ymd_opt(2026, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .expect("valid epoch");
+    crate::host::with_bridge(ctx, |b| {
+        if let Some(iso) = b.eval_ctx.inputs.get("__now_iso").and_then(Value::as_str) {
+            if let Ok(parsed) = parse_naive_datetime(iso) {
+                return Ok(parsed);
+            }
+        }
+        let ms = if b.eval_ctx.time.is_finite() {
+            (b.eval_ctx.time * 1000.0).round() as i64
+        } else {
+            0
+        };
+        Ok(base + chrono::TimeDelta::milliseconds(ms))
+    })
+    .unwrap_or(base)
+}
+
 fn fn_now(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let now = chrono::Local::now();
+    let now = deterministic_datetime_from_ctx(ctx);
     json_to_js(
         &json!({
             "year": now.year(),
@@ -673,7 +695,7 @@ fn fn_format_date(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
                 .ok_or_else(|| JsNativeError::error().with_message("Tanggal tidak valid"))?
         }
     } else {
-        chrono::Local::now().naive_local()
+        deterministic_datetime_from_ctx(ctx)
     };
 
     let fmt = if args.get_or_undefined(1).is_undefined() || args.get_or_undefined(1).is_null() {
@@ -1007,5 +1029,58 @@ pub(crate) fn register_helpers(ctx: &mut Context) -> JsResult<()> {
         }
     }
 
+    // `Math.random` & `Date.now` dibuat deterministik: preview, scrubbing, dan export harus
+    // menghasilkan frame identik untuk waktu yang sama.
+    let global = ctx.global_object();
+    for (holder, prop, func) in [
+        ("Math", "random", math_random as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>),
+        ("Date", "now", date_now as fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>),
+    ] {
+        if let Ok(h) = global.get(js_string!(holder), ctx) {
+            if let Some(obj) = h.as_object() {
+                let f = boa_engine::object::FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_fn_ptr(func),
+                )
+                .name(js_string!(prop))
+                .length(0)
+                .build();
+                obj.set(js_string!(prop), f, false, ctx)?;
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Seed PRNG deterministik (FNV-1a) dari waktu evaluasi dan node pemilik skrip.
+pub(crate) fn seed_from_eval(e: &rona_core::ScriptEvalContext) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&e.time.to_bits().to_le_bytes());
+    if let Some(id) = &e.current_node_id {
+        feed(id.as_bytes());
+    }
+    h
+}
+
+fn math_random(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge_mut(ctx, |b| {
+        // SplitMix64
+        b.rng_state = b.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = b.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        Ok(JsValue::from((z >> 11) as f64 / (1u64 << 53) as f64))
+    })
+}
+
+fn date_now(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge_mut(ctx, |b| Ok(JsValue::from((b.eval_ctx.time * 1000.0).floor())))
 }

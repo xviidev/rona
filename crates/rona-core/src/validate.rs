@@ -1,6 +1,6 @@
 //! Validasi struktural & invarian dokumen `Scene` (Schema v1).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -8,6 +8,9 @@ use uuid::Uuid;
 use crate::content::Content;
 use crate::primitives::Length;
 use crate::scene::{Node, Scene};
+
+/// Batas kedalaman maksimum pohon `Node` / `Composition` bersarang untuk mencegah stack overflow.
+pub const MAX_SCENE_DEPTH: usize = 128;
 
 /// Tingkat keparahan temuan validasi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +31,8 @@ pub enum ValidationCode {
     InvalidDimensions,
     InvalidPlaybackSpeed,
     SelfMaskReference,
+    MaskCycle,
+    MaxDepthExceeded,
     DanglingMaskReference,
     DanglingTransitionTarget,
     EmptyEffectId,
@@ -76,8 +81,10 @@ impl Scene {
         }
 
         let mut all_ids = HashSet::new();
-        collect_ids_and_duplicates(&self.root, &mut all_ids, &mut issues);
-        validate_node_recursive(&self.root, &all_ids, &mut issues);
+        let mut mask_edges: HashMap<Uuid, (String, Vec<Uuid>)> = HashMap::new();
+        collect_ids_and_duplicates(&self.root, 0, &mut all_ids, &mut mask_edges, &mut issues);
+        detect_mask_cycles(&mask_edges, &mut issues);
+        validate_node_recursive(&self.root, 0, &all_ids, &mut issues);
         issues
     }
 
@@ -108,9 +115,21 @@ fn push_issue(
 
 fn collect_ids_and_duplicates(
     node: &Node,
+    depth: usize,
     seen: &mut HashSet<Uuid>,
+    mask_edges: &mut HashMap<Uuid, (String, Vec<Uuid>)>,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if depth > MAX_SCENE_DEPTH {
+        push_issue(
+            issues,
+            node,
+            ValidationSeverity::Error,
+            ValidationCode::MaxDepthExceeded,
+            format!("Kedalaman pohon node melebihi batas maksimum ({MAX_SCENE_DEPTH})"),
+        );
+        return;
+    }
     if !seen.insert(node.id) {
         push_issue(
             issues,
@@ -120,8 +139,62 @@ fn collect_ids_and_duplicates(
             format!("Duplikasi UUID node ditemukan di dalam pohon: {}", node.id),
         );
     }
+    let targets: Vec<Uuid> = node
+        .style
+        .masks
+        .iter()
+        .filter_map(|m| m.mask_node_id)
+        .filter(|mid| *mid != node.id)
+        .collect();
+    if !targets.is_empty() {
+        mask_edges.insert(node.id, (node.name.clone(), targets));
+    }
     for child in &node.children {
-        collect_ids_and_duplicates(child, seen, issues);
+        collect_ids_and_duplicates(child, depth + 1, seen, mask_edges, issues);
+    }
+}
+
+fn detect_mask_cycles(
+    mask_edges: &HashMap<Uuid, (String, Vec<Uuid>)>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    // 0 = belum dikunjungi, 1 = di jalur aktif, 2 = selesai
+    let mut state: HashMap<Uuid, u8> = HashMap::new();
+    fn dfs(
+        cur: Uuid,
+        edges: &HashMap<Uuid, (String, Vec<Uuid>)>,
+        state: &mut HashMap<Uuid, u8>,
+        issues: &mut Vec<ValidationIssue>,
+    ) {
+        state.insert(cur, 1);
+        if let Some((name, nexts)) = edges.get(&cur) {
+            for &nxt in nexts {
+                match state.get(&nxt).copied().unwrap_or(0) {
+                    1 => {
+                        issues.push(ValidationIssue {
+                            node_id: cur,
+                            node_name: name.clone(),
+                            severity: ValidationSeverity::Error,
+                            code: ValidationCode::MaskCycle,
+                            message: format!(
+                                "Siklus referensi mask terdeteksi antara node `{cur}` dan `{nxt}`"
+                            ),
+                        });
+                    }
+                    0 => dfs(nxt, edges, state, issues),
+                    _ => {}
+                }
+            }
+        }
+        state.insert(cur, 2);
+    }
+
+    let mut keys: Vec<Uuid> = mask_edges.keys().copied().collect();
+    keys.sort();
+    for id in keys {
+        if state.get(&id).copied().unwrap_or(0) == 0 {
+            dfs(id, mask_edges, &mut state, issues);
+        }
     }
 }
 
@@ -151,9 +224,13 @@ fn check_finite_f64(issues: &mut Vec<ValidationIssue>, node: &Node, field: &str,
 
 fn validate_node_recursive(
     node: &Node,
+    depth: usize,
     all_ids: &HashSet<Uuid>,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if depth > MAX_SCENE_DEPTH {
+        return;
+    }
     // 1. Timing
     check_finite_f64(issues, node, "timing.start", node.timing.start);
     if let Some(d) = node.timing.duration {
@@ -317,10 +394,47 @@ fn validate_node_recursive(
                 }
             }
         }
+        Content::Composition {
+            scene: Some(sub),
+            speed,
+            ..
+        } => {
+            check_finite_f64(issues, node, "content.speed", *speed);
+            if *speed <= 0.0 {
+                push_issue(
+                    issues,
+                    node,
+                    ValidationSeverity::Error,
+                    ValidationCode::InvalidPlaybackSpeed,
+                    format!("Kecepatan playback composition harus > 0 (ditemukan {speed})"),
+                );
+            }
+            if depth + 1 > MAX_SCENE_DEPTH {
+                push_issue(
+                    issues,
+                    node,
+                    ValidationSeverity::Error,
+                    ValidationCode::MaxDepthExceeded,
+                    format!("Composition bersarang melebihi batas kedalaman ({MAX_SCENE_DEPTH})"),
+                );
+            } else {
+                let mut sub_ids = HashSet::new();
+                let mut sub_masks = HashMap::new();
+                collect_ids_and_duplicates(
+                    &sub.root,
+                    depth + 1,
+                    &mut sub_ids,
+                    &mut sub_masks,
+                    issues,
+                );
+                detect_mask_cycles(&sub_masks, issues);
+                validate_node_recursive(&sub.root, depth + 1, &sub_ids, issues);
+            }
+        }
         _ => {}
     }
 
     for child in &node.children {
-        validate_node_recursive(child, all_ids, issues);
+        validate_node_recursive(child, depth + 1, all_ids, issues);
     }
 }

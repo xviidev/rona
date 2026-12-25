@@ -263,19 +263,45 @@ struct BundledOverlay<'a> {
 }
 
 impl<'a> BundledOverlay<'a> {
-    fn get(&self, key: &str) -> Option<&'a [u8]> {
-        if let Some(v) = self.current.get(key) {
+    fn lookup_single_map(map: &'a HashMap<String, Vec<u8>>, key: &str) -> Option<&'a [u8]> {
+        if let Some(v) = map.get(key) {
             return Some(v.as_slice());
+        }
+        if let Some(stripped) = key.strip_prefix("assets/") {
+            if let Some(v) = map.get(stripped) {
+                return Some(v.as_slice());
+            }
+        } else {
+            let prefixed = format!("assets/{key}");
+            if let Some(v) = map.get(&prefixed) {
+                return Some(v.as_slice());
+            }
+        }
+        None
+    }
+
+    fn get(&self, key: &str) -> Option<&'a [u8]> {
+        if let Some(v) = Self::lookup_single_map(self.current, key) {
+            return Some(v);
         }
         let mut cur = self.parent;
         while let Some(p) = cur {
-            if let Some(v) = p.current.get(key) {
-                return Some(v.as_slice());
+            if let Some(v) = Self::lookup_single_map(p.current, key) {
+                return Some(v);
             }
             cur = p.parent;
         }
         None
     }
+}
+
+fn is_local_verbatim_drive(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 7
+        && &bytes[0..4] == b"\\\\?\\"
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && (bytes[6] == b'\\' || bytes[6] == b'/')
 }
 
 /// Zero-clone borrowed asset store passed into `RenderContext` render calls.
@@ -286,6 +312,9 @@ pub struct AssetStore<'a> {
     pub asset_paths: Option<&'a HashMap<Uuid, PathBuf>>,
     bundled: Option<BundledOverlay<'a>>,
     pub custom_fonts: &'a [&'a [u8]],
+    /// Direktori lokal yang diizinkan untuk resolusi path mentah (`Image.src`, `ShaderSource::File`, `PassInput::Asset`).
+    /// Kosong secara default (aman terhadap dokumen `.rona` tak tepercaya).
+    pub allowed_roots: &'a [PathBuf],
 }
 
 impl<'a> Default for AssetStore<'a> {
@@ -301,6 +330,7 @@ impl<'a> AssetStore<'a> {
             asset_paths: None,
             bundled: None,
             custom_fonts: &[],
+            allowed_roots: &[],
         }
     }
 
@@ -327,6 +357,11 @@ impl<'a> AssetStore<'a> {
         self
     }
 
+    pub const fn with_allowed_roots(mut self, allowed_roots: &'a [PathBuf]) -> Self {
+        self.allowed_roots = allowed_roots;
+        self
+    }
+
     /// Creates a zero-clone child `AssetStore` that overlays `extra_bundled` on top of `self`.
     #[cfg(test)]
     pub(crate) fn with_bundled_overlay(&'a self, extra_bundled: &'a HashMap<String, Vec<u8>>) -> Self {
@@ -341,6 +376,7 @@ impl<'a> AssetStore<'a> {
                 parent: self.bundled.as_ref(),
             }),
             custom_fonts: self.custom_fonts,
+            allowed_roots: self.allowed_roots,
         }
     }
 
@@ -350,6 +386,57 @@ impl<'a> AssetStore<'a> {
 
     pub fn bundled_asset(&self, rel_path: &str) -> Option<&'a [u8]> {
         self.bundled.as_ref().and_then(|o| o.get(rel_path))
+    }
+
+    /// Resolver terpusat untuk path berkas lokal dari scene (`Image.src`, `ShaderSource::File`, `PassInput::Asset`).
+    ///
+    /// - Menolak path kosong, karakter kontrol, skema URL (`file://`, `http://`), dan path jaringan UNC (`\\server\share`)
+    ///   sebelum menyentuh filesystem OS (mencegah kebocoran NTLMv2/SMB).
+    /// - Aman secara default: jika `allowed_roots` kosong, seluruh akses path disk mentah ditolak.
+    /// - Jika `allowed_roots` diisi, kandidat path dikkanonisasi dan wajib berada di bawah salah satu root tersebut.
+    pub fn resolve_local_path(&self, raw: &str) -> Option<PathBuf> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = raw;
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || self.allowed_roots.is_empty() {
+                return None;
+            }
+            if trimmed.chars().any(char::is_control) {
+                return None;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("://") || lower.starts_with("file:") {
+                return None;
+            }
+            if (trimmed.starts_with("\\\\") || trimmed.starts_with("//"))
+                && !is_local_verbatim_drive(trimmed)
+            {
+                return None;
+            }
+
+            let raw_path = PathBuf::from(trimmed);
+            for root in self.allowed_roots {
+                let Ok(canon_root) = std::fs::canonicalize(root) else {
+                    continue;
+                };
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.clone()
+                } else {
+                    canon_root.join(&raw_path)
+                };
+                if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+                    if canon_file.is_file() && canon_file.starts_with(&canon_root) {
+                        return Some(canon_file);
+                    }
+                }
+            }
+            None
+        }
     }
 
     pub fn find_element(&self, target_id: Uuid) -> Option<&'a Package> {

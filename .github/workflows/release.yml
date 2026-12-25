@@ -11,15 +11,20 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build & Package Windows (x64)
+    name: Build & Package Evetry Studio (Windows x64)
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -28,22 +33,38 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\ffmpeg
-          key: ffmpeg-n9.1-win64-lgpl-shared-v2
+          key: ffmpeg-n7.1-win64-lgpl-shared-v3
 
-      - name: Setup FFmpeg SDK & LLVM
+      - name: Setup FFmpeg SDK & LLVM with SHA-256 verification
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ffmpegRoot = "C:\ffmpeg"
           if (-not (Test-Path (Join-Path $ffmpegRoot "include"))) {
-            $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+            $baseUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+            $assetName = "ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+            $zipPath = Join-Path $env:RUNNER_TEMP $assetName
+            $sumsPath = Join-Path $env:RUNNER_TEMP "checksums.sha256"
             $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
-            Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip" -OutFile $zipPath
+
+            Invoke-WebRequest -Uri "$baseUrl/$assetName" -OutFile $zipPath
+            Invoke-WebRequest -Uri "$baseUrl/checksums.sha256" -OutFile $sumsPath
+
+            $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match [regex]::Escape($assetName) } | Select-Object -First 1
+            if (-not $expectedLine -or $expectedLine -notmatch '^([0-9a-fA-F]{64})\s+') {
+              throw "Gagal menemukan entri SHA-256 valid untuk $assetName di checksums.sha256"
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Verifikasi SHA-256 FFmpeg gagal! Expected=$expectedHash Actual=$actualHash"
+            }
+
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
             if (Test-Path $ffmpegRoot) { Remove-Item -Recurse -Force $ffmpegRoot }
             Move-Item -Path $inner.FullName -Destination $ffmpegRoot
-            Remove-Item -Force $zipPath
+            Remove-Item -Force $zipPath, $sumsPath
             Remove-Item -Recurse -Force $extractDir
           }
           "FFMPEG_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -61,13 +82,13 @@ jobs:
       - name: Upload Windows portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Rona-win64
-          path: dist/Rona-v*-win64.zip
+          name: EvetryStudio-win64
+          path: dist/EvetryStudio-v*-win64.zip
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Rona-v*-win64.zip
+          files: dist/EvetryStudio-v*-win64.zip
           generate_release_notes: true

@@ -12,6 +12,9 @@ use crate::content::{FillRule, ShapeGeometry};
 use crate::primitives::Vec2;
 use serde::{Deserialize, Serialize};
 
+/// Konstanta kappa: panjang handle bezier kubik untuk mendekati seperempat lingkaran.
+const ELLIPSE_KAPPA: f32 = 0.552_284_8;
+
 /// Mode pencerminan handle tangent pada sebuah vertex (ala Figma Handle Mirroring).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -592,8 +595,8 @@ impl VectorNetwork {
             ShapeGeometry::Ellipse => {
                 let rx = w * 0.5;
                 let ry = h * 0.5;
-                let kx = rx * 0.55228475;
-                let ky = ry * 0.55228475;
+                let kx = rx * ELLIPSE_KAPPA;
+                let ky = ry * ELLIPSE_KAPPA;
                 let mut net = Self::new();
                 let top = net.add_vertex(rx, 0.0, 0.0);
                 let right = net.add_vertex(w, ry, 0.0);
@@ -649,7 +652,7 @@ impl VectorNetwork {
                 if let Some(existing) = network {
                     existing.clone()
                 } else {
-                    Self::from_svg_path(&d.fallback())
+                    Self::from_svg_path(d.fallback())
                 }
             }
         }
@@ -675,8 +678,12 @@ impl VectorNetwork {
 
         while i < tokens.len() {
             let tok = &tokens[i];
-            if tok.len() == 1 && tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-                cmd = tok.chars().next().unwrap();
+            if let Some(c) = tok
+                .chars()
+                .next()
+                .filter(|c| tok.len() == 1 && c.is_ascii_alphabetic())
+            {
+                cmd = c;
                 i += 1;
                 if cmd == 'Z' || cmd == 'z' {
                     if let (Some(cv), Some(sv)) = (cur_v, sub_start_v) {
@@ -1019,7 +1026,7 @@ impl VectorNetwork {
         for s in &stops {
             pts.push((s.t, s.left_width, s.right_width));
         }
-        if stops.last().unwrap().t < 0.99 {
+        if stops.last().is_some_and(|s| s.t < 0.99) {
             pts.push((1.0, base, base));
         }
         for w in pts.windows(2) {
@@ -1309,8 +1316,8 @@ impl VectorNetwork {
         }
 
         // Belah tiap segmen dari t terbesar ke terkecil agar parameter t yang tersisa tetap proporsional
-        for si in 0..seg_count {
-            let mut ts = std::mem::take(&mut splits[si]);
+        for (si, seg_splits) in splits.iter_mut().enumerate().take(seg_count) {
+            let mut ts = std::mem::take(seg_splits);
             ts.sort_by(|a, b| b.total_cmp(a));
             ts.dedup_by(|a, b| (*a - *b).abs() < 0.02);
             let mut prev_t = 1.0_f32;

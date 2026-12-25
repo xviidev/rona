@@ -504,3 +504,102 @@ fn per_axis_script_control_mask_distinguishes_overwrite_vs_relative() {
     assert!(!mask.is_driven(rona_core::ScriptControlMask::HEIGHT));
     assert!(mask.is_locked(rona_core::ScriptControlMask::STYLE));
 }
+
+mod hardening {
+    use rona_core::{Scene, ScriptEvalContext, ScriptRuntime};
+    use serde_json::json;
+
+    use crate::BoaScriptRuntime;
+
+    fn ctx_at(time: f64) -> ScriptEvalContext {
+        ScriptEvalContext {
+            time,
+            local_time: time,
+            duration: 5.0,
+            scene_width: 100,
+            scene_height: 100,
+            fps: 30,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn math_random_and_date_now_are_deterministic() {
+        let rt = BoaScriptRuntime::new();
+        let src = "scene.export('r', [Math.random(), Math.random()]); scene.export('d', Date.now());";
+        let mut a = Scene::new("A", 100, 100, 30);
+        let mut b = Scene::new("A", 100, 100, 30);
+        let o1 = rt.run_eval(src, &mut a, &ctx_at(1.5)).unwrap();
+        let o2 = rt.run_eval(src, &mut b, &ctx_at(1.5)).unwrap();
+        assert_eq!(o1.overrides.get("r"), o2.overrides.get("r"));
+        assert_eq!(o1.overrides.get("d"), Some(&json!(1500)));
+
+        let r = o1.overrides.get("r").unwrap().as_array().unwrap();
+        assert_ne!(r[0], r[1], "successive calls must differ");
+        assert!(r.iter().all(|v| (0.0..1.0).contains(&v.as_f64().unwrap())));
+
+        let o3 = rt.run_eval(src, &mut a, &ctx_at(2.0)).unwrap();
+        assert_ne!(o1.overrides.get("r"), o3.overrides.get("r"));
+    }
+
+    #[test]
+    fn failed_script_returns_scene_intact() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("Keep", 640, 360, 30);
+        let res = rt.run_eval("throw new Error('boom')", &mut scene, &ctx_at(0.0));
+        assert!(res.is_err());
+        assert_eq!(scene.root.name, "Keep");
+        assert_eq!(scene.width, 640);
+    }
+
+    #[test]
+    fn infinite_loop_is_stopped_by_limits() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("Loop", 100, 100, 30);
+        assert!(rt.run_eval("while (true) {}", &mut scene, &ctx_at(0.0)).is_err());
+        // Sesi tetap sehat setelah kegagalan.
+        assert!(rt
+            .run_eval("scene.export('ok', 1)", &mut scene, &ctx_at(0.0))
+            .is_ok());
+    }
+
+    #[test]
+    fn unbounded_recursion_is_stopped_by_limits() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("Rec", 100, 100, 30);
+        assert!(rt
+            .run_eval("function f(){ return f(); } f();", &mut scene, &ctx_at(0.0))
+            .is_err());
+    }
+
+    #[test]
+    fn globals_and_intrinsics_do_not_leak_or_corrupt_across_evaluations() {
+        let rt = BoaScriptRuntime::new();
+        let mut s1 = Scene::new("S1", 100, 100, 30);
+        let mut s2 = Scene::new("S2", 100, 100, 30);
+
+        // 1. Menambah properti global secara paksa di eval pertama tidak boleh bocor ke eval kedua.
+        let _ = rt.run_eval("globalThis.__leaked_secret = 'oops';", &mut s1, &ctx_at(1.0));
+        let o2 = rt
+            .run_eval(
+                "scene.export('leaked', typeof globalThis.__leaked_secret); \
+                 scene.export('cache_hidden', typeof globalThis.__evetry_fn_cache);",
+                &mut s2,
+                &ctx_at(1.0),
+            )
+            .unwrap();
+        assert_eq!(o2.overrides.get("leaked"), Some(&json!("undefined")));
+        assert_eq!(o2.overrides.get("cache_hidden"), Some(&json!("undefined")));
+
+        // 2. Percobaan menimpa Math.sin ditolak oleh Object.freeze (strict mode melempar TypeError)
+        //    dan Math.sin tetap murni untuk evaluasi berikutnya.
+        assert!(rt
+            .run_eval("Math.sin = function() { return 999; };", &mut s1, &ctx_at(0.0))
+            .is_err());
+        let o3 = rt
+            .run_eval("scene.export('sin0', Math.sin(0)); scene.export('now_iso', now().iso);", &mut s2, &ctx_at(65.0))
+            .unwrap();
+        assert_eq!(o3.overrides.get("sin0"), Some(&json!(0)));
+        assert_eq!(o3.overrides.get("now_iso"), Some(&json!("2026-01-01 00:01:05")));
+    }
+}

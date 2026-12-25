@@ -255,7 +255,7 @@ export function TextInspectorPane({
                   font_family: preset.font_family,
                   font_size: preset.font_size,
                   font_weight: preset.font_weight,
-                  fill_hex: preset.fill_hex,
+                  fill_hex: preset.text_hex,
                   stroke_width: preset.stroke_width,
                   stroke_hex: preset.stroke_hex,
                   stroke_align: "outside",
@@ -278,7 +278,7 @@ export function TextInspectorPane({
                 className="flex h-8 w-full items-center justify-center rounded-[4px] border border-white/10 bg-[#0d0d11] text-[13px] font-bold tracking-tight"
                 style={{
                   backgroundColor: preset.bg_hex || "#0d0d11",
-                  color: preset.fill_hex || "#fafafa",
+                  color: preset.text_hex || "#fafafa",
                   WebkitTextStroke:
                     preset.stroke_width && preset.stroke_width > 0
                       ? `0.6px ${preset.stroke_hex || "#000000"}`
@@ -293,7 +293,7 @@ export function TextInspectorPane({
                 )}
               </div>
               <span className="w-full truncate text-[11px] font-medium text-[#d4d4d8]">
-                {preset.name}
+                {preset.label}
               </span>
             </Button>
           ))}

@@ -28,6 +28,13 @@ import {
 export interface WasmStudioEngineAdapter {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   renderFrame(scale?: number): Promise<ArrayBuffer>;
+  renderPackagePreview?(
+    kind: string,
+    id: string,
+    progress: number,
+    width: number,
+    height: number
+  ): Promise<Uint8Array | null> | Uint8Array | null;
   getViewportBackend?(): Promise<ViewportBackendInfo>;
   setViewportSurfaceLayout?(
     x: number,
@@ -439,10 +446,16 @@ export const webStudioRuntime = {
     width: number,
     height: number
   ): Promise<Uint8Array | null> {
-    const eng = this.getActiveWasmEngine();
-    if (!eng?.render_package_preview) return null;
+    if (!registeredWasmEngine?.renderPackagePreview) return null;
     try {
-      const bytes = eng.render_package_preview(kind, id, progress, width, height);
+      const bytes = await registeredWasmEngine.renderPackagePreview(
+        kind,
+        id,
+        progress,
+        width,
+        height
+      );
+      if (!bytes) return null;
       return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     } catch {
       return null;

@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-    Build & package Rona Desktop (Windows x64) menjadi aplikasi siap pakai.
+    Build & package Evetry Studio Desktop + Rona MCP Server (Windows x64) siap produksi.
 .DESCRIPTION
-    Mengonfigurasi FFMPEG_DIR & LIBCLANG_PATH secara otomatis, mengompilasi rona-app
-    dalam mode --release, menyalin Rona.exe beserta runtime DLL FFmpeg (in-process
-    ffmpeg-next) ke folder dist/, membuat arsip portabel .zip, dan opsional membuat
-    shortcut Desktop.
+    Mengonfigurasi FFMPEG_DIR & LIBCLANG_PATH, membangun bundel frontend React/Vite via Bun,
+    menjalankan unit test inti, mengompilasi aplikasi desktop Tauri (`evetry-studio`) dan
+    `rona-mcp-server` dalam mode `--release`, menyalin DLL shared FFmpeg (LGPL) beserta
+    atribusi lisensi ke `dist/`, dan mengemas arsip portabel `.zip`.
 .EXAMPLE
     .\scripts\build-windows.ps1
-    .\scripts\build-windows.ps1 -FfmpegDir "D:\dev\ffmpeg" -CreateShortcut
+    .\scripts\build-windows.ps1 -FfmpegDir "C:\ffmpeg" -CreateShortcut
     .\scripts\build-windows.ps1 -NoZip -SkipTests
 #>
 [CmdletBinding()]
@@ -27,16 +27,17 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  Rona Desktop - Windows Release Build  " -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "=============================================" -ForegroundColor Cyan
+Write-Host "  Evetry Studio (Rona v1) - Windows Release  " -ForegroundColor Cyan
+Write-Host "=============================================" -ForegroundColor Cyan
 
-# 1. Validasi Cargo / Rust toolchain
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "Cargo tidak ditemukan di PATH. Install Rust toolchain dari https://rustup.rs terlebih dahulu."
 }
+if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
+    throw "Bun tidak ditemukan di PATH. Install Bun dari https://bun.sh terlebih dahulu."
+}
 
-# 2. Deteksi & atur FFMPEG_DIR (root SDK yang berisi include/ & lib/ & bin/) serta LIBCLANG_PATH
 function Resolve-FfmpegRoot([string]$Hint) {
     $Candidates = @()
     if ($Hint) { $Candidates += $Hint }
@@ -49,7 +50,6 @@ function Resolve-FfmpegRoot([string]$Hint) {
     )
     foreach ($c in $Candidates) {
         if (-not $c) { continue }
-        # Jika pengguna menunjuk langsung ke subfolder bin/, naik satu level ke root SDK
         $root = $c.TrimEnd('\', '/')
         if ((Split-Path $root -Leaf) -ieq "bin") {
             $parent = Split-Path $root -Parent
@@ -82,7 +82,7 @@ function Resolve-LibclangDir([string]$Hint) {
 
 $ResolvedFfmpeg = Resolve-FfmpegRoot $FfmpegDir
 if (-not $ResolvedFfmpeg) {
-    throw "FFmpeg SDK (folder berisi include/ & lib/) tidak ditemukan. Set FFMPEG_DIR atau berikan -FfmpegDir `"D:\dev\ffmpeg`"."
+    throw "FFmpeg SDK (folder berisi include/ & lib/) tidak ditemukan. Set FFMPEG_DIR atau berikan -FfmpegDir `"C:\ffmpeg`"."
 }
 $env:FFMPEG_DIR = $ResolvedFfmpeg
 $FfmpegBinDir = Join-Path $ResolvedFfmpeg "bin"
@@ -97,31 +97,26 @@ if ($ResolvedLlvm) {
     Write-Host "      ! libclang.dll tidak ditemukan di lokasi standar; pastikan LLVM terpasang bila bindgen gagal." -ForegroundColor DarkYellow
 }
 
-Write-Host "  FFMPEG_DIR   : $env:FFMPEG_DIR" -ForegroundColor Gray
-if ($env:LIBCLANG_PATH) {
-    Write-Host "  LIBCLANG_PATH: $env:LIBCLANG_PATH" -ForegroundColor Gray
-}
-
-# 3. Baca versi dari Cargo.toml
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $Version = "0.1.0"
 if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
 }
-Write-Host "[1/5] Versi Rona: v$Version" -ForegroundColor Gray
+Write-Host "[1/6] Versi Evetry Studio: v$Version" -ForegroundColor Gray
 
-# 4. Opsional jalankan unit test sebelum build release
-if (-not $SkipTests) {
-    Write-Host "[2/5] Menjalankan unit test (rona-app)..." -ForegroundColor Yellow
-    & cargo test -p rona-app --quiet
-    if ($LASTEXITCODE -ne 0) {
-        throw "Unit test gagal. Gunakan -SkipTests hanya jika ingin melewati verifikasi."
-    }
-} else {
-    Write-Host "[2/5] Melewati unit test (-SkipTests)." -ForegroundColor DarkGray
+# Build Frontend React/Vite
+$StudioAppDir = Join-Path $RepoRoot "apps\evetry-studio"
+Write-Host "[2/6] Membangun frontend Evetry Studio (bun run build)..." -ForegroundColor Yellow
+Push-Location $StudioAppDir
+try {
+    & bun install --frozen-lockfile
+    if ($LASTEXITCODE -ne 0) { throw "bun install gagal." }
+    & bun run build
+    if ($LASTEXITCODE -ne 0) { throw "bun run build gagal." }
+} finally {
+    Pop-Location
 }
 
-# 5. Build biner release teroptimasi (tanpa jendela konsol hitam di Windows)
 if ($Jobs -le 0) {
     $TotalRamGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
     if ($TotalRamGb -le 10) {
@@ -130,40 +125,55 @@ if ($Jobs -le 0) {
         $Jobs = 4
     }
 }
+$JobArgs = @()
+if ($Jobs -gt 0) { $JobArgs = @("-j", "$Jobs") }
 
-$BuildArgs = @("build", "--release", "-p", "rona-app")
-if ($Jobs -gt 0) {
-    $BuildArgs += @("-j", "$Jobs")
-    Write-Host "[3/5] Mengompilasi rona-app (--release, -j $Jobs)..." -ForegroundColor Yellow
+if (-not $SkipTests) {
+    Write-Host "[3/6] Menjalankan unit test workspace..." -ForegroundColor Yellow
+    & cargo test --workspace --quiet @JobArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unit test workspace gagal."
+    }
 } else {
-    Write-Host "[3/5] Mengompilasi rona-app (--release)..." -ForegroundColor Yellow
+    Write-Host "[3/6] Melewati unit test (-SkipTests)." -ForegroundColor DarkGray
 }
-& cargo @BuildArgs
+
+$SharedTarget = Join-Path $RepoRoot "target"
+$env:CARGO_TARGET_DIR = $SharedTarget
+
+Write-Host "[4/6] Mengompilasi Evetry Studio Tauri & rona-mcp-server (--release)..." -ForegroundColor Yellow
+& cargo build --release --manifest-path (Join-Path $StudioAppDir "src-tauri\Cargo.toml") @JobArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "Cargo release build gagal."
+    throw "Build release evetry-studio gagal."
+}
+& cargo build --release -p rona-mcp --bin rona-mcp-server @JobArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "Build release rona-mcp-server gagal."
 }
 
-$BuiltExe = Join-Path $RepoRoot "target\release\rona-app.exe"
-if (-not (Test-Path $BuiltExe)) {
-    throw "Biner tidak ditemukan di: $BuiltExe"
+$BuiltStudioExe = Join-Path $SharedTarget "release\evetry-studio.exe"
+$BuiltMcpExe = Join-Path $SharedTarget "release\rona-mcp-server.exe"
+if (-not (Test-Path $BuiltStudioExe)) {
+    throw "Biner utama tidak ditemukan di: $BuiltStudioExe"
+}
+if (-not (Test-Path $BuiltMcpExe)) {
+    throw "Biner MCP tidak ditemukan di: $BuiltMcpExe"
 }
 
-# 6. Siapkan folder distribusi siap pakai
 $DistRoot = Join-Path $RepoRoot "dist"
-$PkgName = "Rona-v$Version-win64"
+$PkgName = "EvetryStudio-v$Version-win64"
 $AppDir = Join-Path $DistRoot $PkgName
 
-Write-Host "[4/5] Mengemas aplikasi ke $AppDir ..." -ForegroundColor Yellow
+Write-Host "[5/6] Mengemas distribusi ke $AppDir ..." -ForegroundColor Yellow
 if (Test-Path $AppDir) {
     Remove-Item -Recurse -Force $AppDir
 }
 New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 
-# Salin executable utama sebagai Rona.exe
-$OutExe = Join-Path $AppDir "Rona.exe"
-Copy-Item -Force $BuiltExe $OutExe
+$OutExe = Join-Path $AppDir "EvetryStudio.exe"
+Copy-Item -Force $BuiltStudioExe $OutExe
+Copy-Item -Force $BuiltMcpExe (Join-Path $AppDir "rona-mcp-server.exe")
 
-# Bundel runtime DLL FFmpeg (in-process ffmpeg-next) dari $FfmpegBinDir
 $BundledDllCount = 0
 if (Test-Path $FfmpegBinDir) {
     $DllFiles = Get-ChildItem -Path $FfmpegBinDir -Filter "*.dll" -File
@@ -173,49 +183,58 @@ if (Test-Path $FfmpegBinDir) {
     }
 }
 if ($BundledDllCount -gt 0) {
-    Write-Host "      + Bundled $BundledDllCount FFmpeg runtime DLL dari $FfmpegBinDir" -ForegroundColor Green
-} else {
-    Write-Host "      ! Tidak ada file .dll di $FfmpegBinDir. Pastikan FFmpeg shared DLL tersedia di folder Rona.exe atau PATH." -ForegroundColor DarkYellow
+    Write-Host "      + Bundled $BundledDllCount FFmpeg LGPL shared DLL dari $FfmpegBinDir" -ForegroundColor Green
 }
 
-# Buat file README singkat di dalam paket
 $ReadmeText = @"
-Rona v$Version (Windows x64 Portable)
-=====================================
+Evetry Studio v$Version (Windows x64 Portable)
+==============================================
 
-Cara Menjalankan:
-  Klik ganda Rona.exe untuk membuka aplikasi.
+Komponen:
+  - EvetryStudio.exe     : Aplikasi kreatif utama (Forma & Reel, GPU WebGPU/wgpu + Vello).
+  - rona-mcp-server.exe  : Server Model Context Protocol (stdio) untuk Claude Desktop, Cursor, VS Code.
 
-Catatan Media & Export Video:
-  - Rona menggunakan backend media FFmpeg in-process (libavcodec/libavformat/libswscale/libswresample).
-  - Pastikan semua file *.dll FFmpeg yang dibundel tetap berada di folder yang sama dengan Rona.exe.
+Contoh menjalankan MCP Server:
+  rona-mcp-server.exe --project proyek.rona --asset-dir assets --input-root media
+
+Catatan:
+  Biarkan seluruh berkas *.dll FFmpeg tetap berada di direktori yang sama dengan EvetryStudio.exe.
 "@
 Set-Content -Path (Join-Path $AppDir "README.txt") -Value $ReadmeText -Encoding UTF8
 
-# 7. Buat arsip ZIP portabel
+$LicenseText = @"
+Third-Party Notices — Evetry Studio / Rona
+==========================================
+
+1. Rona / Evetry Studio Core: MIT OR Apache-2.0.
+2. FFmpeg Dynamic Libraries (*.dll):
+   This distribution dynamically links unmodified shared libraries from FFmpeg (https://ffmpeg.org)
+   licensed under the GNU Lesser General Public License (LGPL) version 2.1 or later.
+   Users may replace the bundled FFmpeg DLLs with compatible builds of their choice.
+   Source code and build scripts for the bundled FFmpeg shared binaries are available at:
+   https://github.com/BtbN/FFmpeg-Builds and https://ffmpeg.org/download.html
+"@
+Set-Content -Path (Join-Path $AppDir "THIRD_PARTY_LICENSES.txt") -Value $LicenseText -Encoding UTF8
+
 $ZipPath = Join-Path $DistRoot "$PkgName.zip"
 if (-not $NoZip) {
-    Write-Host "[5/5] Membuat paket portabel $ZipPath ..." -ForegroundColor Yellow
+    Write-Host "[6/6] Membuat arsip portabel $ZipPath ..." -ForegroundColor Yellow
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
     }
     Compress-Archive -Path (Join-Path $AppDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
-} else {
-    Write-Host "[5/5] Melewati pembuatan ZIP (-NoZip)." -ForegroundColor DarkGray
 }
 
-# Opsional: Buat shortcut Desktop
 if ($CreateShortcut) {
     $Desktop = [Environment]::GetFolderPath("Desktop")
-    $ShortcutPath = Join-Path $Desktop "Rona.lnk"
+    $ShortcutPath = Join-Path $Desktop "Evetry Studio.lnk"
     $WshShell = New-Object -ComObject WScript.Shell
     $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
     $Shortcut.TargetPath = $OutExe
     $Shortcut.WorkingDirectory = $AppDir
     $Shortcut.IconLocation = "$OutExe,0"
-    $Shortcut.Description = "Rona Desktop Studio v$Version"
+    $Shortcut.Description = "Evetry Studio v$Version"
     $Shortcut.Save()
-    Write-Host "      + Shortcut dibuat di Desktop: $ShortcutPath" -ForegroundColor Green
 }
 
 $sw.Stop()

@@ -320,3 +320,55 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     }
     out
 }
+
+/// Menormalkan nama berkas dari sumber tak tepercaya (provider AI) menjadi satu komponen nama
+/// berkas yang aman: tanpa direktori, tanpa `..`, dan tanpa karakter terlarang di Windows.
+/// Mengembalikan `None` bila hasilnya kosong.
+pub(crate) fn sanitize_filename(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Hindari nama perangkat reservasi Windows (CON, NUL, COM1, ...).
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return None;
+    }
+    Some(cleaned.chars().take(120).collect())
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_filename;
+
+    #[test]
+    fn strips_directories_and_traversal() {
+        assert_eq!(sanitize_filename("..\\..\\evil.png").as_deref(), Some("evil.png"));
+        assert_eq!(sanitize_filename("../../etc/passwd").as_deref(), Some("passwd"));
+        assert_eq!(sanitize_filename("C:\\Windows\\x.png").as_deref(), Some("x.png"));
+        assert_eq!(sanitize_filename("/abs/path/a.png").as_deref(), Some("a.png"));
+    }
+
+    #[test]
+    fn rejects_empty_and_reserved() {
+        assert_eq!(sanitize_filename(""), None);
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("dir/"), None);
+        assert_eq!(sanitize_filename("NUL.png"), None);
+        assert_eq!(sanitize_filename("com1"), None);
+    }
+
+    #[test]
+    fn keeps_normal_names() {
+        assert_eq!(sanitize_filename("my image.png").as_deref(), Some("my image.png"));
+    }
+}

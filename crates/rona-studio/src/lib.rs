@@ -1272,115 +1272,6 @@ impl StudioCore {
             match kind {
                 "group" => Node::new(name.unwrap_or(&format!("Group {idx}")), Content::Empty)
                     .with_frame(Frame::rect(0.0, 0.0, sw, sh)),
-                other if self.catalog.get_shape(other).is_some() => {
-                    let desc = self.catalog.get_shape(other).unwrap();
-                    let label = name.unwrap_or(&desc.label);
-                    let mut n = Node::new(
-                        format!("{label} {idx}").trim().to_string(),
-                        Content::Shape(desc.geometry.clone()),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, desc.width, desc.height))
-                    .with_timing(0.0, scene_dur);
-                    if !desc.fill_hex.is_empty() {
-                        n.style.fills = vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
-                    }
-                    if desc.corners > 0.0 {
-                        n.style.corners = CornerSpec::all(desc.corners);
-                    }
-                    if desc.stroke_width > 0.0 && !desc.stroke_hex.is_empty() {
-                        n.style.strokes = vec![StrokeSpec {
-                            paint: Bindable::Static(Paint::solid(desc.stroke_hex.as_str())),
-                            width: desc.stroke_width,
-                            ..StrokeSpec::default()
-                        }];
-                    }
-                    n
-                }
-                other if self.catalog.get_element(other).is_some() => {
-                    let desc = self.catalog.get_element(other).unwrap();
-                    let label = name.unwrap_or(&desc.label);
-                    let dw = desc.width.max(1) as f32;
-                    let dh = desc.height.max(1) as f32;
-                    let target_w = (sw * 0.24).clamp(120.0, 420.0);
-                    let target_h = (target_w * (dh / dw)).max(1.0);
-                    let dur = desc.duration.or(scene_dur);
-                    Node::new(
-                        format!("{label} {idx}").trim().to_string(),
-                        Content::Composition {
-                            element_id: Some(desc.id.clone()),
-                            scene: desc.scene.clone().map(Box::new),
-                            in_point: 0.0,
-                            speed: 1.0,
-                            loop_media: desc.duration.is_some(),
-                            inputs: std::collections::HashMap::new(),
-                        },
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, target_w, target_h))
-                    .with_timing(0.0, dur)
-                }
-                other if self.catalog.get_text_preset(other).is_some() => {
-                    let desc = self.catalog.get_text_preset(other).unwrap().clone();
-                    let sample = if desc.sample_text.trim().is_empty() {
-                        format!("Teks {idx}")
-                    } else {
-                        desc.sample_text.clone()
-                    };
-                    let mut doc = TextDoc::plain(sample);
-                    doc.font_family = desc.font_family.clone();
-                    doc.font_size = desc.font_size;
-                    doc.font_weight = desc.font_weight;
-                    doc.italic = desc.italic;
-                    doc.letter_spacing = desc.letter_spacing;
-                    doc.line_height = desc.line_height;
-                    doc.align = TextAlign::Center;
-                    doc.vertical_align = VerticalAlign::Middle;
-                    if desc.uppercase {
-                        doc.text_transform = TextTransform::Uppercase;
-                    }
-                    if let Some(bg_hex) = desc.bg_hex.as_deref().filter(|s| !s.trim().is_empty()) {
-                        doc.background = Some(rona_core::TextBackground {
-                            paint: Bindable::Static(Paint::solid(bg_hex)),
-                            padding: rona_core::Vec2::new(desc.bg_padding_x, desc.bg_padding_y),
-                            corner_radius: desc.bg_radius,
-                            mode: rona_core::TextBackgroundMode::default(),
-                        });
-                    }
-                    let label = name.unwrap_or(&desc.label);
-                    let mut n = Node::new(label, Content::Text(doc))
-                        .with_frame(Frame::at(base_x, base_y))
-                        .with_timing(0.0, scene_dur);
-                    if !desc.fill_hex.is_empty() {
-                        n.style.fills = vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
-                    }
-                    if let Some(stroke_hex) = desc.stroke_hex.as_deref().filter(|s| !s.trim().is_empty()) {
-                        if desc.stroke_width > 0.0 {
-                            n.style.strokes = vec![StrokeSpec {
-                                paint: Bindable::Static(Paint::solid(stroke_hex)),
-                                width: desc.stroke_width,
-                                align: rona_core::StrokeAlign::Outside,
-                                ..StrokeSpec::default()
-                            }];
-                        }
-                    }
-                    if let Some(shadow_hex) = desc.shadow_hex.as_deref().filter(|s| !s.trim().is_empty()) {
-                        n.style.shadows = vec![rona_core::ShadowSpec {
-                            inset: false,
-                            color: Bindable::Static(Color::hex(shadow_hex)),
-                            offset: rona_core::Vec2::new(desc.shadow_offset_x, desc.shadow_offset_y),
-                            blur: desc.shadow_blur,
-                            spread: 0.0,
-                        }];
-                    }
-                    if let Some(anim_in) = desc.anim_in.as_deref().filter(|s| !s.trim().is_empty()) {
-                        if let Some(anim_desc) = self.catalog.get_animation(anim_in) {
-                            for (prop_path, track) in &anim_desc.animation.tracks {
-                                n.anim.tracks.insert(prop_path.clone(), track.clone());
-                            }
-                            n.extras.insert("anim_in".to_string(), json!(anim_desc.id));
-                        }
-                    }
-                    n
-                }
                 "text" => {
                     let mut doc = TextDoc::plain(format!("Headline {idx}"));
                     doc.font_size = 52.0;
@@ -1398,7 +1289,113 @@ impl StudioCore {
                     n
                 }
                 other => {
-                    return Err(format!("Jenis node tidak dikenal: '{other}'"));
+                    if let Some(desc) = self.catalog.get_shape(other) {
+                        let label = name.unwrap_or(&desc.label);
+                        let mut n = Node::new(
+                            format!("{label} {idx}").trim().to_string(),
+                            Content::Shape(desc.geometry.clone()),
+                        )
+                        .with_frame(Frame::rect(base_x, base_y, desc.width, desc.height))
+                        .with_timing(0.0, scene_dur);
+                        if !desc.fill_hex.is_empty() {
+                            n.style.fills =
+                                vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
+                        }
+                        if desc.corners > 0.0 {
+                            n.style.corners = CornerSpec::all(desc.corners);
+                        }
+                        if desc.stroke_width > 0.0 && !desc.stroke_hex.is_empty() {
+                            n.style.strokes = vec![StrokeSpec {
+                                paint: Bindable::Static(Paint::solid(desc.stroke_hex.as_str())),
+                                width: desc.stroke_width,
+                                ..StrokeSpec::default()
+                            }];
+                        }
+                        n
+                    } else if let Some(desc) = self.catalog.get_element(other) {
+                        let label = name.unwrap_or(&desc.label);
+                        let dw = desc.width.max(1) as f32;
+                        let dh = desc.height.max(1) as f32;
+                        let target_w = (sw * 0.24).clamp(120.0, 420.0);
+                        let target_h = (target_w * (dh / dw)).max(1.0);
+                        let dur = desc.duration.or(scene_dur);
+                        Node::new(
+                            format!("{label} {idx}").trim().to_string(),
+                            Content::Composition {
+                                element_id: Some(desc.id.clone()),
+                                scene: desc.scene.clone().map(Box::new),
+                                in_point: 0.0,
+                                speed: 1.0,
+                                loop_media: desc.duration.is_some(),
+                                inputs: std::collections::HashMap::new(),
+                            },
+                        )
+                        .with_frame(Frame::rect(base_x, base_y, target_w, target_h))
+                        .with_timing(0.0, dur)
+                    } else if let Some(desc) = self.catalog.get_text_preset(other).cloned() {
+                        let sample = if desc.sample_text.trim().is_empty() {
+                            format!("Teks {idx}")
+                        } else {
+                            desc.sample_text.clone()
+                        };
+                        let mut doc = TextDoc::plain(sample);
+                        doc.font_family = desc.font_family.clone();
+                        doc.font_size = desc.font_size;
+                        doc.font_weight = desc.font_weight;
+                        doc.italic = desc.italic;
+                        doc.letter_spacing = desc.letter_spacing;
+                        doc.line_height = desc.line_height;
+                        doc.align = TextAlign::Center;
+                        doc.vertical_align = VerticalAlign::Middle;
+                        if desc.uppercase {
+                            doc.text_transform = TextTransform::Uppercase;
+                        }
+                        if let Some(bg_hex) = desc.bg_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                            doc.background = Some(rona_core::TextBackground {
+                                paint: Bindable::Static(Paint::solid(bg_hex)),
+                                padding: rona_core::Vec2::new(desc.bg_padding_x, desc.bg_padding_y),
+                                corner_radius: desc.bg_radius,
+                                mode: rona_core::TextBackgroundMode::default(),
+                            });
+                        }
+                        let label = name.unwrap_or(&desc.label);
+                        let mut n = Node::new(label, Content::Text(doc))
+                            .with_frame(Frame::at(base_x, base_y))
+                            .with_timing(0.0, scene_dur);
+                        if !desc.fill_hex.is_empty() {
+                            n.style.fills = vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
+                        }
+                        if let Some(stroke_hex) = desc.stroke_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                            if desc.stroke_width > 0.0 {
+                                n.style.strokes = vec![StrokeSpec {
+                                    paint: Bindable::Static(Paint::solid(stroke_hex)),
+                                    width: desc.stroke_width,
+                                    align: rona_core::StrokeAlign::Outside,
+                                    ..StrokeSpec::default()
+                                }];
+                            }
+                        }
+                        if let Some(shadow_hex) = desc.shadow_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                            n.style.shadows = vec![rona_core::ShadowSpec {
+                                inset: false,
+                                color: Bindable::Static(Color::hex(shadow_hex)),
+                                offset: rona_core::Vec2::new(desc.shadow_offset_x, desc.shadow_offset_y),
+                                blur: desc.shadow_blur,
+                                spread: 0.0,
+                            }];
+                        }
+                        if let Some(anim_in) = desc.anim_in.as_deref().filter(|s| !s.trim().is_empty()) {
+                            if let Some(anim_desc) = self.catalog.get_animation(anim_in) {
+                                for (prop_path, track) in &anim_desc.animation.tracks {
+                                    n.anim.tracks.insert(prop_path.clone(), track.clone());
+                                }
+                                n.extras.insert("anim_in".to_string(), json!(anim_desc.id));
+                            }
+                        }
+                        n
+                    } else {
+                        return Err(format!("Jenis node tidak dikenal: '{other}'"));
+                    }
                 }
             }
         };

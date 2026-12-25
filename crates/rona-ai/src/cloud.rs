@@ -12,9 +12,76 @@ use crate::{
     AiRequest, AiTranscriptWord, ProgressCallback,
 };
 
+const MAX_JSON_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MEDIA_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Memastikan URL yang diberikan ke `curl` memakai skema `http://` atau `https://` tanpa karakter kontrol,
+/// sehingga mencegah pembacaan berkas lokal (`file://`), SSRF skema asing, atau injeksi flag `-K`/`-o`.
+fn validate_curl_http_url(url: &str) -> Result<(), AiError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AiError::InvalidRequest(
+            "URL endpoint AI tidak valid atau mengandung karakter kontrol".to_string(),
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            AiError::InvalidRequest("URL endpoint AI wajib memakai skema http:// atau https://".to_string())
+        })?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(AiError::InvalidRequest(
+            "URL endpoint AI tidak memiliki host".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Menyimpan header HTTP (termasuk `Authorization: Bearer ...`) ke berkas sementara acak (`curl -H @file`)
+/// dan menghapusnya otomatis saat keluar dari scope agar API key tidak pernah bocor di `argv` proses OS.
+struct TempHeaderFile(PathBuf);
+
+impl TempHeaderFile {
+    fn create(headers: &[(String, String)]) -> Result<Option<Self>, AiError> {
+        let mut lines = String::new();
+        for (k, v) in headers {
+            let clean_k: String = k.trim().chars().filter(|c| !c.is_control() && *c != ':').collect();
+            let clean_v: String = v.trim().chars().filter(|c| *c != '\r' && *c != '\n' && *c != '\0').collect();
+            if !clean_k.is_empty() && !clean_v.is_empty() {
+                lines.push_str(&clean_k);
+                lines.push_str(": ");
+                lines.push_str(&clean_v);
+                lines.push('\n');
+            }
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let path = std::env::temp_dir().join(format!("rona_hdr_{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&path, lines.as_bytes())?;
+        Ok(Some(Self(path)))
+    }
+
+    fn arg_value(&self) -> String {
+        format!("@{}", self.0.display())
+    }
+}
+
+impl Drop for TempHeaderFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn build_curl_cmd() -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new("curl");
+    cmd.arg("--proto")
+        .arg("=http,https")
+        .arg("--proto-redir")
+        .arg("=http,https");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -31,17 +98,26 @@ fn curl_json_request(
     body_json: Option<&Value>,
     timeout_secs: u32,
 ) -> Result<Value, AiError> {
+    validate_curl_http_url(url)?;
+    let owned_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let hdr_file = TempHeaderFile::create(&owned_headers)?;
+
     let mut cmd = build_curl_cmd();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_JSON_RESPONSE_BYTES.to_string())
         .arg("-X")
         .arg(method)
         .arg("-w")
         .arg("\n%{http_code}");
 
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
+    if let Some(ref hf) = hdr_file {
+        cmd.arg("-H").arg(hf.arg_value());
     }
 
     if body_json.is_some() {
@@ -51,7 +127,8 @@ fn curl_json_request(
             .arg("@-");
     }
 
-    cmd.arg(url)
+    cmd.arg("--url")
+        .arg(url)
         .stdin(if body_json.is_some() {
             Stdio::piped()
         } else {
@@ -89,23 +166,33 @@ fn curl_upload_binary(
     file_path: &Path,
     timeout_secs: u32,
 ) -> Result<Value, AiError> {
+    validate_curl_http_url(url)?;
+    let owned_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let hdr_file = TempHeaderFile::create(&owned_headers)?;
+
     let mut cmd = build_curl_cmd();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_JSON_RESPONSE_BYTES.to_string())
         .arg("-X")
         .arg("POST")
         .arg("-w")
         .arg("\n%{http_code}");
 
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
+    if let Some(ref hf) = hdr_file {
+        cmd.arg("-H").arg(hf.arg_value());
     }
 
     cmd.arg("-H")
         .arg("Content-Type: application/octet-stream")
         .arg("--data-binary")
         .arg(format!("@{}", file_path.display()))
+        .arg("--url")
         .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -124,12 +211,16 @@ fn curl_upload_binary(
 }
 
 fn curl_download_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, AiError> {
+    validate_curl_http_url(url)?;
     let mut cmd = build_curl_cmd();
     cmd.arg("-sS")
         .arg("-f")
         .arg("-L")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_MEDIA_RESPONSE_BYTES.to_string())
+        .arg("--url")
         .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1399,7 +1490,9 @@ impl HttpTemplateContext {
                         }
                     }
                 }
-                let ch = template[i..].chars().next().unwrap();
+                let Some(ch) = template[i..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 i += ch.len_utf8();
             } else {
@@ -1429,7 +1522,9 @@ impl HttpTemplateContext {
                         }
                     }
                 }
-                let ch = template[i..].chars().next().unwrap();
+                let Some(ch) = template[i..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -1492,6 +1587,7 @@ fn execute_single_http_request(
         }
     }
     let url = resolve_endpoint_url_with_params(base_url, &rendered_path, default_path, &rendered_params);
+    validate_curl_http_url(&url)?;
     let norm_method = normalize_http_method(method);
 
     let mut rendered_overrides = Vec::new();
@@ -1503,26 +1599,36 @@ fn execute_single_http_request(
             rendered_overrides.push(HttpKeyValue::new(kv.key.trim(), val));
         }
     }
-    let merged_headers = merge_http_headers(provider_headers, &rendered_overrides);
+    let mut merged_headers = merge_http_headers(provider_headers, &rendered_overrides);
+    if !api_key.trim().is_empty() && !has_header_ignore_case(&merged_headers, "Authorization") {
+        merged_headers.insert(
+            0,
+            (
+                "Authorization".to_string(),
+                format!("Bearer {}", api_key.trim()),
+            ),
+        );
+    }
+    let hdr_file = TempHeaderFile::create(&merged_headers)?;
 
+    let max_resp_bytes = if expect_json {
+        MAX_JSON_RESPONSE_BYTES
+    } else {
+        MAX_MEDIA_RESPONSE_BYTES
+    };
     let mut cmd = build_curl_cmd();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
+        .arg("--max-filesize")
+        .arg(max_resp_bytes.to_string())
         .arg("-X")
         .arg(norm_method);
     if expect_json {
         cmd.arg("-w").arg("\n%{http_code}");
     }
-
-    if !api_key.trim().is_empty() && !has_header_ignore_case(&merged_headers, "Authorization") {
-        cmd.arg("-H")
-            .arg(format!("Authorization: Bearer {}", api_key.trim()));
-    }
-    for (k, v) in &merged_headers {
-        if !k.trim().is_empty() && !v.trim().is_empty() {
-            cmd.arg("-H").arg(format!("{}: {}", k.trim(), v.trim()));
-        }
+    if let Some(ref hf) = hdr_file {
+        cmd.arg("-H").arg(hf.arg_value());
     }
 
     let mut stdin_bytes: Option<Vec<u8>> = None;
@@ -1540,7 +1646,8 @@ fn execute_single_http_request(
                             .arg(format!("{k}=@\"{}\"", audio_path.display()));
                     }
                 } else if let Some(rendered) = ctx.render_string(&kv.value)? {
-                    cmd.arg("-F").arg(format!("{k}={rendered}"));
+                    // `--form-string` mencegah nilai teks berawalan `@` atau `<` dibaca curl sebagai berkas lokal.
+                    cmd.arg("--form-string").arg(format!("{k}={rendered}"));
                 }
             }
         }
@@ -1577,7 +1684,10 @@ fn execute_single_http_request(
         HttpBodyMode::None => {}
     }
 
-    cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--url")
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let output = if let Some(bytes) = stdin_bytes {
         let mut child = cmd.spawn().map_err(|e| {
             AiError::ProviderUnavailable(format!("Gagal menjalankan curl ke {url}: {e}"))
@@ -2740,5 +2850,31 @@ mod tests {
         assert_eq!(spec.polling.endpoint_path, "/transcript/{{job_id}}");
         let pm = PollingResponseMapping::from_json_str(&spec.polling.response_mapping);
         assert_eq!(pm.done_value, "completed");
+    }
+
+    #[test]
+    fn http_url_validator_and_temp_header_file_protect_credentials_and_schemes() {
+        assert!(validate_curl_http_url("https://api.openai.com/v1/chat/completions").is_ok());
+        assert!(validate_curl_http_url("http://127.0.0.1:11434/v1/models").is_ok());
+        assert!(validate_curl_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_curl_http_url("-K /tmp/evil").is_err());
+        assert!(validate_curl_http_url("https://example.com/\r\nX-Injected: 1").is_err());
+
+        let saved_path;
+        {
+            let hf = TempHeaderFile::create(&[(
+                "Authorization".to_string(),
+                "Bearer sk-secret\r\nX-Evil: 1".to_string(),
+            )])
+            .unwrap()
+            .unwrap();
+            saved_path = hf.0.clone();
+            assert!(saved_path.exists());
+            let content = std::fs::read_to_string(&saved_path).unwrap();
+            assert!(!content.contains('\r'));
+            assert_eq!(content.lines().count(), 1);
+            assert!(hf.arg_value().starts_with('@'));
+        }
+        assert!(!saved_path.exists(), "TempHeaderFile must remove file on Drop");
     }
 }

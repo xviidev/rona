@@ -679,7 +679,7 @@ pub struct TextPresetDescriptor {
     pub anim_in: Option<String>,
 }
 
-/// Kontrak paket preset subtitle / karaoke untuk Reel.
+/// Kontrak paket preset teks berwaktu (subtitle / highlight per-kata) generik.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitlePresetDescriptor {
     pub id: String,

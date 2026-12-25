@@ -42,10 +42,19 @@ pub(super) struct ParentCtx {
 
 
 pub(super) fn has_any_script(node: &Node) -> bool {
+    has_any_script_bounded(node, 0)
+}
+
+fn has_any_script_bounded(node: &Node, depth: usize) -> bool {
+    if depth > crate::validate::MAX_SCENE_DEPTH {
+        return false;
+    }
     if node.script.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         return true;
     }
-    node.children.iter().any(has_any_script)
+    node.children
+        .iter()
+        .any(|c| has_any_script_bounded(c, depth + 1))
 }
 
 pub(super) fn run_scripts_recursive(
@@ -84,7 +93,7 @@ pub(super) fn run_scripts_recursive(
     let root_dur = scene.effective_duration();
     let mut active_node_scripts: Vec<(Uuid, f64, String)> = Vec::new();
     for child in &scene.root.children {
-        collect_active_node_scripts(child, root_dur, ctx.time, &mut active_node_scripts);
+        collect_active_node_scripts(child, root_dur, ctx.time, 1, &mut active_node_scripts);
     }
 
     // 3. Jalankan setiap Node Script secara top-down dengan `node` dan `localTime` masing-masing.
@@ -115,9 +124,10 @@ fn collect_active_node_scripts(
     node: &Node,
     parent_duration: Option<f64>,
     parent_local_t: f64,
+    depth: usize,
     out: &mut Vec<(Uuid, f64, String)>,
 ) {
-    if !node.visible {
+    if !node.visible || depth > crate::validate::MAX_SCENE_DEPTH {
         return;
     }
     let Some((local_t, eff_dur)) = eval_node_timing(&node.timing, parent_duration, parent_local_t)
@@ -130,11 +140,14 @@ fn collect_active_node_scripts(
         }
     }
     for child in &node.children {
-        collect_active_node_scripts(child, Some(eff_dur), local_t, out);
+        collect_active_node_scripts(child, Some(eff_dur), local_t, depth + 1, out);
     }
 }
 
-pub(super) fn collect_hidden_mask_ids(node: &Node, hidden: &mut HashSet<Uuid>) {
+pub(super) fn collect_hidden_mask_ids(node: &Node, depth: usize, hidden: &mut HashSet<Uuid>) {
+    if depth > crate::validate::MAX_SCENE_DEPTH {
+        return;
+    }
     for m in &node.style.masks {
         if !m.keep_mask_visible {
             if let Some(id) = m.mask_node_id {
@@ -143,7 +156,7 @@ pub(super) fn collect_hidden_mask_ids(node: &Node, hidden: &mut HashSet<Uuid>) {
         }
     }
     for child in &node.children {
-        collect_hidden_mask_ids(child, hidden);
+        collect_hidden_mask_ids(child, depth + 1, hidden);
     }
 }
 
@@ -161,8 +174,10 @@ pub(super) fn eval_node(
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     layout_override: Option<(Vec2, Vec2)>,
+    depth: usize,
+    active_masks: &mut HashSet<Uuid>,
 ) {
-    if !node.visible {
+    if !node.visible || depth > crate::validate::MAX_SCENE_DEPTH {
         return;
     }
     let Some((local_t, eff_dur)) = eval_node_timing(&node.timing, parent.duration, parent_local_t)
@@ -340,11 +355,12 @@ pub(super) fn eval_node(
 
     let z_index = parent.z_base.saturating_add(node.frame.z);
 
-    // 6. Selesaikan Masks (bila ada).
+    // 6. Selesaikan Masks (bila ada), dengan penjaga siklus `active_masks`.
     let mut resolved_masks = Vec::new();
+    active_masks.insert(node.id);
     for m in &node.style.masks {
         if let Some(mid) = m.mask_node_id {
-            if mid != node.id {
+            if mid != node.id && !active_masks.contains(&mid) {
                 if let Some(mask_node) = tree_root.find(mid) {
                     let mut mask_items = Vec::new();
                     let mut dummy_audio = Vec::new();
@@ -361,6 +377,8 @@ pub(super) fn eval_node(
                         &mut mask_items,
                         &mut dummy_audio,
                         None,
+                        depth + 1,
+                        active_masks,
                     );
                     if let Some(mask_item) = mask_items.into_iter().next() {
                         resolved_masks.push(ResolvedMask {
@@ -375,6 +393,7 @@ pub(super) fn eval_node(
             }
         }
     }
+    active_masks.remove(&node.id);
 
     // Terapkan clip_content yang diwariskan dari ancestor (berurutan dengan Intersect bila sudah ada mask).
     for ancestor_clip in &parent.clip_masks {
@@ -535,7 +554,7 @@ pub(super) fn eval_node(
                 inputs: merged,
                 ..Default::default()
             };
-            let sub_plan = super::evaluate_scene(sub_scene, comp_t, &sub_ctx);
+            let sub_plan = super::evaluate_scene_with_depth(sub_scene, comp_t, &sub_ctx, depth + 1);
             // Gabungkan audio dari dalam Pre-Comp ke mix audio scene utama.
             for mut a in sub_plan.audio_items.clone() {
                 a.volume *= effective_volume;
@@ -704,6 +723,8 @@ pub(super) fn eval_node(
             items,
             audio_items,
             override_rect,
+            depth + 1,
+            active_masks,
         );
     }
 }

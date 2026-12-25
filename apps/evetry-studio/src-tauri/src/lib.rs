@@ -340,17 +340,14 @@ async fn import_media(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let trimmed = path.trim().trim_matches('"').to_string();
-    if trimmed.is_empty() {
-        return Err("Path berkas tidak boleh kosong".to_string());
-    }
+    let valid_path = studio_extra::validate_input_file_path(&path, None)?;
     let job_id = uuid::Uuid::new_v4().to_string();
-    let name = std::path::Path::new(&trimmed)
+    let name = valid_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Media")
         .to_string();
-    let kind_label = match media_bridge::StudioMediaStore::classify_path(std::path::Path::new(&trimmed)) {
+    let kind_label = match media_bridge::StudioMediaStore::classify_path(&valid_path) {
         Some(rona_core::AssetKind::Audio) => "Audio",
         Some(rona_core::AssetKind::Video) => "Video",
         Some(rona_core::AssetKind::Image) => "Image",
@@ -376,9 +373,9 @@ async fn import_media(
     let job_bg = job_id.clone();
     let name_bg = name.clone();
     let kind_bg = kind_label.clone();
-    let path_bg = trimmed.clone();
+    let path_bg = valid_path;
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        media_bridge::StudioMediaStore::prepare_import_file(std::path::Path::new(&path_bg), |stage, pct| {
+        media_bridge::StudioMediaStore::prepare_import_file(&path_bg, |stage, pct| {
             let _ = app_bg.emit(
                 "media-import-progress",
                 serde_json::json!({
@@ -677,14 +674,25 @@ async fn import_media_bytes(
     start_time: Option<f64>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    const MAX_CLIPBOARD_MEDIA_BYTES: usize = 256 * 1024 * 1024;
     if bytes.is_empty() {
         return Err("Data gambar kosong".to_string());
     }
+    if bytes.len() > MAX_CLIPBOARD_MEDIA_BYTES {
+        return Err("Ukuran media clipboard melebihi batas 256 MiB".to_string());
+    }
     let prepared = tauri::async_runtime::spawn_blocking(move || {
-        let safe_name = if name.trim().is_empty() { "clipboard.png" } else { name.trim() };
-        let tmp = std::env::temp_dir().join(format!("rona_clip_{}_{}", uuid::Uuid::new_v4(), safe_name));
+        let safe_name = studio_extra::sanitize_single_filename(&name, "clipboard.png");
+        let clip_dir = std::env::temp_dir().join("evetry-studio-clipboard");
+        std::fs::create_dir_all(&clip_dir)
+            .map_err(|e| format!("Gagal menyiapkan direktori clipboard sementara: {e}"))?;
+        let tmp = clip_dir.join(format!("rona_clip_{}_{}", uuid::Uuid::new_v4(), safe_name));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
-        media_bridge::StudioMediaStore::prepare_import_file(&tmp, |_, _| {})
+        let res = media_bridge::StudioMediaStore::prepare_import_file(&tmp, |_, _| {});
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     })
     .await
     .map_err(|e| format!("Impor clipboard gagal: {e}"))??;
@@ -837,13 +845,14 @@ async fn ai_fetch_models(
     api_key: String,
     custom_headers: Option<String>,
 ) -> Result<Vec<String>, String> {
+    let base_url = studio_extra::validate_http_endpoint_url(&base_url, "base_url")?;
+    let valid_models_url = match models_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => Some(studio_extra::validate_http_endpoint_url(u, "models_url")?),
+        None => None,
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let hdrs = rona_ai::parse_custom_headers(custom_headers.as_deref().unwrap_or(""));
-        let models_opt = models_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        rona_ai::fetch_models_list(&base_url, models_opt, &api_key, &hdrs)
+        rona_ai::fetch_models_list(&base_url, valid_models_url.as_deref(), &api_key, &hdrs)
             .map_err(|e| e.to_string())
     })
     .await
@@ -862,6 +871,7 @@ async fn ai_agent_chat(
     max_steps: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    let base_url = studio_extra::validate_http_endpoint_url(&base_url, "base_url")?;
     let (scene_snapshot, catalog_snapshot, script_rt, selected_ids, playhead_time) = {
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         let ctrl = editors.active();
@@ -930,6 +940,7 @@ async fn ai_test_chat(
     model: String,
     custom_headers: Option<String>,
 ) -> Result<String, String> {
+    let base_url = studio_extra::validate_http_endpoint_url(&base_url, "base_url")?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut client = rona_ai::OpenAiCompatLlmClient::new(base_url, api_key, model, Some(0.0));
         client.custom_headers =
@@ -950,6 +961,12 @@ async fn ai_transcribe_timeline(
     custom_headers: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
+    let lower_name_check = provider_name.to_ascii_lowercase();
+    let base_url = if base_url.trim().is_empty() && lower_name_check.contains("assembly") {
+        String::new()
+    } else {
+        studio_extra::validate_http_endpoint_url(&base_url, "base_url")?
+    };
     let (media_path, offset_sec) = {
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         let ctrl = editors.active();
@@ -1059,16 +1076,18 @@ fn list_font_weights(family: String, state: State<'_, AppState>) -> Result<Vec<u
 
 #[tauri::command]
 fn register_font_bytes(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<(), String> {
+    const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
     if bytes.is_empty() {
         return Err("Data font kosong".to_string());
+    }
+    if bytes.len() > MAX_FONT_BYTES {
+        return Err("Ukuran font melebihi batas 64 MiB".to_string());
     }
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     editors.forma.session.register_font_bytes(bytes.clone());
     editors.reel.session.register_font_bytes(bytes);
     Ok(())
 }
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 #[tauri::command]
 fn get_script_catalog(state: State<'_, AppState>) -> Result<rona_script::ScriptCatalog, String> {
@@ -1101,6 +1120,7 @@ fn bake_script(
     Ok(app.active_mut().core.bake_script_eval(&source, time))
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

@@ -46,6 +46,8 @@ pub(crate) struct BridgeState {
     pub(crate) created_nodes_count: usize,
     pub(crate) read_masks: HashMap<Uuid, u32>,
     pub(crate) controlled_nodes: HashMap<Uuid, rona_core::ScriptControlMask>,
+    /// State PRNG deterministik untuk `Math.random` (di-seed ulang tiap evaluasi).
+    pub(crate) rng_state: u64,
 }
 
 impl BridgeState {
@@ -77,6 +79,7 @@ impl Default for BridgeState {
             created_nodes_count: 0,
             read_masks: HashMap::new(),
             controlled_nodes: HashMap::new(),
+            rng_state: 0,
         }
     }
 }

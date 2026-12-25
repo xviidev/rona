@@ -617,7 +617,7 @@ export function TransformPane({
 
         {/* Position & Size */}
         {(() => {
-          const sm: ScriptControlMask | undefined = state.script_controlled_nodes?.[layer.id];
+          const sm: ScriptControlMask | undefined = state?.script_controlled_nodes?.[layer.id];
           const bitState = (bit: number): "locked" | "relative" | null => {
             if (!sm) return null;
             if ((sm.overwrite & bit) !== 0) return "locked";
@@ -719,7 +719,7 @@ export function TransformPane({
 
         {/* Transform */}
         {(() => {
-          const sm: ScriptControlMask | undefined = state.script_controlled_nodes?.[layer.id];
+          const sm: ScriptControlMask | undefined = state?.script_controlled_nodes?.[layer.id];
           const bitState = (bit: number): "locked" | "relative" | null => {
             if (!sm) return null;
             if ((sm.overwrite & bit) !== 0) return "locked";

@@ -79,7 +79,7 @@ export function AnimationPane({
   if (activeTab === "presets") {
     if (layer.kind === "audio") {
       return (
-        <PanelEmptyState message="Animation presets are available on visual layers. Use the Audio panel for fades and mixer automation." />
+        <PanelEmptyState subtitle="Animation presets are available on visual layers. Use the Audio panel for fades and mixer automation." />
       );
     }
 
@@ -174,7 +174,7 @@ export function AnimationPane({
   if (activeTab === "keyframes") {
     if (layer.kind === "audio") {
       return (
-        <PanelEmptyState message="Keyframes are managed on visual layers. Use Audio Envelope for volume fades." />
+        <PanelEmptyState subtitle="Keyframes are managed on visual layers. Use Audio Envelope for volume fades." />
       );
     }
 

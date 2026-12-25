@@ -30,19 +30,66 @@ use serde_json::{json, Value};
 
 pub use helpers::validate_wgsl_basic;
 
+/// Definisi tool MCP. Di kabel JSON field skema bernama `inputSchema` sesuai spesifikasi MCP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
     pub description: String,
+    #[serde(rename = "inputSchema", alias = "input_schema")]
     pub input_schema: Value,
 }
 
+/// Request / notifikasi JSON-RPC. Notifikasi tidak memiliki `id` (dibaca sebagai `Null`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpRequest {
+    #[serde(default = "jsonrpc_version")]
     pub jsonrpc: String,
+    #[serde(default)]
     pub id: Value,
     pub method: String,
+    #[serde(default)]
     pub params: Option<Value>,
+}
+
+fn jsonrpc_version() -> String {
+    "2.0".to_string()
+}
+
+/// Batas maksimum satu baris pesan JSON-RPC di `stdio` (16 MiB) untuk mencegah OOM.
+pub const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Versi protokol MCP yang didukung (urut dari terbaru).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Tool yang tidak memutasi `Scene` (tidak memicu auto-save).
+pub fn is_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_rona_api"
+            | "inspect_project"
+            | "list_effects"
+            | "list_ai_providers"
+            | "list_assets"
+            | "get_script"
+            | "render_preview_frame"
+    )
+}
+
+/// Serialisasi daftar tool ke JSON MCP lengkap dengan `annotations.readOnlyHint`.
+pub fn tools_to_json(tools: &[McpTool]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            let mut v = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "annotations".into(),
+                    json!({ "readOnlyHint": is_readonly_tool(&t.name) }),
+                );
+            }
+            v
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,8 +108,12 @@ pub struct RonaMcpSession {
     pub catalog: PackageCatalog,
     pub script_runtime: Option<Arc<dyn ScriptRuntime>>,
     pub asset_output_dir: Option<PathBuf>,
+    /// Direktori yang boleh dibaca sebagai masukan berkas oleh tool AI (default: kosong = ditolak).
+    pub input_roots: Vec<PathBuf>,
     pub preferred_stt_provider: Option<String>,
     pub generated_assets: Vec<(String, PathBuf)>,
+    /// Bila `true`, `tools/list` pada stdio mengekspor seluruh 29+ tool (default `false`: 7 tool standar ringkas).
+    pub expose_all_tools: bool,
 }
 
 impl RonaMcpSession {
@@ -75,8 +126,10 @@ impl RonaMcpSession {
             catalog: rona_base::default_catalog(),
             script_runtime: None,
             asset_output_dir: None,
+            input_roots: Vec::new(),
             preferred_stt_provider: None,
             generated_assets: Vec::new(),
+            expose_all_tools: false,
         }
     }
 
@@ -89,8 +142,10 @@ impl RonaMcpSession {
             catalog: rona_base::default_catalog(),
             script_runtime: None,
             asset_output_dir: None,
+            input_roots: Vec::new(),
             preferred_stt_provider: None,
             generated_assets: Vec::new(),
+            expose_all_tools: false,
         }
     }
 
@@ -163,10 +218,27 @@ impl RonaMcpSession {
     /// Menjalankan server MCP `stdio` dengan auto-save otomatis ke file `.rona` setiap kali ada mutasi.
     pub fn serve_stdio_with_path(&mut self, project_path: Option<&Path>) -> io::Result<()> {
         let stdin = io::stdin();
+        let mut reader = stdin.lock();
         let mut stdout = io::stdout();
 
-        for line in stdin.lock().lines() {
-            let line = line?;
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES)? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    let err_resp = McpResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: Value::Null,
+                        result: None,
+                        error: Some(json!({
+                            "code": -32600,
+                            "message": format!("Invalid Request: baris JSON-RPC melebihi batas {} byte", MAX_STDIO_LINE_BYTES)
+                        })),
+                    };
+                    write_response(&mut stdout, &err_resp)?;
+                    continue;
+                }
+                BoundedLine::Line(s) => s,
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -180,39 +252,44 @@ impl RonaMcpSession {
                         result: None,
                         error: Some(json!({ "code": -32700, "message": format!("Parse error: {e}") })),
                     };
-                    writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap_or_default())?;
-                    stdout.flush()?;
+                    write_response(&mut stdout, &err_resp)?;
                     continue;
                 }
             };
 
-            if req.method == "notifications/initialized" {
+            // Notifikasi (tanpa `id` / prefix `notifications/`) tidak boleh dibalas.
+            if req.method.starts_with("notifications/") || req.id.is_null() {
                 continue;
             }
 
-            let is_readonly_tool = matches!(
-                req.params
-                    .as_ref()
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                "get_rona_api"
-                    | "inspect_project"
-                    | "list_effects"
-                    | "list_ai_providers"
-                    | "list_assets"
-                    | "get_script"
-                    | "render_preview_frame"
-            );
-            let should_autosave =
-                project_path.is_some() && req.method == "tools/call" && !is_readonly_tool;
+            let should_autosave = project_path.is_some()
+                && req.method == "tools/call"
+                && !is_readonly_tool(
+                    req.params
+                        .as_ref()
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
 
             let resp = match req.method.as_str() {
-                "initialize" => McpResponse {
+                "initialize" => {
+                    let requested = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("protocolVersion"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let version = SUPPORTED_PROTOCOL_VERSIONS
+                        .iter()
+                        .find(|v| **v == requested)
+                        .copied()
+                        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+                    McpResponse {
                     jsonrpc: "2.0".to_string(),
                     id: req.id,
                     result: Some(json!({
-                        "protocolVersion": "2024-11-05",
+                        "protocolVersion": version,
                         "capabilities": { "tools": {} },
                         "serverInfo": {
                             "name": "rona-mcp",
@@ -220,35 +297,119 @@ impl RonaMcpSession {
                         }
                     })),
                     error: None,
-                },
+                    }
+                }
                 "ping" => McpResponse {
                     jsonrpc: "2.0".to_string(),
                     id: req.id,
                     result: Some(json!({})),
                     error: None,
                 },
-                "tools/list" => McpResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(json!({
-                        "tools": RonaMcpServer::standard_tools()
-                    })),
-                    error: None,
-                },
+                "tools/list" => {
+                    let list = if self.expose_all_tools {
+                        RonaMcpServer::list_tools()
+                    } else {
+                        RonaMcpServer::standard_tools()
+                    };
+                    McpResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: Some(json!({
+                            "tools": tools_to_json(&list)
+                        })),
+                        error: None,
+                    }
+                }
                 _ => RonaMcpServer::handle_request_with_session(self, req),
             };
 
-            if should_autosave && resp.error.is_none() {
+            let tool_failed = resp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("isError"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if should_autosave && resp.error.is_none() && !tool_failed {
                 if let Some(path) = project_path {
                     let pkg = Package::from_scene(self.scene.clone());
-                    let _ = save_package(path, &pkg);
+                    if let Err(e) = save_package(path, &pkg) {
+                        tracing::error!(path = %path.display(), error = %e, "Auto-save gagal");
+                    }
                 }
             }
-            writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap_or_default())?;
-            stdout.flush()?;
+            write_response(&mut stdout, &resp)?;
         }
         Ok(())
     }
+}
+
+/// Menulis satu respons JSON-RPC sebagai satu baris; jika serialisasi gagal, kirim error internal.
+fn write_response(out: &mut impl Write, resp: &McpResponse) -> io::Result<()> {
+    let line = serde_json::to_string(resp).unwrap_or_else(|e| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": resp.id,
+            "error": { "code": -32603, "message": format!("Internal error: {e}") }
+        })
+        .to_string()
+    });
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+pub(crate) enum BoundedLine {
+    Eof,
+    TooLong,
+    Line(String),
+}
+
+/// Membaca satu baris `\n` dari `BufRead` tanpa pernah mengalokasikan lebih dari `max_bytes`.
+pub(crate) fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if buf.len() + pos > max_bytes {
+                    overflow = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if !overflow {
+                if buf.len() + len > max_bytes {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+    if overflow {
+        return Ok(BoundedLine::TooLong);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(s))
 }
 
 /// Server Model Context Protocol (MCP) bawaan Rona.
@@ -310,7 +471,7 @@ impl RonaMcpServer {
             "tools/list" => McpResponse {
                 jsonrpc: "2.0".to_string(),
                 id: req.id,
-                result: Some(json!({ "tools": Self::list_tools() })),
+                result: Some(json!({ "tools": tools_to_json(&Self::list_tools()) })),
                 error: None,
             },
             "tools/call" => {
@@ -323,7 +484,28 @@ impl RonaMcpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match session.execute_tool(name, args) {
+                if name.is_empty() {
+                    return McpResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: None,
+                        error: Some(json!({ "code": -32602, "message": "Invalid params: 'name' wajib diisi" })),
+                    };
+                }
+                if !Self::list_tools().iter().any(|t| t.name == name) {
+                    return McpResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: None,
+                        error: Some(json!({ "code": -32602, "message": format!("Unknown tool: '{name}'") })),
+                    };
+                }
+                // Panic di dalam tool tidak boleh mematikan server stdio.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.execute_tool(name, args)
+                }))
+                .unwrap_or_else(|_| Err(format!("Internal error: tool '{name}' mengalami panic")));
+                match outcome {
                     Ok(res) => McpResponse {
                         jsonrpc: "2.0".to_string(),
                         id: req.id,
@@ -336,11 +518,16 @@ impl RonaMcpServer {
                         })),
                         error: None,
                     },
+                    // Kegagalan eksekusi tool dilaporkan sebagai hasil `isError` (spesifikasi MCP),
+                    // bukan error protokol JSON-RPC, agar model dapat membaca dan memperbaiki panggilannya.
                     Err(msg) => McpResponse {
                         jsonrpc: "2.0".to_string(),
                         id: req.id,
-                        result: None,
-                        error: Some(json!({ "code": -32000, "message": msg })),
+                        result: Some(json!({
+                            "content": [{ "type": "text", "text": msg }],
+                            "isError": true,
+                        })),
+                        error: None,
                     },
                 }
             }

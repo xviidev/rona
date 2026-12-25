@@ -93,9 +93,40 @@ mod tests {
         let child = store.with_bundled_overlay(&overlay);
 
         assert_eq!(child.bundled_asset("a.png"), Some([1u8, 2, 3].as_slice()));
+        assert_eq!(child.bundled_asset("assets/a.png"), Some([1u8, 2, 3].as_slice()));
         assert_eq!(child.bundled_asset("shared.png"), Some([99u8].as_slice()));
         assert_eq!(child.bundled_asset("b.png"), Some([4u8, 5].as_slice()));
         assert_eq!(store.bundled_asset("shared.png"), Some([10u8].as_slice()));
+    }
+
+    #[test]
+    fn asset_store_rejects_untrusted_local_paths_by_default_and_enforces_allowed_roots() {
+        let tmp_root = std::env::temp_dir().join(format!("rona_asset_sec_{}", uuid::Uuid::new_v4()));
+        let allowed = tmp_root.join("project");
+        let outside = tmp_root.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = allowed.join("hero.png");
+        let outside_file = outside.join("secret.png");
+        std::fs::write(&inside_file, b"PNG").unwrap();
+        std::fs::write(&outside_file, b"SECRET").unwrap();
+
+        // Default AssetStore::empty() menolak semua path disk mentah (termasuk file valid sekalipun).
+        let empty = AssetStore::empty();
+        assert!(empty.resolve_local_path(inside_file.to_str().unwrap()).is_none());
+        assert!(empty.resolve_local_path("\\\\attacker\\share\\probe.png").is_none());
+        assert!(empty.resolve_local_path("file:///C:/Windows/win.ini").is_none());
+
+        // Dengan allowed_roots: menerima file di dalam root, menolak traversal keluar root & UNC.
+        let roots = [allowed.clone()];
+        let scoped = AssetStore::empty().with_allowed_roots(&roots);
+        assert!(scoped.resolve_local_path("hero.png").is_some());
+        assert!(scoped.resolve_local_path(inside_file.to_str().unwrap()).is_some());
+        assert!(scoped.resolve_local_path("../outside/secret.png").is_none());
+        assert!(scoped.resolve_local_path(outside_file.to_str().unwrap()).is_none());
+        assert!(scoped.resolve_local_path("\\\\attacker\\share\\probe.png").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
     #[test]

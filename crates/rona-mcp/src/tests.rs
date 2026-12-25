@@ -244,3 +244,125 @@ fn stateless_script_runtime_and_jsonrpc_dispatch_work() {
     let providers = session.execute_tool("list_ai_providers", json!({})).unwrap();
     assert!(providers["count"].as_u64().unwrap() >= 2);
 }
+
+#[test]
+fn protocol_hardening_schema_errors_input_roots_and_atomic_script() {
+    let mut session = RonaMcpSession::default_project("Hardening", 1080, 1920, 30);
+
+    // 1. tools/list wajib memakai `inputSchema` & `annotations.readOnlyHint`.
+    let list_resp = RonaMcpServer::handle_request_with_session(
+        &mut session,
+        McpRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(10),
+            method: "tools/list".to_string(),
+            params: None,
+        },
+    );
+    let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
+    let inspect = tools.iter().find(|t| t["name"] == "inspect_project").unwrap();
+    assert!(inspect.get("inputSchema").is_some(), "must serialize inputSchema");
+    assert!(inspect.get("input_schema").is_none(), "must not serialize snake_case input_schema");
+    assert_eq!(inspect["annotations"]["readOnlyHint"], json!(true));
+    let add_node = tools.iter().find(|t| t["name"] == "add_node").unwrap();
+    assert_eq!(add_node["annotations"]["readOnlyHint"], json!(false));
+
+    // 2. Nama tool tak dikenal mengembalikan JSON-RPC error -32602.
+    let unknown_resp = RonaMcpServer::handle_request_with_session(
+        &mut session,
+        McpRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(11),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": "nonexistent_tool", "arguments": {} })),
+        },
+    );
+    assert_eq!(unknown_resp.error.unwrap()["code"], json!(-32602));
+
+    // 3. Kegagalan eksekusi tool mengembalikan `result.isError = true` (bukan JSON-RPC error)
+    //    dan panic di dalam tool tertangkap oleh catch_unwind.
+    let fail_resp = RonaMcpServer::handle_request_with_session(
+        &mut session,
+        McpRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(12),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": "remove_node", "arguments": {} })),
+        },
+    );
+    assert!(fail_resp.error.is_none());
+    assert_eq!(fail_resp.result.unwrap()["isError"], json!(true));
+
+    // 4. Notifikasi tanpa `id` dapat dideserialisasi dengan `id = Null`.
+    let notif: McpRequest =
+        serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#).unwrap();
+    assert!(notif.id.is_null());
+
+    // 5. `resolve_input_path` menolak berkas di luar `input_roots` dan menerima yang di dalam.
+    let tmp_root = std::env::temp_dir().join(format!("rona_mcp_test_{}", uuid::Uuid::new_v4()));
+    let allowed_dir = tmp_root.join("allowed");
+    let outside_dir = tmp_root.join("outside");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let allowed_file = allowed_dir.join("audio.wav");
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&allowed_file, b"RIFF").unwrap();
+    std::fs::write(&outside_file, b"secret").unwrap();
+
+    // Default kosong -> ditolak semua.
+    assert!(session.resolve_input_path(allowed_file.to_str().unwrap()).is_err());
+    session.input_roots.push(allowed_dir.clone());
+    assert!(session.resolve_input_path(allowed_file.to_str().unwrap()).is_ok());
+    assert!(session.resolve_input_path(outside_file.to_str().unwrap()).is_err());
+    let _ = std::fs::remove_dir_all(&tmp_root);
+
+    // 6. `run_rona_script` yang gagal di tengah jalan tidak memutasi `session.scene`.
+    struct FailingMutatingRuntime;
+    impl ScriptRuntime for FailingMutatingRuntime {
+        fn engine_name(&self) -> &'static str {
+            "fail-after-mutate"
+        }
+        fn run_eval(
+            &self,
+            _source: &str,
+            scene: &mut Scene,
+            _ctx: &ScriptEvalContext,
+        ) -> Result<ScriptRuntimeOutput, String> {
+            scene.width = 9999;
+            scene.root.name = "Corrupted".to_string();
+            Err("boom mid-flight".to_string())
+        }
+    }
+
+    let mut atomic_session = RonaMcpSession::default_project("CleanScene", 1080, 1920, 30)
+        .with_script_runtime(Arc::new(FailingMutatingRuntime));
+    let err_res = atomic_session.execute_tool("run_rona_script", json!({ "script": "bad()" }));
+    assert!(err_res.is_err());
+    assert_eq!(atomic_session.scene.width, 1080);
+    assert_eq!(atomic_session.scene.root.name, "CleanScene");
+
+    // 7. Batas input ekstrem ditolak dengan pesan jelas + pembaca baris stdio terbatas.
+    assert!(session
+        .execute_tool("set_doc_settings", json!({ "width": 100_000 }))
+        .is_err());
+    assert!(session
+        .execute_tool("set_doc_settings", json!({ "fps": 0 }))
+        .is_err());
+    assert!(session
+        .execute_tool("render_preview_frame", json!({ "width": 32_768, "height": 32_768 }))
+        .is_err());
+    assert!(session
+        .execute_tool("add_caption_track", json!({ "words": [], "words_per_caption": 0 }))
+        .is_err());
+
+    use std::io::Cursor;
+    let mut over = Cursor::new(b"abcdefghij\nnext\n".to_vec());
+    assert!(matches!(
+        crate::read_bounded_line(&mut over, 5).unwrap(),
+        crate::BoundedLine::TooLong
+    ));
+    assert!(matches!(
+        crate::read_bounded_line(&mut over, 5).unwrap(),
+        crate::BoundedLine::Line(s) if s == "next"
+    ));
+}
