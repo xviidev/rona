@@ -16,7 +16,6 @@ import {
   VideoSampleSink,
   WebMOutputFormat,
   getFirstEncodableAudioCodec,
-  getFirstEncodableVideoCodec,
 } from "mediabunny";
 import { downloadBrowserBlob } from "./platform";
 import type {
@@ -30,7 +29,11 @@ import type {
   ViewportBackendInfo,
   ViewportInput,
 } from "./rona-types";
-import { exportWebImage, probeWebMediaWithMediabunny } from "./web-media-backend";
+import {
+  exportWebImage,
+  probeWebMediaWithMediabunny,
+  resolveEncodableWebVideoCodec,
+} from "./web-media-backend";
 import {
   registerWebAudioAssetFile,
   renderMixedWebExportAudio,
@@ -529,7 +532,7 @@ async function exportZeroCpuWebGpuVideo(
   onProgress?: (p: ExportProgress) => void
 ): Promise<string> {
   if (options.format === "gif") {
-    throw new Error("Format GIF belum didukung oleh Mediabunny; gunakan MP4, MOV, atau WebM.");
+    throw new Error("Format GIF belum tersedia di browser; gunakan MP4, MOV, atau WebM.");
   }
 
   const outW = Math.max(2, (options.width ?? state.scene.width) & ~1);
@@ -572,19 +575,23 @@ async function exportZeroCpuWebGpuVideo(
     const output = new Output({ format, target });
     const quality = qualityToMediabunny(options.quality);
 
-    const videoCodec = await getFirstEncodableVideoCodec(format.getSupportedVideoCodecs(), {
+    const resolved = await resolveEncodableWebVideoCodec(format.getSupportedVideoCodecs(), {
       width: outW,
       height: outH,
-      bitrate: quality,
+      fps,
+      quality: options.quality,
+      encoder: options.encoder,
     });
-    if (!videoCodec) {
-      throw new Error(`Codec WebCodecs tidak tersedia untuk ${options.format.toUpperCase()}.`);
+    if (!resolved) {
+      throw new Error(
+        `Format ${options.format.toUpperCase()} (${outW}×${outH} @ ${fps} FPS) tidak didukung di browser ini.`
+      );
     }
 
     const videoSource = new CanvasSource(exportCanvas, {
-      codec: videoCodec,
-      bitrate: quality,
-      hardwareAcceleration: options.encoder === "cpu" ? "prefer-software" : "prefer-hardware",
+      codec: resolved.codec,
+      quality,
+      hardwareAcceleration: resolved.hardwareAcceleration,
     });
     output.addVideoTrack(videoSource, { frameRate: fps });
 
@@ -604,7 +611,6 @@ async function exportZeroCpuWebGpuVideo(
       }
     }
 
-    const encoderLabel = `WebGPU + Mediabunny · ${videoCodec.toUpperCase()}`;
     resetAllVideoStreams();
     await output.start();
     const startedAt = performance.now();
@@ -623,8 +629,7 @@ async function exportZeroCpuWebGpuVideo(
           total: totalFrames,
           percent: Math.min(96, Math.max(1, Math.round(((frame + 1) / totalFrames) * 96))),
           fps: (frame + 1) / elapsedSec,
-          stage: `Zero-CPU WebGPU encode ${options.format.toUpperCase()}...`,
-          encoder: encoderLabel,
+          stage: "Merender frame...",
         });
       }
     }
@@ -635,8 +640,7 @@ async function exportZeroCpuWebGpuVideo(
         current: totalFrames,
         total: totalFrames,
         percent: 97,
-        stage: "Mixing audio timeline...",
-        encoder: encoderLabel,
+        stage: "Memproses audio...",
       });
       const rendered = await renderMixedExportAudio(state, duration);
       await audioSource.add(rendered);
@@ -645,7 +649,7 @@ async function exportZeroCpuWebGpuVideo(
 
     await output.finalize();
     if (!target.buffer) {
-      throw new Error("Mediabunny tidak menghasilkan buffer output.");
+      throw new Error("Gagal menghasilkan berkas video.");
     }
     const finalName = targetFilename.endsWith(format.fileExtension)
       ? targetFilename
@@ -657,7 +661,6 @@ async function exportZeroCpuWebGpuVideo(
       total: totalFrames,
       percent: 100,
       stage: "Selesai",
-      encoder: encoderLabel,
     });
     return finalName;
   } finally {

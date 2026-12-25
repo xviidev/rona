@@ -55,7 +55,10 @@ interface InspectorPanelProps {
     clipBId: string;
     cutTime: number;
   } | null;
-  onApplyBoundaryTransition?: (transitionId: string) => void;
+  onApplyBoundaryTransition?: (
+    transitionId: string,
+    overridePair?: { clipAId: string; clipBId: string }
+  ) => void;
   onCloseTransitionBoundary?: () => void;
   onUpdateNode: (
     nodeId: string,
@@ -278,7 +281,73 @@ export function InspectorPanel({
       ? layer
       : playheadTransitionLayer;
 
-  const trLayer = layer && layer.kind === "transition" ? layer : null;
+  const boundaryTransitionLayer = (() => {
+    if (!transitionBoundary) return null;
+    const findByPair = (nodes: LayerSummary[]): LayerSummary | null => {
+      for (const n of nodes) {
+        if (
+          n.kind === "transition" &&
+          n.transition_target_a === transitionBoundary.clipAId &&
+          n.transition_target_b === transitionBoundary.clipBId
+        ) {
+          return n;
+        }
+        if (n.children?.length) {
+          const hit = findByPair(n.children);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return findByPair(state?.layers ?? []);
+  })();
+
+  // Jika pengguna sedang memilih klip video biasa pada track, cari sambungan klip bersebelahan
+  // terdekat agar tab Effects -> Transition tetap bisa langsung memasang/mengubah transisi.
+  const adjacentClipBoundary = (() => {
+    if (!layer || layer.kind === "transition" || transitionBoundary) return null;
+    const siblings = (state?.layers ?? [])
+      .filter((n) => n.visible && (n.kind === "video" || n.kind === "image" || n.kind === "composition"))
+      .sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+    const idx = siblings.findIndex((n) => n.id === layer.id);
+    if (idx < 0) return null;
+    const curStart = layer.start ?? 0;
+    const curEnd = curStart + (layer.duration ?? 0);
+    // Utamakan batas akhir klip ini ke klip berikutnya, lalu batas awal dari klip sebelumnya
+    if (idx + 1 < siblings.length) {
+      const next = siblings[idx + 1];
+      if (Math.abs((next.start ?? 0) - curEnd) <= 0.15) {
+        return { clipAId: layer.id, clipBId: next.id };
+      }
+    }
+    if (idx > 0) {
+      const prev = siblings[idx - 1];
+      const prevEnd = (prev.start ?? 0) + (prev.duration ?? 0);
+      if (Math.abs(curStart - prevEnd) <= 0.15) {
+        return { clipAId: prev.id, clipBId: layer.id };
+      }
+    }
+    return null;
+  })();
+
+  const adjacentTransitionLayer = (() => {
+    if (!adjacentClipBoundary) return null;
+    for (const n of state?.layers ?? []) {
+      if (
+        n.kind === "transition" &&
+        n.transition_target_a === adjacentClipBoundary.clipAId &&
+        n.transition_target_b === adjacentClipBoundary.clipBId
+      ) {
+        return n;
+      }
+    }
+    return null;
+  })();
+
+  const trLayer =
+    layer && layer.kind === "transition"
+      ? layer
+      : (boundaryTransitionLayer ?? adjacentTransitionLayer);
   const activeKfForCurve =
     (curveLayer ?? layer)
       ? (() => {
@@ -351,9 +420,11 @@ export function InspectorPanel({
               )}
               <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
                 {layer?.kind ??
-                  (selectedIds.length > 1
-                    ? `${selectedIds.length} selected`
-                    : "—")}
+                  (transitionBoundary
+                    ? "transition"
+                    : selectedIds.length > 1
+                      ? `${selectedIds.length} selected`
+                      : "—")}
               </span>
             </div>
           }
@@ -372,7 +443,7 @@ export function InspectorPanel({
                   ))}
                 </PanelTabs>
               )}
-              <PanelContent>
+              <PanelContent innerClassName="space-y-0 px-[12px] pt-[2px] pb-4">
                 {selectedIds.length > 1 &&
                   (() => {
                     const SHAPE_KINDS = new Set([
@@ -497,6 +568,27 @@ export function InspectorPanel({
                     onUpdateScene={onUpdateScene}
                   />
                 )}
+                {selectedIds.length === 0 && resolvedPanel === "effects" && (
+                  <EffectsPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    trLayer={trLayer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onAddNode={onAddNode}
+                    onAttachLayerEffect={onAttachLayerEffect}
+                    onRemoveNodeById={onRemoveNodeById}
+                    onApplyBoundaryTransition={(presetId) =>
+                      onApplyBoundaryTransition?.(presetId, adjacentClipBoundary ?? undefined)
+                    }
+                    onCloseTransitionBoundary={onCloseTransitionBoundary}
+                    onOpenTransitionCurve={() => {
+                      setTransitionCurveOpen(true);
+                      setActivePanel("curve");
+                      setActiveTab("easing");
+                    }}
+                  />
+                )}
               </PanelContent>
             </div>
           ) : (
@@ -606,7 +698,9 @@ export function InspectorPanel({
                     onAddNode={onAddNode}
                     onAttachLayerEffect={onAttachLayerEffect}
                     onRemoveNodeById={onRemoveNodeById}
-                    onApplyBoundaryTransition={onApplyBoundaryTransition}
+                    onApplyBoundaryTransition={(presetId) =>
+                      onApplyBoundaryTransition?.(presetId, adjacentClipBoundary ?? undefined)
+                    }
                     onCloseTransitionBoundary={onCloseTransitionBoundary}
                     onOpenTransitionCurve={() => {
                       setTransitionCurveOpen(true);

@@ -64,11 +64,7 @@ export function getPlatformCapabilities(): PlatformCapabilities {
     videoBackend: webCodecsAvailable ? "mediabunny" : "unavailable",
     webCodecsAvailable,
     webGpuAvailable,
-    badgeLabel: webGpuAvailable
-      ? "Web · WebGPU & Mediabunny"
-      : webCodecsAvailable
-        ? "Web · Mediabunny"
-        : "Web Studio",
+    badgeLabel: "Web",
   };
 }
 

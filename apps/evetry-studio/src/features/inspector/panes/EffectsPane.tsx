@@ -27,7 +27,7 @@ import type { AttachedEffectSummary, EffectDescriptor, LayerSummary, StudioState
 
 export interface EffectsPaneProps {
   activeTab: string;
-  layer: LayerSummary;
+  layer?: LayerSummary;
   trLayer: LayerSummary | null;
   state: StudioState | null;
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
@@ -68,15 +68,15 @@ export function EffectsPane({
 
   const attachedVisualEffects = useMemo<AttachedEffectSummary[]>(
     () =>
-      (layer.attached_effects ?? []).filter(
+      (layer?.attached_effects ?? []).filter(
         (fx) => !audioIds.has(fx.effect_id) && !fx.effect_id.includes("audio/")
       ),
-    [layer.attached_effects, audioIds]
+    [layer?.attached_effects, audioIds]
   );
 
   const standaloneEffectDesc = useMemo(
-    () => (layer.effect_id ? visualCatalog.find((c) => c.id === layer.effect_id) : undefined),
-    [layer.effect_id, visualCatalog]
+    () => (layer?.effect_id ? visualCatalog.find((c) => c.id === layer.effect_id) : undefined),
+    [layer?.effect_id, visualCatalog]
   );
 
   const filteredCatalog = useMemo(() => {
@@ -117,6 +117,17 @@ export function EffectsPane({
           onOpenCurve={onOpenTransitionCurve}
         />
       </div>
+    );
+  }
+
+  if (!layer) {
+    return (
+      <PanelSection title="Effects" defaultOpen>
+        <PanelEmptyState
+          title="No layer selected"
+          subtitle="Select a visual layer or a clip boundary to add effects or transitions."
+        />
+      </PanelSection>
     );
   }
 

@@ -118,13 +118,13 @@ export function ExportPanel({
   const imgOutH = Math.max(1, Math.round(canvasH * imageScale));
   const isSvg = imageFormat === "svg";
   const capabilities = ronaBridge.getCapabilities();
-  const isWebMediabunny = capabilities.videoBackend === "mediabunny";
+  const isWebExport = capabilities.platform === "web";
   const [webVideoFormats, setWebVideoFormats] = useState<ProbedVideoFormat[] | null>(null);
 
   useEffect(() => {
-    if (!isWebMediabunny || mode !== "reel") return;
+    if (!isWebExport || mode !== "reel") return;
     let active = true;
-    void probeSupportedWebVideoFormats(outW, outH).then((list) => {
+    void probeSupportedWebVideoFormats(outW, outH, outFps, quality, encoder).then((list) => {
       if (!active) return;
       setWebVideoFormats(list);
       if (list.length > 0 && !list.some((item) => item.format === videoFormat)) {
@@ -134,13 +134,13 @@ export function ExportPanel({
     return () => {
       active = false;
     };
-  }, [isWebMediabunny, mode, outW, outH, videoFormat]);
+  }, [isWebExport, mode, outW, outH, outFps, quality, encoder, videoFormat]);
 
-  const videoFormatOptions: Array<{ value: VideoExportFormat; label: string }> = isWebMediabunny
+  const videoFormatOptions: Array<{ value: VideoExportFormat; label: string }> = isWebExport
     ? (webVideoFormats ?? [
-        { format: "mp4", label: "MP4", codec: "AVC" },
-        { format: "mov", label: "MOV", codec: "AVC" },
-        { format: "webm", label: "WebM", codec: "VP9" },
+        { format: "mp4", label: "MP4" },
+        { format: "mov", label: "MOV" },
+        { format: "webm", label: "WebM" },
       ]).map((f) => ({ value: f.format, label: f.label }))
     : [
         { value: "mp4", label: "MP4" },
@@ -148,10 +148,9 @@ export function ExportPanel({
         { value: "webm", label: "WebM" },
         { value: "gif", label: "GIF" },
       ];
-  const activeWebCodec = webVideoFormats?.find((f) => f.format === videoFormat)?.codec ?? null;
   const videoExportUnavailable =
     mode === "reel" &&
-    (!capabilities.videoExport || (isWebMediabunny && webVideoFormats !== null && webVideoFormats.length === 0));
+    (!capabilities.videoExport || (isWebExport && webVideoFormats !== null && webVideoFormats.length === 0));
 
   return (
     <Panel
@@ -170,8 +169,8 @@ export function ExportPanel({
       <PanelContent>
         {mode === "reel" ? (
           <>
-            {/* Section: Format & Encoder */}
-            <PanelSection title="Format & Encoder">
+            {/* Section: Format */}
+            <PanelSection title="Format">
               {videoFormatOptions.length > 0 ? (
                 <SegmentedGroup
                   value={videoFormat}
@@ -181,32 +180,21 @@ export function ExportPanel({
                 />
               ) : (
                 <p className="text-[11px] text-rose-400">
-                  Browser ini tidak mendukung encoder WebCodecs untuk resolusi {outW}×{outH}.
-                </p>
-              )}
-              {isWebMediabunny && activeWebCodec && (
-                <p className="text-[11px] text-zinc-500">
-                  Encoder WebCodecs terdeteksi: {activeWebCodec}
+                  Tidak ada format video yang didukung untuk resolusi {outW}×{outH}.
                 </p>
               )}
 
-              {videoFormat === "mp4" || videoFormat === "mov" ? (
+              {!isWebExport && (videoFormat === "mp4" || videoFormat === "mov") && (
                 <SegmentedGroup
-                  label="Encoder"
+                  label="Akselerasi"
                   value={encoder}
                   disabled={exporting}
                   options={[
-                    { value: "auto", label: "Auto GPU" },
+                    { value: "auto", label: "Otomatis" },
                     { value: "cpu", label: "CPU" },
                   ]}
                   onChange={setEncoder}
                 />
-              ) : videoFormat === "webm" ? (
-                <p className="text-[11px] text-zinc-500">Codec: VP9 (video) + Opus (audio)</p>
-              ) : (
-                <p className="text-[11px] text-zinc-500">
-                  Animasi GIF palet adaptif (tanpa audio)
-                </p>
               )}
             </PanelSection>
 
@@ -366,9 +354,10 @@ export function ExportPanel({
               <div className="mono flex items-center justify-between text-[10px] text-zinc-400">
                 <span>
                   {progress.current}/{progress.total} frame
-                  {progress.fps && progress.fps > 0 ? ` · ${progress.fps.toFixed(1)} fps` : ""}
                 </span>
-                {progress.encoder && <span className="text-zinc-500">{progress.encoder}</span>}
+                {progress.fps && progress.fps > 0 ? (
+                  <span>{progress.fps.toFixed(1)} fps</span>
+                ) : null}
               </div>
             )}
           </div>
@@ -380,16 +369,9 @@ export function ExportPanel({
           </div>
         )}
 
-        {mode === "reel" && isWebMediabunny && (
-          <div className="flex items-center justify-between text-[10px] text-[#71717a]">
-            <span>Backend Web</span>
-            <span className="mono text-[#a1a1aa]">Mediabunny · WebCodecs</span>
-          </div>
-        )}
-
         {videoExportUnavailable && (
           <div className="rounded-md border border-[#23232a] bg-[#141418] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#a1a1aa]">
-            Browser ini belum mendukung WebCodecs API untuk encoding video Mediabunny.
+            Ekspor video tidak tersedia pada browser ini.
           </div>
         )}
 

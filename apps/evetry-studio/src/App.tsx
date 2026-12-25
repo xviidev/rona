@@ -1319,12 +1319,13 @@ export default function App() {
                   state={state}
                   curveMode={curveMode}
                   transitionBoundary={transitionBoundary}
-                  onApplyBoundaryTransition={(transitionId) => {
-                    if (!transitionBoundary) return;
+                  onApplyBoundaryTransition={(transitionId, overridePair) => {
+                    const pair = transitionBoundary ?? overridePair;
+                    if (!pair) return;
                     void runAction("Transisi diterapkan", () =>
                       ronaBridge.upsertTransition(
-                        transitionBoundary.clipAId,
-                        transitionBoundary.clipBId,
+                        pair.clipAId,
+                        pair.clipBId,
                         transitionId,
                         0.6
                       )
@@ -1434,22 +1435,22 @@ export default function App() {
                     : [id];
                   void handleInput({ type: "select_nodes", ids });
                 }}
-                onOpenTransitionBoundary={(boundary) => {
-                  setExportPanelOpen(false);
-                  setCurveMode(false);
-                  setTransitionBoundary({
-                    clipAId: boundary.clipAId,
-                    clipBId: boundary.clipBId,
-                    cutTime: boundary.cutTime,
-                  });
-                  void (async () => {
-                    await handleInput({ type: "seek", time: boundary.cutTime });
-                    await handleInput({
-                      type: "select_nodes",
-                      ids: boundary.existingTransitionId ? [boundary.existingTransitionId] : [],
+                  onOpenTransitionBoundary={(boundary) => {
+                    setExportPanelOpen(false);
+                    setCurveMode(false);
+                    setTransitionBoundary({
+                      clipAId: boundary.clipAId,
+                      clipBId: boundary.clipBId,
+                      cutTime: boundary.cutTime,
                     });
-                  })();
-                }}
+                    void (async () => {
+                      await handleInput({
+                        type: "select_nodes",
+                        ids: boundary.existingTransitionId ? [boundary.existingTransitionId] : [],
+                      });
+                      await handleInput({ type: "seek", time: boundary.cutTime });
+                    })();
+                  }}
                 onSplitSelected={() => void handleSplitSelected()}
                 onDuplicateSelected={() => void handleDuplicateSelected()}
                 onDeleteSelected={() => void handleDeleteSelected()}

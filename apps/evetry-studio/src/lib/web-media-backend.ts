@@ -16,6 +16,7 @@ import {
   QUALITY_VERY_HIGH,
   WavOutputFormat,
   WebMOutputFormat,
+  type VideoCodec,
   getFirstEncodableAudioCodec,
   getFirstEncodableVideoCodec,
 } from "mediabunny";
@@ -270,8 +271,63 @@ export async function probeWebMediaWithMediabunny(
   }
 }
 
+export type WebHardwareAcceleration = "no-preference" | "prefer-hardware" | "prefer-software";
+
+export interface ResolvedWebVideoEncoding {
+  codec: VideoCodec;
+  hardwareAcceleration: WebHardwareAcceleration;
+}
+
 /**
- * Ekspor video (MP4 / MOV / WebM) langsung di browser menggunakan Mediabunny + WebCodecs.
+ * Memilih kombinasi codec + `hardwareAcceleration` yang dijamin lolos `VideoEncoder.isConfigSupported`
+ * pada browser aktif (mengutamakan GPU bila `encoder === "auto"`, lalu fallback otomatis ke
+ * `"no-preference"` / `"prefer-software"` bila GPU tidak mendukung codec seperti VP9).
+ */
+export async function resolveEncodableWebVideoCodec(
+  supportedCodecs: VideoCodec[],
+  params: {
+    width: number;
+    height: number;
+    fps: number;
+    quality: VideoQualityPreset;
+    encoder: "auto" | "cpu";
+  }
+): Promise<ResolvedWebVideoEncoding | null> {
+  if (typeof VideoEncoder === "undefined") return null;
+  const w = Math.max(2, params.width & ~1);
+  const h = Math.max(2, params.height & ~1);
+  const q = qualityToMediabunny(params.quality);
+  const accelCandidates: WebHardwareAcceleration[] =
+    params.encoder === "cpu"
+      ? ["prefer-software", "no-preference"]
+      : ["prefer-hardware", "no-preference", "prefer-software"];
+
+  for (const hw of accelCandidates) {
+    try {
+      const codec = await (
+        getFirstEncodableVideoCodec as unknown as (
+          codecs: VideoCodec[],
+          opts: Record<string, unknown>
+        ) => Promise<VideoCodec | null>
+      )(supportedCodecs, {
+        width: w,
+        height: h,
+        quality: q,
+        frameRate: params.fps,
+        hardwareAcceleration: hw,
+      });
+      if (codec) {
+        return { codec, hardwareAcceleration: hw };
+      }
+    } catch {
+      // Lanjut ke kandidat akselerasi berikutnya
+    }
+  }
+  return null;
+}
+
+/**
+ * Ekspor video (MP4 / MOV / WebM) langsung di browser.
  */
 export async function exportWebVideoWithMediabunny(
   state: StudioState,
@@ -280,12 +336,10 @@ export async function exportWebVideoWithMediabunny(
   onProgress?: (progress: ExportProgress) => void
 ): Promise<string> {
   if (typeof VideoEncoder === "undefined") {
-    throw new Error("Browser ini belum mendukung WebCodecs API untuk ekspor video.");
+    throw new Error("Browser ini tidak mendukung ekspor video.");
   }
   if (options.format === "gif") {
-    throw new Error(
-      "Format GIF sedang dalam tahap integrasi encoder Web; gunakan MP4, MOV, atau WebM (Mediabunny WebCodecs)."
-    );
+    throw new Error("Format GIF belum tersedia di browser; gunakan MP4, MOV, atau WebM.");
   }
 
   const outW = Math.max(2, (options.width ?? state.scene.width) & ~1);
@@ -305,14 +359,16 @@ export async function exportWebVideoWithMediabunny(
   const output = new Output({ format, target });
 
   const quality = qualityToMediabunny(options.quality);
-  const videoCodec = await getFirstEncodableVideoCodec(format.getSupportedVideoCodecs(), {
+  const resolved = await resolveEncodableWebVideoCodec(format.getSupportedVideoCodecs(), {
     width: outW,
     height: outH,
-    bitrate: quality,
+    fps,
+    quality: options.quality,
+    encoder: options.encoder,
   });
-  if (!videoCodec) {
+  if (!resolved) {
     throw new Error(
-      `Tidak ada codec video WebCodecs yang didukung browser untuk format ${options.format.toUpperCase()}.`
+      `Format ${options.format.toUpperCase()} (${outW}×${outH} @ ${fps} FPS) tidak didukung di browser ini.`
     );
   }
 
@@ -321,9 +377,9 @@ export async function exportWebVideoWithMediabunny(
   canvas.height = outH;
 
   const videoSource = new CanvasSource(canvas, {
-    codec: videoCodec,
-    bitrate: quality,
-    hardwareAcceleration: options.encoder === "cpu" ? "prefer-software" : "prefer-hardware",
+    codec: resolved.codec,
+    quality,
+    hardwareAcceleration: resolved.hardwareAcceleration,
   });
   output.addVideoTrack(videoSource, { frameRate: fps });
 
@@ -343,14 +399,12 @@ export async function exportWebVideoWithMediabunny(
     }
   }
 
-  const encoderLabel = `Mediabunny · ${videoCodec.toUpperCase()}`;
   onProgress?.({
     current: 0,
     total: totalFrames,
     percent: 1,
     fps: 0,
-    stage: `Memulai encoding ${options.format.toUpperCase()}...`,
-    encoder: encoderLabel,
+    stage: `Menyiapkan ${options.format.toUpperCase()}...`,
   });
 
   await output.start();
@@ -371,8 +425,7 @@ export async function exportWebVideoWithMediabunny(
         total: totalFrames,
         percent: pct,
         fps: currentFps,
-        stage: `Mengkodekan frame ${options.format.toUpperCase()}...`,
-        encoder: encoderLabel,
+        stage: "Merender frame...",
       });
     }
   }
@@ -388,15 +441,14 @@ export async function exportWebVideoWithMediabunny(
     current: totalFrames,
     total: totalFrames,
     percent: 98,
-    stage: "Finalisasi kontainer...",
-    encoder: encoderLabel,
+    stage: "Menyimpan berkas...",
   });
 
   await output.finalize();
 
   const buffer = target.buffer;
   if (!buffer) {
-    throw new Error("Mediabunny tidak menghasilkan buffer output.");
+    throw new Error("Gagal menghasilkan berkas video.");
   }
 
   const finalName = targetFilename.endsWith(format.fileExtension)
@@ -410,7 +462,6 @@ export async function exportWebVideoWithMediabunny(
     total: totalFrames,
     percent: 100,
     stage: "Selesai",
-    encoder: encoderLabel,
   });
 
   return finalName;
@@ -514,38 +565,40 @@ export async function exportWebImage(
 export interface ProbedVideoFormat {
   format: "mp4" | "mov" | "webm";
   label: string;
-  codec: string;
 }
 
 /**
- * Menguji format & codec video yang benar-benar didukung oleh WebCodecs browser saat ini
- * via Mediabunny sehingga UI ekspor hanya menampilkan format yang bisa dirender.
+ * Menguji format video yang benar-benar didukung oleh browser saat ini sesuai resolusi, FPS,
+ * kualitas, dan preferensi encoder yang sama persis dengan parameter saat ekspor dijalankan.
  */
 export async function probeSupportedWebVideoFormats(
   width: number,
-  height: number
+  height: number,
+  fps = 30,
+  quality: VideoQualityPreset = "high",
+  encoder: "auto" | "cpu" = "auto"
 ): Promise<ProbedVideoFormat[]> {
   if (typeof VideoEncoder === "undefined") return [];
-  const w = Math.max(2, width & ~1);
-  const h = Math.max(2, height & ~1);
-  const candidates: Array<{ format: "mp4" | "mov" | "webm"; label: string; instance: Mp4OutputFormat | MovOutputFormat | WebMOutputFormat }> = [
+  const candidates: Array<{
+    format: "mp4" | "mov" | "webm";
+    label: string;
+    instance: Mp4OutputFormat | MovOutputFormat | WebMOutputFormat;
+  }> = [
     { format: "mp4", label: "MP4", instance: new Mp4OutputFormat({ fastStart: "in-memory" }) },
     { format: "mov", label: "MOV", instance: new MovOutputFormat({ fastStart: "in-memory" }) },
     { format: "webm", label: "WebM", instance: new WebMOutputFormat() },
   ];
   const supported: ProbedVideoFormat[] = [];
   for (const c of candidates) {
-    try {
-      const codec = await getFirstEncodableVideoCodec(c.instance.getSupportedVideoCodecs(), {
-        width: w,
-        height: h,
-        bitrate: QUALITY_HIGH,
-      });
-      if (codec) {
-        supported.push({ format: c.format, label: c.label, codec: codec.toUpperCase() });
-      }
-    } catch {
-      // Abaikan format yang tidak didukung browser ini
+    const resolved = await resolveEncodableWebVideoCodec(c.instance.getSupportedVideoCodecs(), {
+      width,
+      height,
+      fps,
+      quality,
+      encoder,
+    });
+    if (resolved) {
+      supported.push({ format: c.format, label: c.label });
     }
   }
   return supported;

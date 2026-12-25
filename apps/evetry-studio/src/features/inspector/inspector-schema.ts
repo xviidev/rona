@@ -275,6 +275,12 @@ export function getTabAvailability(
   const panelAvail = getPanelAvailability(panelId, layer, ctx);
   if (!panelAvail.enabled) return panelAvail;
 
+  if (ctx.hasTransitionBoundary && panelId === "effects") {
+    return tabId === "transition"
+      ? { enabled: true }
+      : { enabled: false, reason: "Editing clip transition boundary." };
+  }
+
   const c = classifyLayer(layer);
 
   if (c.isCanvas) {

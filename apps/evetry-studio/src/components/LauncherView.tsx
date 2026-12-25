@@ -51,7 +51,7 @@ export function LauncherView({
               </span>
             </div>
             <p className="mt-1.5 text-[13px] text-[#71717a]">
-              Powered by Rona Engine · Pilih ruang kerja untuk mulai mendesain atau mengedit video.
+              Pilih ruang kerja untuk mulai mendesain atau mengedit video.
             </p>
           </div>
           <Button variant="subtle" onClick={() => onOpenProject()}>
