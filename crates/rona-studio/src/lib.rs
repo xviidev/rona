@@ -3841,8 +3841,6 @@ impl StudioCore {
         Ok(())
     }
 
-    /// Mengimpor gambar langsung dari byte mentah (mis. paste clipboard `Ctrl+V`).
-
     pub fn set_snap_config(&mut self, threshold_px: f32, angle_magnet_deg: f32) {
         self.session.snap.config.threshold_px = threshold_px.clamp(1.0, 32.0);
         self.session.snap.config.angle_magnet_deg = angle_magnet_deg.clamp(0.5, 20.0);
@@ -3862,8 +3860,6 @@ impl StudioCore {
     pub fn set_viewport_config(&mut self, config: ViewportConfig) {
         self.session.apply_config(config);
     }
-
-    /// Mengekspor scene ke file MP4 nyata menggunakan GPU PNG sequence + WAV mixdown + CLI `ffmpeg`.
 
     /// Menjalankan perintah teks AI lokal (offline, tanpa API key) untuk mengedit scene langsung.
     pub fn run_ai_command(&mut self, prompt: &str) -> Result<String, String> {

@@ -200,7 +200,7 @@ impl DecodedVideoFrame {
             VideoPixelFormat::Rgba8 => Some(self.data),
             VideoPixelFormat::Bgra8 => {
                 let mut out = (*self.data).clone();
-                for px in out.chunks_exact_mut(4) {
+                for px in out.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
                 Some(Arc::new(out))

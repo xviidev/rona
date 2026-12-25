@@ -104,7 +104,7 @@ impl RealtimeAudioOutput {
         {
             device
                 .build_output_stream(
-                    config.clone(),
+                    *config,
                     move |data: &mut [T], _| {
                         if flush_requested.swap(false, Ordering::AcqRel) {
                             while consumer.try_pop().is_some() {}

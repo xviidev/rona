@@ -301,7 +301,7 @@ impl VideoEncodeSink for GifEncodeSink {
             VideoPixelFormat::Rgba8 => data.to_vec(),
             VideoPixelFormat::Bgra8 => {
                 let mut out = data.to_vec();
-                for px in out.chunks_exact_mut(4) {
+                for px in out.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
                 out

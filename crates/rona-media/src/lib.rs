@@ -214,7 +214,7 @@ mod backend_contract_tests {
         let mut sink = backend.open_encode_sink(&mp4_path, &cfg).unwrap();
         let mut frame_rgba = vec![0u8; 160 * 120 * 4];
         for i in 0..15u32 {
-            for px in frame_rgba.chunks_exact_mut(4) {
+            for px in frame_rgba.as_chunks_mut::<4>().0 {
                 px[0] = (i * 15) as u8;
                 px[1] = 120;
                 px[2] = 220;

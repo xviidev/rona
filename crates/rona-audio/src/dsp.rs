@@ -26,7 +26,7 @@ impl AudioMeter {
         let mut peak_r = 0.0_f32;
         let mut sum_sq_l = 0.0_f64;
         let mut sum_sq_r = 0.0_f64;
-        for pair in interleaved.chunks_exact(2) {
+        for pair in interleaved.as_chunks::<2>().0 {
             let al = pair[0].abs();
             let ar = pair[1].abs();
             peak_l = peak_l.max(al);

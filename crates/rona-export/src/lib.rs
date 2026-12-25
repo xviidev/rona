@@ -262,7 +262,7 @@ fn save_rgba_jpeg(path: &Path, rgba: &[u8], w: u32, h: u32, quality: u8) -> Resu
     ensure_parent_dir(path)?;
     // Composite alpha di atas latar gelap/hitam sebelum konversi ke RGB8 agar JPEG bebas artefak alpha
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3] as u16;
         rgb.push(((px[0] as u16 * a) / 255) as u8);
         rgb.push(((px[1] as u16 * a) / 255) as u8);
@@ -508,7 +508,7 @@ where
             .open_encode_sink(output_path, &enc_cfg)
             .map_err(|e| ExportError::Media(e.to_string()))?;
         let encoder_name = sink.encoder_name().to_string();
-        let use_nv12 = sink.prefers_nv12() && out_w % 4 == 0 && out_h % 2 == 0;
+        let use_nv12 = sink.prefers_nv12() && out_w.is_multiple_of(4) && out_h.is_multiple_of(2);
         let export_fmt = if use_nv12 {
             ExportFormat::Nv12 { bt709 }
         } else {

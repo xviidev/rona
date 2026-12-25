@@ -177,7 +177,7 @@ fn append_packed_f32(frame: &AudioFrame, channels: u16, out: &mut Vec<f32>) {
     let raw = frame.data(0);
     let byte_len = (total_floats * 4).min(raw.len());
     out.reserve(byte_len / 4);
-    for chunk in raw[..byte_len].chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in raw[..byte_len].as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
     }
 }

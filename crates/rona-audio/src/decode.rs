@@ -81,7 +81,7 @@ pub fn resample_stereo_f32(
     let total_frames = interleaved.len() / 2;
     let mut left = Vec::with_capacity(total_frames);
     let mut right = Vec::with_capacity(total_frames);
-    for pair in interleaved.chunks_exact(2) {
+    for pair in interleaved.as_chunks::<2>().0 {
         left.push(pair[0]);
         right.push(pair[1]);
     }
