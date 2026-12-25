@@ -90,6 +90,19 @@ pub(crate) fn execute_render_plan<'f>(
             && it.opacity >= 0.996
             && it.style.blend_mode == BlendMode::Normal
     });
+    let mut suppressed_transition_targets: Vec<uuid::Uuid> = Vec::new();
+    for it in &plan.items {
+        if it.opacity > 0.004 {
+            if let ResolvedContent::Transition(ref tr) = it.content {
+                if let Some(a) = tr.target_a {
+                    suppressed_transition_targets.push(a);
+                }
+                if let Some(b) = tr.target_b {
+                    suppressed_transition_targets.push(b);
+                }
+            }
+        }
+    }
 
     let mut gpu_accum_active = plan_requires_gpu_graph(plan);
     let mut skipped_base_video_idx: Option<usize> = None;
@@ -311,6 +324,9 @@ pub(crate) fn execute_render_plan<'f>(
         if op <= 0.004
             || matches!(item.content, ResolvedContent::Empty)
         {
+            continue;
+        }
+        if suppressed_transition_targets.contains(&item.node_id) {
             continue;
         }
         if let Some(tr_i) = opaque_tr_idx {

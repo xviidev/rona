@@ -234,6 +234,28 @@ export function laneFromNodeZ(z?: number): number | undefined {
 }
 
 /**
+ * Menghitung kotak `(x, y, w, h)` proporsional penuh terhadap ukuran kanvas (Contain tanpa batas `.min(1.0)`)
+ * sehingga media resolusi lebih kecil maupun lebih besar selalu pas menempel sisi kanvas pada Track Video Utama.
+ */
+export function computeCanvasContainRect(
+  sceneW: number,
+  sceneH: number,
+  mediaW?: number | null,
+  mediaH?: number | null
+): { x: number; y: number; w: number; h: number } {
+  const sw = Math.max(1, sceneW);
+  const sh = Math.max(1, sceneH);
+  const mw = mediaW && mediaW > 0 ? mediaW : sw;
+  const mh = mediaH && mediaH > 0 ? mediaH : sh;
+  const scale = Math.min(sw / mw, sh / mh);
+  const w = Math.max(1, Math.round(mw * scale));
+  const h = Math.max(1, Math.round(mh * scale));
+  const x = Math.round((sw - w) * 0.5);
+  const y = Math.round((sh - h) * 0.5);
+  return { x, y, w, h };
+}
+
+/**
  * Menghitung nilai `frame.z` untuk node baru (atau yang dipindah) ke sebuah track Reel.
  * Untuk Overlay, selalu ditempatkan di PALING ATAS di atas semua overlay yang sudah ada
  * agar urutan Kanvas, Layers Panel, dan TimelineDock selalu 100% konsisten.

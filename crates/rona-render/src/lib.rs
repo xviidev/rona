@@ -333,5 +333,47 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .render_to_rgba(&tr_plan, Some(&mut prov), &AssetStore::empty())
             .expect("GPU transition render failed");
         assert_eq!(out.len(), 64 * 64 * 4);
+
+        // Regresi Z-index Reel: meski target_a & target_b memiliki frame.z lebih besar dari node
+        // Transition (mis. klip lama REEL_Z_VIDEO = 1000 sementara transisi z = 0), target klip
+        // tidak boleh digambar ulang menimpa hasil transisi.
+        let mut clip_a = Node::new("ClipRed", Content::Shape(ShapeGeometry::Rect))
+            .with_frame(Frame::full())
+            .with_timing(0.0, Some(2.0));
+        clip_a.frame.z = 1000;
+        clip_a.style.fills = vec![rona_core::Bindable::Static(Paint::solid("#FF0000"))];
+        let id_a = clip_a.id;
+
+        let mut clip_b = Node::new("ClipBlue", Content::Shape(ShapeGeometry::Rect))
+            .with_frame(Frame::full())
+            .with_timing(2.0, Some(2.0));
+        clip_b.frame.z = 1000;
+        clip_b.style.fills = vec![rona_core::Bindable::Static(Paint::solid("#0000FF"))];
+        let id_b = clip_b.id;
+
+        let mut tr_spec = TransitionSpec::new("base:crossfade");
+        tr_spec.target_a = Some(id_a);
+        tr_spec.target_b = Some(id_b);
+        let mut tr_z0 = Node::new("TrZ0", Content::Transition(tr_spec))
+            .with_frame(Frame::full())
+            .with_timing(1.5, Some(1.0));
+        tr_z0.frame.z = 0; // sengaja z = 0 < 1000
+
+        let mut z_scene = Scene::new("tr_z_regression", 64, 64, 30);
+        z_scene.root.children.push(clip_a);
+        z_scene.root.children.push(clip_b);
+        z_scene.root.children.push(tr_z0);
+
+        let mid_plan = evaluate_scene(&z_scene, 2.0, &EvalContext::default());
+        let mut scene_tr_prov = SceneTransitionProvider::new(&z_scene, None);
+        let mid_rgba = ctx
+            .render_to_rgba(&mid_plan, Some(&mut scene_tr_prov), &AssetStore::empty())
+            .expect("GPU scene transition render failed");
+        let px_r = mid_rgba[(32 * 64 + 32) * 4];
+        let px_b = mid_rgba[(32 * 64 + 32) * 4 + 2];
+        assert!(
+            px_r > 40 && px_b > 40,
+            "Pada titik tengah crossfade (t=2.0s), warna harus campuran merah & biru, bukan tertimpa penuh oleh ClipBlue (got R={px_r}, B={px_b})"
+        );
     }
 }

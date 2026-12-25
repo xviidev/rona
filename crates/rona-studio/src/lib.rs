@@ -1212,6 +1212,7 @@ impl StudioCore {
                 cursor += d;
             }
         }
+        sync_transitions_in_tree(&mut self.session.scene.root);
     }
 
     pub fn compact_primary_video_track(&mut self) {
@@ -2662,10 +2663,9 @@ impl StudioCore {
                 tr.id = tid.to_string();
             }
             if let Some(dir) = obj.get("transition_direction").and_then(Value::as_f64) {
-                tr.params.insert(
-                    "direction".to_string(),
-                    Bindable::Static(ParamValue::Float(dir as f32)),
-                );
+                let val = Bindable::Static(ParamValue::Float(dir as f32));
+                tr.params.insert("direction_deg".to_string(), val.clone());
+                tr.params.insert("direction".to_string(), val);
             }
             if let Some(ease_s) = obj.get("transition_easing").and_then(Value::as_str) {
                 tr.easing = parse_easing_kind(ease_s);
@@ -2678,7 +2678,11 @@ impl StudioCore {
                 };
             }
             if let Some(dur) = obj.get("transition_duration").and_then(Value::as_f64) {
-                node.timing.duration = Some(dur.clamp(0.1, 10.0));
+                let old_dur = node.timing.duration.unwrap_or(0.6);
+                let old_mid = node.timing.start + old_dur * 0.5;
+                let new_dur = dur.clamp(0.15, 10.0);
+                node.timing.duration = Some(new_dur);
+                node.timing.start = (old_mid - new_dur * 0.5).max(0.0);
             }
         }
 
@@ -3101,9 +3105,13 @@ impl StudioCore {
     ) -> Result<Uuid, String> {
         let aid = Uuid::parse_str(clip_a_id).map_err(|e| format!("clipAId tidak valid: {e}"))?;
         let bid = Uuid::parse_str(clip_b_id).map_err(|e| format!("clipBId tidak valid: {e}"))?;
+        let clip_a = find_node_ref(&self.session.scene.root, aid)
+            .ok_or_else(|| "Klip kiri untuk transisi tidak ditemukan".to_string())?;
         let clip_b = find_node_ref(&self.session.scene.root, bid)
             .ok_or_else(|| "Klip kanan untuk transisi tidak ditemukan".to_string())?;
         let cut_time = clip_b.timing.start.max(0.0);
+        let target_z = clip_a.frame.z.max(clip_b.frame.z);
+        let target_role = clip_b.role.clone().or_else(|| clip_a.role.clone());
         let dur = duration.unwrap_or(0.6).clamp(0.15, 4.0);
 
         let existing_id = find_transition_for_pair(&self.session.scene.root, aid, bid);
@@ -3113,11 +3121,16 @@ impl StudioCore {
                 if let Content::Transition(ref mut spec) = node.content {
                     spec.id = transition_id.to_string();
                 }
-                if let Some(d) = duration {
-                    let cd = d.clamp(0.15, 4.0);
-                    node.timing.duration = Some(cd);
-                    node.timing.start = (cut_time - cd * 0.5).max(0.0);
+                node.frame.z = target_z;
+                if node.role.is_none() {
+                    node.role = target_role;
                 }
+                let cd = duration
+                    .or(node.timing.duration)
+                    .unwrap_or(0.6)
+                    .clamp(0.15, 4.0);
+                node.timing.duration = Some(cd);
+                node.timing.start = (cut_time - cd * 0.5).max(0.0);
             }
             self.session.gizmo.set_selection(vec![tid]);
             self.session.mark_dirty();
@@ -3134,9 +3147,12 @@ impl StudioCore {
                 .or_else(|| transition_id.strip_prefix("vendor:"))
                 .unwrap_or(transition_id)
         );
-        let node = Node::new(label, Content::Transition(spec))
-            .with_frame(Frame::full())
+        let mut frame = Frame::full();
+        frame.z = target_z;
+        let mut node = Node::new(label, Content::Transition(spec))
+            .with_frame(frame)
             .with_timing((cut_time - dur * 0.5).max(0.0), Some(dur));
+        node.role = target_role;
         let new_id = node.id;
         let parent_id = find_parent_id(&self.session.scene.root, aid).map(|u| u.to_string());
         self.insert_node_into(node, parent_id.as_deref());
@@ -3477,6 +3493,8 @@ impl StudioCore {
         }
         if is_primary_video {
             self.compact_primary_video_track();
+        } else {
+            sync_transitions_in_tree(&mut self.session.scene.root);
         }
         expand_parent_groups_for_node(&mut self.session.scene.root, id, true);
         self.sync_timeline_duration();
@@ -3672,6 +3690,7 @@ impl StudioCore {
                 cursor += d;
             }
         }
+        sync_transitions_in_tree(&mut self.session.scene.root);
         self.sync_timeline_duration();
         self.session.mark_dirty();
         Ok(())
@@ -4552,7 +4571,8 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             map.insert("transition_easing_points".to_string(), json!(easing_cubic_points(&tr.easing)));
             let dir = tr
                 .params
-                .get("direction")
+                .get("direction_deg")
+                .or_else(|| tr.params.get("direction"))
                 .and_then(|b| b.fallback().as_f32())
                 .unwrap_or(0.0);
             map.insert("transition_direction".to_string(), json!(dir));
@@ -4885,6 +4905,36 @@ fn find_transition_for_pair(node: &Node, aid: Uuid, bid: Uuid) -> Option<Uuid> {
     None
 }
 
+/// Menjaga posisi waktu (`start`) dan `frame.z` setiap node `Content::Transition`
+/// tetap terpusat di titik sambungan (`clip_b.timing.start`) serta selevel dengan Z klip targetnya.
+fn sync_transitions_in_tree(root: &mut Node) {
+    let mut updates: Vec<(Uuid, f64, i32)> = Vec::new();
+    collect_transition_updates(root, root, &mut updates);
+    for (tr_id, next_start, next_z) in updates {
+        if let Some(tr_node) = root.find_mut(tr_id) {
+            tr_node.timing.start = next_start;
+            tr_node.frame.z = next_z;
+        }
+    }
+}
+
+fn collect_transition_updates(root: &Node, cur: &Node, out: &mut Vec<(Uuid, f64, i32)>) {
+    if let Content::Transition(ref spec) = cur.content {
+        if let (Some(aid), Some(bid)) = (spec.target_a, spec.target_b) {
+            if let (Some(clip_a), Some(clip_b)) = (find_node_ref(root, aid), find_node_ref(root, bid)) {
+                let dur = cur.timing.duration.unwrap_or(0.6).max(0.1);
+                let cut_time = clip_b.timing.start.max(0.0);
+                let next_start = (cut_time - dur * 0.5).max(0.0);
+                let next_z = clip_a.frame.z.max(clip_b.frame.z);
+                out.push((cur.id, next_start, next_z));
+            }
+        }
+    }
+    for ch in &cur.children {
+        collect_transition_updates(root, ch, out);
+    }
+}
+
 pub fn clone_node_with_new_ids(node: &Node) -> Node {
     let mut c = node.clone();
     c.id = Uuid::new_v4();
@@ -4946,5 +4996,69 @@ pub fn parse_blend_mode(s: &str) -> BlendMode {
         "luminosity" => BlendMode::Luminosity,
         "plus_lighter" => BlendMode::PlusLighter,
         _ => BlendMode::Normal,
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+    use rona_core::{evaluate_scene, EvalContext, ShapeGeometry};
+
+    #[test]
+    fn upsert_transition_inherits_reel_clip_z_and_renders_above_clips() {
+        let mut studio = StudioCore::new_reel();
+        let mut clip_a = Node::new("ClipA", Content::Shape(ShapeGeometry::Rect))
+            .with_frame(Frame::full())
+            .with_timing(0.0, Some(3.0));
+        clip_a.frame.z = 1000;
+        clip_a.role = Some("reel_track_video".to_string());
+        let aid = clip_a.id;
+
+        let mut clip_b = Node::new("ClipB", Content::Shape(ShapeGeometry::Rect))
+            .with_frame(Frame::full())
+            .with_timing(3.0, Some(3.0));
+        clip_b.frame.z = 1000;
+        clip_b.role = Some("reel_track_video".to_string());
+        let bid = clip_b.id;
+
+        studio.session.scene.root.children.clear();
+        studio.session.scene.root.children.push(clip_a);
+        studio.session.scene.root.children.push(clip_b);
+
+        let tid = studio
+            .upsert_transition(&aid.to_string(), &bid.to_string(), "base:wipe", Some(0.6))
+            .expect("upsert_transition harus berhasil");
+
+        let tr_node = studio
+            .session
+            .scene
+            .root
+            .find(tid)
+            .expect("node transisi harus ada");
+        assert_eq!(tr_node.frame.z, 1000);
+        assert_eq!(tr_node.role.as_deref(), Some("reel_track_video"));
+
+        // Pastikan pada waktu transisi (3.0s) item Transisi tidak tertimpa di bawah ClipB di RenderPlan.
+        let plan = evaluate_scene(&studio.session.scene, 3.0, &EvalContext::default());
+        let pos_b = plan.items.iter().position(|it| it.node_id == bid).unwrap();
+        let pos_tr = plan.items.iter().position(|it| it.node_id == tid).unwrap();
+        assert!(pos_tr > pos_b, "Transisi harus berada setelah/di atas klip target pada RenderPlan");
+
+        // Pastikan patch arah transisi mengisi parameter `direction_deg` sesuai manifest rona-base.
+        studio
+            .update_node(
+                &tid.to_string(),
+                &serde_json::json!({ "transition_direction": 90.0 }),
+            )
+            .expect("update_node transition_direction harus berhasil");
+        let tr_after = studio.session.scene.root.find(tid).unwrap();
+        if let Content::Transition(ref spec) = tr_after.content {
+            assert_eq!(
+                spec.params.get("direction_deg").and_then(|b| b.fallback().as_f32()),
+                Some(90.0)
+            );
+        } else {
+            panic!("Harus berupa Content::Transition");
+        }
     }
 }

@@ -41,6 +41,7 @@ import {
   type ReelTrackRole,
   canAssignTrackRole,
   canDropNode,
+  computeCanvasContainRect,
   computeRootInsertIndexForRole,
   computeVideoTrackTail,
   nextTopZForTrackRole,
@@ -190,9 +191,18 @@ export default function App() {
           let next = await ronaBridge.addMediaToTimeline(assetId, asOverlay, null, startTime);
           if (mode === "reel" && role && next.selected?.[0]) {
             const addedId = next.selected[0];
+            const fitPatch = isMainVideo
+              ? computeCanvasContainRect(
+                  next.scene.width,
+                  next.scene.height,
+                  asset?.width,
+                  asset?.height
+                )
+              : {};
             next = await ronaBridge.updateNode(addedId, {
               role,
               z: nextTopZForTrackRole(next.layers, role, addedId),
+              ...fitPatch,
             });
             const insertIdx = computeRootInsertIndexForRole(next.layers, role, addedId);
             next = await ronaBridge.moveNode(addedId, null, insertIdx);
@@ -219,9 +229,23 @@ export default function App() {
       const touchesVideo =
         entry.trackRole === REEL_TRACK_VIDEO || targetRole === REEL_TRACK_VIDEO;
       await runAction("Track & Z-order diperbarui", async () => {
+        const mediaAsset =
+          targetRole === REEL_TRACK_VIDEO && entry.layer.asset_id
+            ? state?.media?.find((m) => m.id === entry.layer.asset_id)
+            : undefined;
+        const fitPatch =
+          targetRole === REEL_TRACK_VIDEO && state
+            ? computeCanvasContainRect(
+                state.scene.width,
+                state.scene.height,
+                mediaAsset?.width ?? entry.layer.w,
+                mediaAsset?.height ?? entry.layer.h
+              )
+            : {};
         let next = await ronaBridge.updateNode(id, {
           role: targetRole,
           z: nextTopZForTrackRole(layers, targetRole, id),
+          ...fitPatch,
         });
         const insertIdx = computeRootInsertIndexForRole(next.layers, targetRole, id);
         next = await ronaBridge.moveNode(id, null, insertIdx);
@@ -612,7 +636,36 @@ export default function App() {
         for (const fp of paths) {
           void ronaBridge
             .importMedia(fp, addToTimeline, asOverlay)
-            .then((next) => {
+            .then(async (importedState) => {
+              let next = importedState;
+              if (addToTimeline && mode === "reel" && next.selected?.[0]) {
+                const addedId = next.selected[0];
+                const addedLayer = findLayerById(next.layers, addedId);
+                const kind = addedLayer?.kind ?? "video";
+                const role = resolveDefaultTrackRole(kind, asOverlay);
+                const isMainVideo = role === REEL_TRACK_VIDEO;
+                const asset = addedLayer?.asset_id
+                  ? next.media?.find((m) => m.id === addedLayer.asset_id)
+                  : undefined;
+                const fitPatch = isMainVideo
+                  ? computeCanvasContainRect(
+                      next.scene.width,
+                      next.scene.height,
+                      asset?.width ?? addedLayer?.w,
+                      asset?.height ?? addedLayer?.h
+                    )
+                  : {};
+                next = await ronaBridge.updateNode(addedId, {
+                  role,
+                  z: nextTopZForTrackRole(next.layers, role, addedId),
+                  ...fitPatch,
+                });
+                const insertIdx = computeRootInsertIndexForRole(next.layers, role, addedId);
+                next = await ronaBridge.moveNode(addedId, null, insertIdx);
+                if (isMainVideo) {
+                  next = await ronaBridge.compactChildren(null);
+                }
+              }
               const seq = ++stateSeqRef.current;
               applyState(seq, next);
               setStatus(`Diimpor: ${fp.split(/[\\/]/).pop()}`);
@@ -623,7 +676,7 @@ export default function App() {
         setStatus(`Import error: ${err}`);
       }
     },
-    [applyState]
+    [applyState, mode]
   );
 
   const handlePasteMedia = useCallback(
@@ -658,9 +711,22 @@ export default function App() {
           );
           if (mode === "reel" && role && next.selected?.[0]) {
             const addedId = next.selected[0];
+            const addedLayer = findLayerById(next.layers, addedId);
+            const asset = addedLayer?.asset_id
+              ? next.media?.find((m) => m.id === addedLayer.asset_id)
+              : undefined;
+            const fitPatch = isMainVideo
+              ? computeCanvasContainRect(
+                  next.scene.width,
+                  next.scene.height,
+                  asset?.width ?? addedLayer?.w,
+                  asset?.height ?? addedLayer?.h
+                )
+              : {};
             next = await ronaBridge.updateNode(addedId, {
               role,
               z: nextTopZForTrackRole(next.layers, role, addedId),
+              ...fitPatch,
             });
           }
           const seq = ++stateSeqRef.current;
@@ -704,9 +770,22 @@ export default function App() {
         );
         if (mode === "reel" && role && next.selected?.[0]) {
           const addedId = next.selected[0];
+          const addedLayer = findLayerById(next.layers, addedId);
+          const asset = addedLayer?.asset_id
+            ? next.media?.find((m) => m.id === addedLayer.asset_id)
+            : undefined;
+          const fitPatch = isMainVideo
+            ? computeCanvasContainRect(
+                next.scene.width,
+                next.scene.height,
+                asset?.width ?? addedLayer?.w,
+                asset?.height ?? addedLayer?.h
+              )
+            : {};
           next = await ronaBridge.updateNode(addedId, {
             role,
             z: nextTopZForTrackRole(next.layers, role, addedId),
+            ...fitPatch,
           });
         }
         const seq = ++stateSeqRef.current;
