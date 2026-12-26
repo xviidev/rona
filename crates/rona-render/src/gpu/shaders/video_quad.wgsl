@@ -115,14 +115,72 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let src_w = max(u.dims.z, 1.0);
+    let premul_src = u.dims.z < 0.0;
+    let src_w = max(abs(u.dims.z), 1.0);
     let src_h = max(u.dims.w, 1.0);
     let tex_dims = vec2<f32>(textureDimensions(src_tex, 0));
-    let su = clamp(uvc.x * src_w, 0.5, max(src_w - 0.5, 0.5)) / max(tex_dims.x, 1.0);
-    let sv = clamp(uvc.y * src_h, 0.5, max(src_h - 0.5, 0.5)) / max(tex_dims.y, 1.0);
-    let col = textureSampleLevel(src_tex, src_sampler, vec2<f32>(su, sv), 0.0);
+    let inv_tex_dims = vec2<f32>(1.0 / max(tex_dims.x, 1.0), 1.0 / max(tex_dims.y, 1.0));
+    let max_sx = max(src_w - 0.5, 0.5);
+    let max_sy = max(src_h - 0.5, 0.5);
 
-    textureStore(dst_tex, coord, vec4<f32>(col.rgb, clamp(col.a * uvc.z, 0.0, 1.0)));
+    // Rotation-aware source texel footprint per output pixel for anti-aliased downscaling
+    let lbw = max(u.inv_row0.w, 1e-4);
+    let lbh = max(u.inv_row1.w, 1e-4);
+    let d_tex_dx = vec2<f32>(u.inv_row0.x * (src_w / lbw), u.inv_row1.x * (src_h / lbh));
+    let d_tex_dy = vec2<f32>(u.inv_row0.y * (src_w / lbw), u.inv_row1.y * (src_h / lbh));
+    let foot_x = length(d_tex_dx);
+    let foot_y = length(d_tex_dy);
+
+    if (foot_x <= 1.25 && foot_y <= 1.25) {
+        let su = clamp(uvc.x * src_w, 0.5, max_sx) * inv_tex_dims.x;
+        let sv = clamp(uvc.y * src_h, 0.5, max_sy) * inv_tex_dims.y;
+        let col = textureSampleLevel(src_tex, src_sampler, vec2<f32>(su, sv), 0.0);
+        var rgb = col.rgb;
+        if (premul_src) {
+            if (col.a >= 0.999) {
+                rgb = clamp(col.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            } else if (col.a > 0.002) {
+                rgb = clamp(col.rgb / col.a, vec3<f32>(0.0), vec3<f32>(1.0));
+            } else {
+                rgb = vec3<f32>(0.0);
+            }
+        }
+        textureStore(dst_tex, coord, vec4<f32>(rgb, clamp(col.a * uvc.z, 0.0, 1.0)));
+        return;
+    }
+
+    // Adaptive NxN bilinear area-averaging (up to 4x4 taps = 8x8 texels) with premultiplied alpha weighting
+    let nx = select(1, clamp(i32(ceil(foot_x * 0.6)), 2, 4), foot_x > 1.25);
+    let ny = select(1, clamp(i32(ceil(foot_y * 0.6)), 2, 4), foot_y > 1.25);
+    let center_tex = vec2<f32>(uvc.x * src_w, uvc.y * src_h);
+    var sum_premul = vec3<f32>(0.0);
+    var sum_a = 0.0;
+    for (var iy: i32 = 0; iy < ny; iy = iy + 1) {
+        let oy = (f32(iy) + 0.5) / f32(ny) - 0.5;
+        for (var ix: i32 = 0; ix < nx; ix = ix + 1) {
+            let ox = (f32(ix) + 0.5) / f32(nx) - 0.5;
+            let st = center_tex + d_tex_dx * ox + d_tex_dy * oy;
+            let su = clamp(st.x, 0.5, max_sx) * inv_tex_dims.x;
+            let sv = clamp(st.y, 0.5, max_sy) * inv_tex_dims.y;
+            let s = textureSampleLevel(src_tex, src_sampler, vec2<f32>(su, sv), 0.0);
+            if (premul_src) {
+                sum_premul = sum_premul + s.rgb;
+            } else {
+                sum_premul = sum_premul + s.rgb * s.a;
+            }
+            sum_a = sum_a + s.a;
+        }
+    }
+    let inv_n = 1.0 / f32(nx * ny);
+    let avg_a = clamp(sum_a * inv_n, 0.0, 1.0);
+    let avg_premul = sum_premul * inv_n;
+    var rgb = vec3<f32>(0.0);
+    if (avg_a >= 0.999) {
+        rgb = clamp(avg_premul, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (avg_a > 0.002) {
+        rgb = clamp(avg_premul / avg_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    textureStore(dst_tex, coord, vec4<f32>(rgb, clamp(avg_a * uvc.z, 0.0, 1.0)));
 }
 
 @compute @workgroup_size(8, 8, 1)

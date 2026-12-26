@@ -5,28 +5,32 @@ use rona_core::{
     TextAlign, TextDoc, TextOverflow, Vec2, VerticalAlign,
 };
 
-pub(crate) struct TextDocSegment<'a> {
-    pub(super) span: &'a ResolvedTextSpan,
+pub(crate) struct TextDocSegment {
+    pub(super) span_idx: usize,
     pub(super) font_size: f32,
     pub(super) width: f64,
     pub(super) height: f64,
     pub(super) runs: Vec<GpuGlyphRun>,
 }
 
-pub(crate) struct TextDocLine<'a> {
-    pub(super) segments: Vec<TextDocSegment<'a>>,
+pub(crate) struct TextDocLine {
+    pub(super) segments: Vec<TextDocSegment>,
     pub(super) width: f64,
     pub(super) height: f64,
     pub(super) max_font_size: f32,
 }
 
-pub(crate) struct TextDocLayout<'a> {
-    pub(super) lines: Vec<TextDocLine<'a>>,
+pub(crate) struct CachedTextDocLayout {
+    pub(super) lines: Vec<TextDocLine>,
     pub(crate) max_line_w: f64,
     pub(crate) block_w: f64,
     pub(crate) block_h: f64,
+    pub(crate) vis_top: f64,
+    pub(crate) vis_bot: f64,
+    pub(crate) line_inks: Vec<LineInkSpan>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct LineInkSpan {
     pub(super) idx: usize,
     pub(super) top: f64,
@@ -54,8 +58,6 @@ fn text_doc_layout_hash(doc: &ResolvedTextDoc) -> u64 {
         s.font_size.to_bits().hash(&mut h);
         s.font_weight.hash(&mut h);
         s.italic.hash(&mut h);
-        s.scale.to_bits().hash(&mut h);
-        s.active_progress.to_bits().hash(&mut h);
     }
     h.finish()
 }
@@ -69,117 +71,110 @@ pub(crate) fn cached_text_doc_bounds(doc: &ResolvedTextDoc, fonts: &mut FontRegi
     (layout.block_w, layout.block_h)
 }
 
-pub(crate) fn layout_text_doc_lines<'a>(
-    doc: &'a ResolvedTextDoc,
+pub(crate) fn layout_text_doc_lines(
+    doc: &ResolvedTextDoc,
     fonts: &mut FontRegistry,
-) -> TextDocLayout<'a> {
+) -> std::sync::Arc<CachedTextDocLayout> {
     let key = text_doc_layout_hash(doc);
+    if let Some(cached) = fonts.text_doc_layout_cache.get(&key) {
+        return std::sync::Arc::clone(cached);
+    }
+
     let max_w = doc.max_width.filter(|w| *w > 1.0).map(|w| w as f64);
     let max_h = doc.max_height.filter(|h| *h > 1.0).map(|h| h as f64);
 
-    if doc.overflow == TextOverflow::ShrinkToFit {
+    let (resolved_scale, layout) = if doc.overflow == TextOverflow::ShrinkToFit {
         let min_scale = 1.0 / doc.font_size.max(1.0);
         match (max_w, max_h) {
-            // Single-line / explicit-newline shrink to fit max_width (no word wrap)
             (Some(limit_w), None) => {
                 if let Some(&(cached_scale, _, _)) = fonts.text_doc_meta_cache.get(&key) {
-                    return layout_text_doc_lines_scaled(doc, fonts, cached_scale, None, None);
-                }
-                let mut resolved_scale = 1.0_f32;
-                let mut layout = layout_text_doc_lines_scaled(doc, fonts, 1.0, None, None);
-                if layout.max_line_w > limit_w {
-                    let scale1 = ((limit_w / layout.max_line_w) as f32).clamp(min_scale, 1.0);
-                    resolved_scale = scale1;
-                    layout = layout_text_doc_lines_scaled(doc, fonts, scale1, None, None);
-                    if layout.max_line_w > limit_w * 1.005 && scale1 > min_scale {
-                        let scale2 = (scale1 * (limit_w / layout.max_line_w) as f32 * 0.995)
-                            .clamp(min_scale, 1.0);
-                        resolved_scale = scale2;
-                        layout = layout_text_doc_lines_scaled(doc, fonts, scale2, None, None);
+                    (cached_scale, layout_text_doc_lines_scaled(doc, fonts, cached_scale, None, None))
+                } else {
+                    let mut rs = 1.0_f32;
+                    let mut l = layout_text_doc_lines_scaled(doc, fonts, 1.0, None, None);
+                    if l.max_line_w > limit_w {
+                        let scale1 = ((limit_w / l.max_line_w) as f32).clamp(min_scale, 1.0);
+                        rs = scale1;
+                        l = layout_text_doc_lines_scaled(doc, fonts, scale1, None, None);
+                        if l.max_line_w > limit_w * 1.005 && scale1 > min_scale {
+                            let scale2 = (scale1 * (limit_w / l.max_line_w) as f32 * 0.995)
+                                .clamp(min_scale, 1.0);
+                            rs = scale2;
+                            l = layout_text_doc_lines_scaled(doc, fonts, scale2, None, None);
+                        }
                     }
+                    (rs, l)
                 }
-                if fonts.text_doc_meta_cache.len() >= 256 {
-                    fonts.text_doc_meta_cache.clear();
-                }
-                fonts
-                    .text_doc_meta_cache
-                    .insert(key, (resolved_scale, layout.block_w, layout.block_h));
-                return layout;
             }
-            // Box shrink: wrap to max_width (if set) and binary-search font scale so height <= max_height
             (opt_w, Some(limit_h)) => {
                 if let Some(&(cached_scale, _, _)) = fonts.text_doc_meta_cache.get(&key) {
-                    return layout_text_doc_lines_scaled(doc, fonts, cached_scale, opt_w, None);
-                }
-                let initial = layout_text_doc_lines_scaled(doc, fonts, 1.0, opt_w, None);
-                let fits = |l: &TextDocLayout<'_>| {
-                    l.block_h <= limit_h + 0.5
-                        && opt_w.is_none_or(|lw| l.max_line_w <= lw + 0.5)
-                };
-                if fits(&initial) {
-                    if fonts.text_doc_meta_cache.len() >= 256 {
-                        fonts.text_doc_meta_cache.clear();
-                    }
-                    fonts
-                        .text_doc_meta_cache
-                        .insert(key, (1.0, initial.block_w, initial.block_h));
-                    return initial;
-                }
-                let mut lo = min_scale;
-                let mut hi = 1.0_f32;
-                let mut best_scale = lo;
-                let mut best = layout_text_doc_lines_scaled(doc, fonts, lo, opt_w, None);
-                for _ in 0..7 {
-                    let mid = (lo + hi) * 0.5;
-                    let cand = layout_text_doc_lines_scaled(doc, fonts, mid, opt_w, None);
-                    if fits(&cand) {
-                        lo = mid;
-                        best_scale = mid;
-                        best = cand;
+                    (cached_scale, layout_text_doc_lines_scaled(doc, fonts, cached_scale, opt_w, None))
+                } else {
+                    let initial = layout_text_doc_lines_scaled(doc, fonts, 1.0, opt_w, None);
+                    let fits = |l: &CachedTextDocLayout| {
+                        l.block_h <= limit_h + 0.5
+                            && opt_w.is_none_or(|lw| l.max_line_w <= lw + 0.5)
+                    };
+                    if fits(&initial) {
+                        (1.0, initial)
                     } else {
-                        hi = mid;
+                        let mut lo = min_scale;
+                        let mut hi = 1.0_f32;
+                        let mut best_scale = lo;
+                        let mut best = layout_text_doc_lines_scaled(doc, fonts, lo, opt_w, None);
+                        for _ in 0..7 {
+                            let mid = (lo + hi) * 0.5;
+                            let cand = layout_text_doc_lines_scaled(doc, fonts, mid, opt_w, None);
+                            if fits(&cand) {
+                                lo = mid;
+                                best_scale = mid;
+                                best = cand;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        (best_scale, best)
                     }
                 }
-                if fonts.text_doc_meta_cache.len() >= 256 {
-                    fonts.text_doc_meta_cache.clear();
-                }
-                fonts
-                    .text_doc_meta_cache
-                    .insert(key, (best_scale, best.block_w, best.block_h));
-                return best;
             }
-            (None, None) => {}
+            (None, None) => (1.0, layout_text_doc_lines_scaled(doc, fonts, 1.0, None, None)),
         }
-    }
-
-    let max_lines = if doc.overflow == TextOverflow::Ellipsis {
-        max_h.map(|lh| {
-            let base_line =
-                (doc.font_size.max(1.0) * doc.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT))
-                    as f64;
-            ((lh / base_line.max(1.0)).floor() as usize).max(1)
-        })
     } else {
-        None
+        let max_lines = if doc.overflow == TextOverflow::Ellipsis {
+            max_h.map(|lh| {
+                let base_line =
+                    (doc.font_size.max(1.0) * doc.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT))
+                        as f64;
+                ((lh / base_line.max(1.0)).floor() as usize).max(1)
+            })
+        } else {
+            None
+        };
+        (1.0, layout_text_doc_lines_scaled(doc, fonts, 1.0, max_w, max_lines))
     };
 
-    let layout = layout_text_doc_lines_scaled(doc, fonts, 1.0, max_w, max_lines);
     if fonts.text_doc_meta_cache.len() >= 256 {
         fonts.text_doc_meta_cache.clear();
     }
     fonts
         .text_doc_meta_cache
-        .insert(key, (1.0, layout.block_w, layout.block_h));
-    layout
+        .insert(key, (resolved_scale, layout.block_w, layout.block_h));
+
+    let arc = std::sync::Arc::new(layout);
+    if fonts.text_doc_layout_cache.len() >= 256 {
+        fonts.text_doc_layout_cache.clear();
+    }
+    fonts.text_doc_layout_cache.insert(key, std::sync::Arc::clone(&arc));
+    arc
 }
 
-fn layout_text_doc_lines_scaled<'a>(
-    doc: &'a ResolvedTextDoc,
+fn layout_text_doc_lines_scaled(
+    doc: &ResolvedTextDoc,
     fonts: &mut FontRegistry,
     size_scale: f32,
     max_w: Option<f64>,
     max_lines: Option<usize>,
-) -> TextDocLayout<'a> {
+) -> CachedTextDocLayout {
     let base_fam = if doc.font_family.trim().is_empty() {
         "sans-serif"
     } else {
@@ -193,7 +188,7 @@ fn layout_text_doc_lines_scaled<'a>(
     let mut remaining_chars =
         ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
 
-    let mut lines: Vec<TextDocLine<'a>> = vec![TextDocLine {
+    let mut lines: Vec<TextDocLine> = vec![TextDocLine {
         segments: Vec::new(),
         width: 0.0,
         height: default_line_h,
@@ -217,7 +212,7 @@ fn layout_text_doc_lines_scaled<'a>(
         )
     };
 
-    for span in &doc.spans {
+    for (span_idx, span) in doc.spans.iter().enumerate() {
         if remaining_chars == 0 {
             break;
         }
@@ -279,7 +274,7 @@ fn layout_text_doc_lines_scaled<'a>(
                         line.height = line.height.max((s_size * lh_mul) as f64);
                         line.max_font_size = line.max_font_size.max(s_size);
                         line.segments.push(TextDocSegment {
-                            span,
+                            span_idx,
                             font_size: s_size,
                             width: m_tr.width as f64,
                             height: m_tr.height.max(s_size) as f64,
@@ -293,7 +288,7 @@ fn layout_text_doc_lines_scaled<'a>(
                         line.height = line.height.max((s_size * lh_mul) as f64);
                         line.max_font_size = line.max_font_size.max(s_size);
                         line.segments.push(TextDocSegment {
-                            span,
+                            span_idx,
                             font_size: s_size,
                             width: m_full.width as f64,
                             height: m_full.height.max(s_size) as f64,
@@ -327,7 +322,7 @@ fn layout_text_doc_lines_scaled<'a>(
                             line.height = line.height.max((s_size * lh_mul) as f64);
                             line.max_font_size = line.max_font_size.max(s_size);
                             line.segments.push(TextDocSegment {
-                                span,
+                                span_idx,
                                 font_size: s_size,
                                 width: m_buf.width as f64,
                                 height: m_buf.height.max(s_size) as f64,
@@ -340,7 +335,7 @@ fn layout_text_doc_lines_scaled<'a>(
                             let (m_el, runs_el) = shape_seg("...", s_fam, s_size, s_wt, span.italic);
                             line.width += m_el.width as f64;
                             line.segments.push(TextDocSegment {
-                                span,
+                                span_idx,
                                 font_size: s_size,
                                 width: m_el.width as f64,
                                 height: m_el.height.max(s_size) as f64,
@@ -399,7 +394,7 @@ fn layout_text_doc_lines_scaled<'a>(
                         line.height = line.height.max((s_size * lh_mul) as f64);
                         line.max_font_size = line.max_font_size.max(s_size);
                         line.segments.push(TextDocSegment {
-                            span,
+                            span_idx,
                             font_size: s_size,
                             width: m_head.width as f64,
                             height: m_head.height.max(s_size) as f64,
@@ -410,7 +405,7 @@ fn layout_text_doc_lines_scaled<'a>(
                             let (m_el, runs_el) = shape_seg("...", s_fam, s_size, s_wt, span.italic);
                             line.width += m_el.width as f64;
                             line.segments.push(TextDocSegment {
-                                span,
+                                span_idx,
                                 font_size: s_size,
                                 width: m_el.width as f64,
                                 height: m_el.height.max(s_size) as f64,
@@ -437,7 +432,7 @@ fn layout_text_doc_lines_scaled<'a>(
                     line.height = line.height.max((s_size * lh_mul) as f64);
                     line.max_font_size = line.max_font_size.max(s_size);
                     line.segments.push(TextDocSegment {
-                        span,
+                        span_idx,
                         font_size: s_size,
                         width: m_buf.width as f64,
                         height: m_buf.height.max(s_size) as f64,
@@ -451,7 +446,7 @@ fn layout_text_doc_lines_scaled<'a>(
                 line.height = line.height.max((s_size * lh_mul) as f64);
                 line.max_font_size = line.max_font_size.max(s_size);
                 line.segments.push(TextDocSegment {
-                    span,
+                    span_idx,
                     font_size: s_size,
                     width: m.width as f64,
                     height: m.height.max(s_size) as f64,
@@ -468,15 +463,19 @@ fn layout_text_doc_lines_scaled<'a>(
         .map(|l| l.height)
         .sum::<f64>()
         .max(default_line_h);
-    TextDocLayout {
+    let (vis_top, vis_bot, line_inks) = compute_lines_visual_metrics(&lines, block_h);
+    CachedTextDocLayout {
         lines,
         max_line_w,
         block_w,
         block_h,
+        vis_top,
+        vis_bot,
+        line_inks,
     }
 }
 
-pub(super) fn seg_vertical_extents(seg: &TextDocSegment<'_>) -> (f64, f64) {
+pub(super) fn seg_vertical_extents(seg: &TextDocSegment) -> (f64, f64) {
     let fs = seg.font_size.max(1.0) as f64;
     let mut asc = 0.0_f64;
     let mut desc = 0.0_f64;
@@ -497,12 +496,13 @@ pub(super) fn seg_vertical_extents(seg: &TextDocSegment<'_>) -> (f64, f64) {
     (asc, desc)
 }
 
-pub(crate) fn compute_text_doc_visual_metrics(
-    layout: &TextDocLayout<'_>,
+fn compute_lines_visual_metrics(
+    lines: &[TextDocLine],
+    block_h: f64,
 ) -> (f64, f64, Vec<LineInkSpan>) {
     let mut inks = Vec::new();
     let mut cur_y = 0.0_f64;
-    for (idx, line) in layout.lines.iter().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         if !line.segments.is_empty() {
             let mut l_top = f64::INFINITY;
             let mut l_bot = f64::NEG_INFINITY;
@@ -530,7 +530,7 @@ pub(crate) fn compute_text_doc_visual_metrics(
         cur_y += line.height;
     }
     if inks.is_empty() {
-        (0.0, layout.block_h, inks)
+        (0.0, block_h, inks)
     } else {
         let vis_top = inks.first().unwrap().top;
         let vis_bot = inks.last().unwrap().bot;
@@ -538,14 +538,64 @@ pub(crate) fn compute_text_doc_visual_metrics(
     }
 }
 
+pub(crate) fn compute_text_doc_visual_metrics(
+    layout: &CachedTextDocLayout,
+) -> (f64, f64, &[LineInkSpan]) {
+    (layout.vis_top, layout.vis_bot, &layout.line_inks)
+}
+
 /// Measures the exact visual bounding box `(width, height)` of a `TextDoc` using the same layout
 /// engine as `draw_text_doc_into_scene`.
+fn hash_text_doc_bounds_key(doc: &TextDoc, box_w: Option<f32>, box_h: Option<f32>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    0x5444_424Eu32.hash(&mut h);
+    box_w.map(f32::to_bits).hash(&mut h);
+    box_h.map(f32::to_bits).hash(&mut h);
+    doc.font_family.hash(&mut h);
+    doc.font_size.to_bits().hash(&mut h);
+    doc.font_weight.hash(&mut h);
+    doc.italic.hash(&mut h);
+    (doc.align as u8).hash(&mut h);
+    (doc.vertical_align as u8).hash(&mut h);
+    doc.line_height.to_bits().hash(&mut h);
+    doc.letter_spacing.to_bits().hash(&mut h);
+    (doc.overflow as u8).hash(&mut h);
+    (doc.text_transform as u8).hash(&mut h);
+    if let Some(ref bg) = doc.background {
+        1u8.hash(&mut h);
+        bg.padding.x.to_bits().hash(&mut h);
+        bg.padding.y.to_bits().hash(&mut h);
+        bg.corner_radius.to_bits().hash(&mut h);
+        (bg.mode as u8).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    doc.spans.len().hash(&mut h);
+    for sp in &doc.spans {
+        match &sp.text {
+            rona_core::Bindable::Static(v) | rona_core::Bindable::Input { fallback: v, .. } => {
+                v.hash(&mut h);
+            }
+        }
+        sp.font_family.hash(&mut h);
+        sp.font_size.map(f32::to_bits).hash(&mut h);
+        sp.font_weight.hash(&mut h);
+        sp.italic.hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn measure_text_doc_bounds(
     doc: &TextDoc,
     box_w: Option<f32>,
     box_h: Option<f32>,
     fonts: &mut FontRegistry,
 ) -> (f32, f32) {
+    let cache_key = hash_text_doc_bounds_key(doc, box_w, box_h);
+    if let Some(&cached) = fonts.doc_bounds_cache.get(&cache_key) {
+        return cached;
+    }
     let default_fill = Paint::solid("#FFFFFF");
     let resolved = ResolvedTextDoc {
         spans: doc
@@ -645,10 +695,15 @@ pub fn measure_text_doc_bounds(
         .map(|bg| ((bg.padding.x * 2.0) as f64, (bg.padding.y * 2.0) as f64))
         .unwrap_or((8.0, 6.0));
     let st_pad = 0.0_f64;
-    (
+    let result = (
         ((vis_w + bg_px + st_pad) as f32).max(48.0),
         ((vis_h + bg_py + st_pad) as f32).max(24.0),
-    )
+    );
+    if fonts.doc_bounds_cache.len() >= 512 {
+        fonts.doc_bounds_cache.clear();
+    }
+    fonts.doc_bounds_cache.insert(cache_key, result);
+    result
 }
 
 
@@ -672,4 +727,78 @@ pub fn measure_text_doc_for_layout(
     let min_w = (doc.font_size * 0.6).max(16.0);
     let min_h = (doc.font_size * doc.line_height.max(1.0)).max(16.0);
     Vec2::new(w.max(min_w), h.max(min_h))
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_text_doc_lines_cache_hits_across_karaoke_scale_and_active_progress() {
+        let mut fonts = FontRegistry::new();
+        let mut doc = rona_core::ResolvedTextDoc {
+            spans: vec![
+                rona_core::ResolvedTextSpan {
+                    text: "Halo ".to_string(),
+                    font_family: "sans-serif".to_string(),
+                    font_size: 48.0,
+                    font_weight: 700,
+                    italic: false,
+                    fill: Paint::Solid(rona_core::Color::default()),
+                    stroke: None,
+                    underline: false,
+                    strikethrough: false,
+                    highlight: None,
+                    background: None,
+                    drop_shadow: None,
+                    opacity: 1.0,
+                    scale: 1.0,
+                    offset: Vec2::ZERO,
+                    rotation: 0.0,
+                    active_progress: 0.0,
+                },
+                rona_core::ResolvedTextSpan {
+                    text: "Dunia".to_string(),
+                    font_family: "sans-serif".to_string(),
+                    font_size: 48.0,
+                    font_weight: 700,
+                    italic: false,
+                    fill: Paint::Solid(rona_core::Color::default()),
+                    stroke: None,
+                    underline: false,
+                    strikethrough: false,
+                    highlight: None,
+                    background: None,
+                    drop_shadow: None,
+                    opacity: 1.0,
+                    scale: 1.0,
+                    offset: Vec2::ZERO,
+                    rotation: 0.0,
+                    active_progress: 0.0,
+                },
+            ],
+            font_family: "sans-serif".to_string(),
+            font_size: 48.0,
+            font_weight: 700,
+            italic: false,
+            fill: Paint::Solid(rona_core::Color::default()),
+            align: TextAlign::Center,
+            vertical_align: VerticalAlign::Middle,
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            max_width: Some(600.0),
+            max_height: None,
+            overflow: TextOverflow::Wrap,
+            stroke: None,
+            background: None,
+            path: None,
+            text_reveal: 1.0,
+        };
+        let l1 = layout_text_doc_lines(&doc, &mut fonts);
+        doc.spans[1].scale = 1.25;
+        doc.spans[1].active_progress = 1.0;
+        let l2 = layout_text_doc_lines(&doc, &mut fonts);
+        assert!(std::sync::Arc::ptr_eq(&l1, &l2));
+    }
 }

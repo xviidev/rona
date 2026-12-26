@@ -619,6 +619,47 @@ impl VideoEncodeSink for FfmpegVideoEncodeSink {
             )));
         }
 
+        // Fast path: NV12 -> YUV420P (CPU x264/x265/VP9/AV1) via direct UV de-interleave
+        // (eliminates intermediate NV12 VideoFrame allocation + full-frame swscale pass, bit-exact!).
+        if matches!(format, VideoPixelFormat::Nv12 { .. }) && self.resolved.pix_fmt == Pixel::YUV420P {
+            let mut yuv = VideoFrame::new(Pixel::YUV420P, w, h);
+            let w_us = w as usize;
+            let h_us = h as usize;
+            let y_len = w_us * h_us;
+            let s0 = yuv.stride(0);
+            copy_packed_rows(&data[..y_len], w_us, h_us, yuv.data_mut(0), s0);
+            let uv_src = &data[y_len..y_len + y_len / 2];
+            let half_w = w_us / 2;
+            let half_h = h_us / 2;
+            let u_stride = yuv.stride(1);
+            let v_stride = yuv.stride(2);
+            {
+                let u_plane = yuv.data_mut(1);
+                for r in 0..half_h {
+                    let src_row = &uv_src[r * w_us..r * w_us + w_us];
+                    let dst_row = &mut u_plane[r * u_stride..r * u_stride + half_w];
+                    for (dst_px, pair) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
+                        *dst_px = pair[0];
+                    }
+                }
+            }
+            {
+                let v_plane = yuv.data_mut(2);
+                for r in 0..half_h {
+                    let src_row = &uv_src[r * w_us..r * w_us + w_us];
+                    let dst_row = &mut v_plane[r * v_stride..r * v_stride + half_w];
+                    for (dst_px, pair) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
+                        *dst_px = pair[1];
+                    }
+                }
+            }
+            yuv.set_pts(Some(frame_index as i64));
+            self.video_encoder
+                .send_frame(&yuv)
+                .map_err(|e| MediaError::EncodeFailed(format!("Gagal kirim frame video: {e}")))?;
+            return self.drain_video_packets();
+        }
+
         let (src_pix, mut src_frame) = match format {
             VideoPixelFormat::Rgba8 => {
                 let mut f = VideoFrame::new(Pixel::RGBA, w, h);

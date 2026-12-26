@@ -17,6 +17,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_tr_save_tex(&self.device);
         pool.tr_save_is_opaque = pool.accum_is_opaque;
         let mut encoder = self
@@ -45,6 +46,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.accum_is_opaque = pool.tr_save_is_opaque;
         let save_tex = pool.tr_save_tex.as_ref().ok_or("tr_save_tex missing")?;
         let mut encoder = self
@@ -73,11 +75,12 @@ impl GpuEngine {
         }
         let _op = self.lock_op();
         self.ensure_pool(w, h)?;
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let dst = if is_a {
             &pool.scratch_a.tex
         } else {
@@ -119,11 +122,12 @@ impl GpuEngine {
         }
         let _op = self.lock_op();
         self.ensure_pool(w, h)?;
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
 
         let padded_len = ((nv12_bytes + 3) & !3) as usize;
         if nv12.len() >= padded_len {
@@ -179,11 +183,12 @@ impl GpuEngine {
         let h = height.max(1);
         let _op = self.lock_op();
         self.ensure_pool(w, h)?;
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let dst = if is_a {
             &pool.scratch_a.tex
         } else {
@@ -212,11 +217,12 @@ impl GpuEngine {
         let h = height.max(1);
         let _op = self.lock_op();
         self.ensure_pool(w, h)?;
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let dst = if is_a {
             &pool.scratch_a.tex
         } else {
@@ -649,6 +655,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
 
         let mut encoder = self
             .device
@@ -706,6 +713,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_yuv_b_textures(&self.device, &self.pipelines);
 
         upload_nv12_to_yuv_planes(&self.queue, &pool.yuv_y_tex.tex, &pool.yuv_uv_tex.tex, nv12_a, w, h);

@@ -485,7 +485,11 @@ impl FrameProvider for StudioMediaStore {
         if info.kind != AssetKind::Video {
             return None;
         }
-        let bucket = (media_time.max(0.0) * 30.0).round() as i64;
+        let bucket = if self.export_mode {
+            (media_time.max(0.0) * 1000.0).round() as i64
+        } else {
+            (media_time.max(0.0) * 30.0).round() as i64
+        };
         let key = (asset_id, bucket, width.max(1), height.max(1));
         if let Ok(cache) = self.frame_cache.lock() {
             if let Some(hit) = cache.get(&key) {
@@ -542,7 +546,11 @@ impl FrameProvider for StudioMediaStore {
         if info.kind != AssetKind::Video {
             return None;
         }
-        let bucket = (media_time.max(0.0) * 30.0).round() as i64;
+        let bucket = if self.export_mode {
+            (media_time.max(0.0) * 1000.0).round() as i64
+        } else {
+            (media_time.max(0.0) * 30.0).round() as i64
+        };
         let key = (asset_id, bucket);
         if let Ok(cache) = self.native_rgba_cache.lock() {
             if let Some((w, h, arc)) = cache.get(&key) {
@@ -599,6 +607,53 @@ impl FrameProvider for StudioMediaStore {
         None
     }
 
+    fn sample_video_frame_nv12_fit(
+        &mut self,
+        asset_id: Uuid,
+        media_time: f64,
+        width: u32,
+        height: u32,
+        fit: MediaFit,
+    ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        if width < 4 || height < 2 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
+            return None;
+        }
+        let info = self.assets.get(&asset_id)?;
+        if info.kind != AssetKind::Video {
+            return None;
+        }
+        // Only return direct NV12 when `fit == Fill` or source aspect matches target aspect within 1.5%
+        // so Cover/Contain videos with mismatched aspect ratios never stretch.
+        if fit != MediaFit::Fill {
+            let (sw, sh) = (info.width?, info.height?);
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            let src_ar = sw as f32 / sh as f32;
+            let dst_ar = width as f32 / height as f32;
+            if (src_ar - dst_ar).abs() > 0.015 * src_ar.max(1.0) {
+                return None;
+            }
+        }
+
+        let playing = self.is_playing.load(Ordering::Relaxed);
+        if let Ok(mut pool) = self.stream_pool.lock() {
+            let sampled = if self.export_mode {
+                pool.sample_frame_exact(asset_id, &info.path, media_time.max(0.0), width, height, true)
+            } else {
+                pool.sample_frame_nonblocking(asset_id, &info.path, media_time.max(0.0), width, height, true, playing)
+            };
+            if let Some(frame) = sampled {
+                if frame.width == width && frame.height == height {
+                    if let rona_media::VideoPixelFormat::Nv12 { bt709, tv_range } = frame.format {
+                        return Some((frame.data, bt709, tv_range));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn sample_video_frame_nv12_native(
         &mut self,
         asset_id: Uuid,
@@ -608,7 +663,11 @@ impl FrameProvider for StudioMediaStore {
         if info.kind != AssetKind::Video {
             return None;
         }
-        let bucket = (media_time.max(0.0) * 30.0).round() as i64;
+        let bucket = if self.export_mode {
+            (media_time.max(0.0) * 1000.0).round() as i64
+        } else {
+            (media_time.max(0.0) * 30.0).round() as i64
+        };
         let key = (asset_id, bucket);
         if let Ok(cache) = self.native_nv12_cache.lock() {
             if let Some((w, h, arc, bt709, tv_range)) = cache.get(&key) {

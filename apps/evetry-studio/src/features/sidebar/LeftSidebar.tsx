@@ -72,6 +72,8 @@ export interface LeftSidebarProps {
   onOpenAiSettings?: () => void;
   settingsOpen?: boolean;
   onToggleSettings?: () => void;
+  isMobile?: boolean;
+  hideMobileRail?: boolean;
 }
 
 interface RailItem {
@@ -136,16 +138,24 @@ export function LeftSidebar({
   onOpenAiSettings,
   settingsOpen = false,
   onToggleSettings,
+  isMobile = false,
+  hideMobileRail = false,
 }: LeftSidebarProps) {
   const [activeSection, setActiveSection] = useState<LeftRailSection>(
     mode === "reel" ? "assets" : "layers"
   );
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(!isMobile);
 
   useEffect(() => {
     setActiveSection(mode === "reel" ? "assets" : "layers");
-    setDrawerOpen(true);
-  }, [mode]);
+    setDrawerOpen(!isMobile);
+  }, [mode, isMobile]);
+
+  useEffect(() => {
+    if (isMobile && hideMobileRail) {
+      setDrawerOpen(false);
+    }
+  }, [isMobile, hideMobileRail]);
 
   const toggleSection = (id: LeftRailSection) => {
     if (drawerOpen && activeSection === id) {
@@ -156,41 +166,74 @@ export function LeftSidebar({
     }
   };
 
-  return (
-    <div className="flex h-full shrink-0 select-none bg-[#0e0e11]">
-      <RailNav side="left" ariaLabel="Left Tool Navigation">
-        {LEFT_RAIL.map((item) => {
-          const isActive = drawerOpen && activeSection === item.id;
-          return (
-            <RailButton
-              key={item.id}
-              side="left"
-              icon={item.icon}
-              label={item.label}
-              title={`${item.label}${isActive ? " (click to collapse)" : ""}`}
-              active={isActive}
-              onClick={() => toggleSection(item.id)}
-            />
-          );
-        })}
-        {onToggleSettings && (
-          <div className="mt-auto flex flex-col items-center pt-2">
-            <div className="mb-1.5 h-px w-6 bg-[#23232a]" />
-            <RailButton
-              side="left"
-              icon={Settings01Icon}
-              label="Settings"
-              title="Settings & Shortcuts"
-              active={settingsOpen}
-              onClick={onToggleSettings}
-            />
-          </div>
-        )}
-      </RailNav>
+  const mobileDetent: "half" | "full" =
+    activeSection === "layers" || activeSection === "text" || activeSection === "brand"
+      ? "half"
+      : "full";
 
-      {drawerOpen && (
+  const showPanel = drawerOpen && !(isMobile && hideMobileRail);
+
+  const railNode = !(isMobile && hideMobileRail) ? (
+    <RailNav
+      side="left"
+      orientation={isMobile ? "horizontal" : "vertical"}
+      ariaLabel="Left Tool Navigation"
+    >
+      {LEFT_RAIL.map((item) => {
+        const isActive = showPanel && activeSection === item.id;
+        return (
+          <RailButton
+            key={item.id}
+            side="left"
+            orientation={isMobile ? "horizontal" : "vertical"}
+            icon={item.icon}
+            label={item.label}
+            title={`${item.label}${isActive ? " (click to collapse)" : ""}`}
+            active={isActive}
+            onClick={() => toggleSection(item.id)}
+          />
+        );
+      })}
+      {onToggleSettings && (
+        <div
+          className={
+            isMobile
+              ? "ml-auto flex shrink-0 items-center pl-1"
+              : "mt-auto flex flex-col items-center pt-2"
+          }
+        >
+          <div
+            className={isMobile ? "mr-1.5 h-6 w-px bg-[#23232a]" : "mb-1.5 h-px w-6 bg-[#23232a]"}
+          />
+          <RailButton
+            side="left"
+            orientation={isMobile ? "horizontal" : "vertical"}
+            icon={Settings01Icon}
+            label="Settings"
+            title="Settings & Shortcuts"
+            active={settingsOpen}
+            onClick={onToggleSettings}
+          />
+        </div>
+      )}
+    </RailNav>
+  ) : null;
+
+  return (
+    <div
+      className={
+        isMobile
+          ? "w-full shrink-0 select-none bg-[#0e0e11]"
+          : "flex h-full shrink-0 select-none bg-[#0e0e11]"
+      }
+    >
+      {railNode}
+
+      {showPanel && (
         <Panel
           side="left"
+          presentation={isMobile ? "sheet" : "side"}
+          defaultDetent={mobileDetent}
           title={SECTION_TITLE[activeSection]}
           width={310}
           onClose={() => setDrawerOpen(false)}

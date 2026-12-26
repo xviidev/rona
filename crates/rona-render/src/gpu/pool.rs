@@ -11,6 +11,14 @@ pub(crate) const SLOT_COMPOSITE: u64 = 61;
 pub(crate) const SLOT_TEX_COPY: u64 = 62;
 pub(crate) const SLOT_AUX_PARAMS: u64 = 63;
 
+// Dirty-slot bitflags for hazard-free deferred `CommandEncoder` batching across passes.
+pub(crate) const DIRTY_COMPOSITE: u8 = 1 << 0;
+pub(crate) const DIRTY_PARAM_AUX: u8 = 1 << 1;
+pub(crate) const DIRTY_EXTRA_AUX: u8 = 1 << 2;
+pub(crate) const DIRTY_GLYPH_ATLAS: u8 = 1 << 3;
+pub(crate) const DIRTY_NV12_IN: u8 = 1 << 4;
+pub(crate) const DIRTY_PARAM0: u8 = 1 << 5;
+
 pub(super) const VELLO_TARGET_POOL_CAP: usize = 8;
 
 /// Computes the 256-byte aligned `bytes_per_row` required by `copy_texture_to_buffer`.
@@ -23,6 +31,13 @@ pub(crate) fn aligned_rgba_bpr(width: u32) -> u32 {
 pub(crate) struct TexSurface {
     pub(crate) tex: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
+}
+
+pub(crate) struct CachedLayerEntry {
+    pub(crate) surf: TexSurface,
+    pub(crate) hw_quad_bg: wgpu::BindGroup,
+    pub(crate) last_used: u64,
+    pub(crate) byte_size: u64,
 }
 
 impl TexSurface {
@@ -142,6 +157,8 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) accum_b: TexSurface,
     pub(crate) accum_is_a: bool,
     pub(crate) accum_is_opaque: bool,
+    pub(crate) pending_encoder: Option<wgpu::CommandEncoder>,
+    pub(crate) pending_dirty_slots: u8,
     pub(crate) tr_save_is_opaque: bool,
     pub(crate) scratch_a: TexSurface,
     pub(crate) scratch_b: TexSurface,
@@ -157,8 +174,12 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) f32_tex_b: Option<TexSurface>,
     pub(crate) fallback_asset_tex: TexSurface,
     pub(crate) asset_tex_cache: std::collections::HashMap<u64, TexSurface>,
+    pub(crate) layer_tex_cache: std::collections::HashMap<u64, CachedLayerEntry>,
+    pub(crate) layer_tex_clock: u64,
+    pub(crate) layer_tex_bytes: u64,
     pub(crate) overlay_cache_tex: Option<TexSurface>,
     pub(crate) overlay_cache_key: Option<(u64, u32, u32)>,
+    pub(crate) overlay_cache_last_seen: Option<(u64, u32, u32)>,
     pub(crate) static_overlay_tex: Option<TexSurface>,
     pub(crate) static_overlay_key: Option<(u64, u32, u32)>,
     // Packed NV12 linear staging buffers (I/O boundary with video decoders/encoders)
@@ -449,6 +470,8 @@ impl GpuSurfacePool {
             accum_b,
             accum_is_a: true,
             accum_is_opaque: false,
+            pending_encoder: None,
+            pending_dirty_slots: 0,
             tr_save_is_opaque: false,
             scratch_a,
             scratch_b,
@@ -464,8 +487,12 @@ impl GpuSurfacePool {
             f32_tex_b: None,
             fallback_asset_tex,
             asset_tex_cache: std::collections::HashMap::new(),
+            layer_tex_cache: std::collections::HashMap::new(),
+            layer_tex_clock: 0,
+            layer_tex_bytes: 0,
             overlay_cache_tex: None,
             overlay_cache_key: None,
+            overlay_cache_last_seen: None,
             static_overlay_tex: None,
             static_overlay_key: None,
             nv12_in_buf,
@@ -556,4 +583,47 @@ impl GpuSurfacePool {
         }
     }
 
+    /// Submits any deferred frame commands recorded in `pending_encoder`.
+    pub(crate) fn flush_pending_encoder(&mut self, queue: &wgpu::Queue) {
+        if let Some(enc) = self.pending_encoder.take() {
+            queue.submit(Some(enc.finish()));
+        }
+        self.pending_dirty_slots = 0;
+    }
+
+    /// Must be called BEFORE `queue.write_buffer` / `queue.write_texture` for any batched pass.
+    /// Flushes `pending_encoder` if any slot in `dirty_mask` is already in use by unsubmitted work.
+    pub(crate) fn prepare_batched_slots(&mut self, queue: &wgpu::Queue, dirty_mask: u8) {
+        if (self.pending_dirty_slots & dirty_mask) != 0 {
+            self.flush_pending_encoder(queue);
+        }
+        self.pending_dirty_slots |= dirty_mask;
+    }
+
+    /// Returns a mutable reference to the shared frame `CommandEncoder`, creating one lazily.
+    pub(crate) fn get_or_create_batched_encoder(
+        &mut self,
+        device: &wgpu::Device,
+        label: &'static str,
+    ) -> &mut wgpu::CommandEncoder {
+        self.pending_encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(label),
+            })
+        })
+    }
+
+    /// Takes the shared frame `CommandEncoder` (or creates a fresh one) for a terminal `queue.submit()`.
+    pub(crate) fn take_batched_encoder_or_create(
+        &mut self,
+        device: &wgpu::Device,
+        label: &'static str,
+    ) -> wgpu::CommandEncoder {
+        self.pending_dirty_slots = 0;
+        self.pending_encoder.take().unwrap_or_else(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(label),
+            })
+        })
+    }
 }

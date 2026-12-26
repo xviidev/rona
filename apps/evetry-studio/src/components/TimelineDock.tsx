@@ -97,6 +97,7 @@ export const EASING_PRESETS: Array<{ id: string; label: string; path: string }> 
 
 interface TimelineDockProps {
   state: StudioState | null;
+  isMobile?: boolean;
   activeCompoundId: string | null;
   curveMode: boolean;
   onActiveCompoundChange: (groupId: string | null) => void;
@@ -392,6 +393,7 @@ function ToolButton({
 
 export function TimelineDock({
   state,
+  isMobile = false,
   activeCompoundId,
   curveMode,
   onActiveCompoundChange,
@@ -416,7 +418,11 @@ export function TimelineDock({
   onReorderVideoClip,
   onOpenTransitionBoundary,
 }: TimelineDockProps) {
-  const [dockHeight, setDockHeight] = useState(DEFAULT_DOCK_H);
+  const [dockHeight, setDockHeight] = useState(isMobile ? 152 : DEFAULT_DOCK_H);
+
+  useEffect(() => {
+    setDockHeight((prev) => (isMobile ? Math.min(prev, 168) : Math.max(prev, DEFAULT_DOCK_H)));
+  }, [isMobile]);
   const [pxPerSec, setPxPerSec] = useState(DEFAULT_ZOOM);
   const [drag, setDrag] = useState<DragPreview | null>(null);
   const [kfDrag, setKfDrag] = useState<KeyframeDragPreview | null>(null);
@@ -1770,7 +1776,7 @@ export function TimelineDock({
       <div ref={bodyRef} className="flex min-h-0 flex-1 overflow-hidden">
         {/* Kolom Header Track (3 track bersih ala shadcn/ui) */}
         <div
-          style={{ width: TRACK_HEADER_W }}
+          style={{ width: isMobile ? 88 : TRACK_HEADER_W }}
           className="flex shrink-0 flex-col border-r border-zinc-800 bg-zinc-950"
         >
           {/* Sudut kiri atas sejajar ruler */}

@@ -146,6 +146,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_mask_textures(&self.device, &self.pipelines);
 
         let mut mask_is_a = true;

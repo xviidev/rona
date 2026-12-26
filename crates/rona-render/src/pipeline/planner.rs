@@ -179,6 +179,25 @@ pub(crate) fn plan_requires_gpu_graph(plan: &RenderPlan) -> bool {
     })
 }
 
+/// Returns true when activating `gpu_accum` unlocks hardware fast paths (`GpuGlyphAtlas`,
+/// per-node VRAM layer cache, cached image/video quads) for scenes without a 1:1 base video.
+pub(crate) fn plan_benefits_from_gpu_fast_paths(plan: &RenderPlan, out_w: u32, out_h: u32) -> bool {
+    if out_w.max(out_h) < 512 {
+        return false;
+    }
+    plan.items.iter().any(|it| {
+        it.opacity > 0.004
+            && matches!(
+                it.content,
+                ResolvedContent::Text(_)
+                    | ResolvedContent::Composition { .. }
+                    | ResolvedContent::Shape(_)
+                    | ResolvedContent::Image { .. }
+                    | ResolvedContent::Video { .. }
+            )
+    })
+}
+
 /// Returns true if an item's masks need the GPU-resident mask shader pass (luminance or non-rect feather).
 pub(crate) fn item_needs_gpu_mask(item: &RenderItem) -> bool {
     if item.masks.is_empty() {

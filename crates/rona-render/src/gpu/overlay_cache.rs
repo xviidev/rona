@@ -5,6 +5,24 @@ use super::{copy_tex, GpuEngine};
 use std::sync::atomic::Ordering;
 
 impl GpuEngine {
+    /// Records `key` as observed for `(width, height)` and returns `true` if the exact same key
+    /// was already seen on the previous frame (meaning the overlay stack is static and worth
+    /// capturing into `overlay_cache_tex`, rather than animating every frame).
+    pub(crate) fn should_capture_overlay_cache(&self, key: u64, width: u32, height: u32) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        let cur = (key, w, h);
+        let Ok(mut guard) = self.pool.lock() else {
+            return false;
+        };
+        let Some(pool) = guard.as_mut() else {
+            return false;
+        };
+        let is_repeated = pool.overlay_cache_last_seen == Some(cur);
+        pool.overlay_cache_last_seen = Some(cur);
+        is_repeated
+    }
+
     /// Checks whether `overlay_cache_tex` currently holds `(key, w, h)` without submitting any GPU work.
     pub(crate) fn has_cached_overlay(&self, key: u64, width: u32, height: u32) -> bool {
         let w = width.max(1);
@@ -37,6 +55,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         if pool.overlay_cache_key != Some((key, w, h)) {
             return Ok(false);
         }
@@ -94,6 +113,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_tr_save_tex(&self.device);
         pool.ensure_overlay_cache(&self.device, &self.pipelines);
         pool.tr_save_is_opaque = pool.accum_is_opaque;
@@ -132,6 +152,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_tr_save_tex(&self.device);
         pool.ensure_overlay_cache(&self.device, &self.pipelines);
         pool.ensure_static_overlay_tex(&self.device);
@@ -180,6 +201,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         pool.ensure_static_overlay_tex(&self.device);
         let mut encoder = self
             .device
@@ -215,6 +237,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
 
         let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
         let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];

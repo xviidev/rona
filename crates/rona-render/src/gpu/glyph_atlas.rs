@@ -1,4 +1,4 @@
-use super::pool::TexSurface;
+use super::pool::{TexSurface, DIRTY_GLYPH_ATLAS, SLOT_COMPOSITE, UNIFORM_STRIDE};
 use super::GpuEngine;
 use crate::text::fonts::rasterize_glyph_coverage_ext;
 use std::collections::HashMap;
@@ -18,9 +18,11 @@ const FIRST_SHELF_Y: u32 = 5;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct GlyphInstance {
-    pub(crate) dst_rect: [f32; 4], // (x0, y0, x1, y1) in output pixels
-    pub(crate) uv_rect: [f32; 4],  // (u0, v0, u1, v1) in [0, 1]
-    pub(crate) color: [f32; 4],    // straight RGBA with opacity applied
+    pub(crate) origin_size: [f32; 4], // (ox, oy, w, h) in output pixels
+    pub(crate) x_y_axis: [f32; 4],    // (x_ax.x, x_ax.y, y_ax.x, y_ax.y) unit 2D basis
+    pub(crate) uv_rect: [f32; 4],     // (u0, v0, u1, v1) in [0, 1]
+    pub(crate) color: [f32; 4],       // straight RGBA with opacity applied
+    pub(crate) sdf_params: [f32; 4],  // (half_w, half_h, corner_radius, mode: 0=atlas, 1=rounded_rect_sdf)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -341,7 +343,8 @@ impl GpuGlyphAtlas {
     }
 }
 
-/// Perintah gambar untuk `GpuGlyphAtlas`: glyph teks atau persegi solid (underline/strikethrough/rect).
+/// Perintah gambar untuk `GpuGlyphAtlas`: glyph teks (opsional rotasi 2D), persegi solid
+/// (underline/strikethrough), atau kotak/pill latar belakang rounded-rect SDF.
 pub(crate) enum GlyphAtlasDrawCmd<'a> {
     Glyph {
         font_bytes: &'a [u8],
@@ -351,13 +354,27 @@ pub(crate) enum GlyphAtlasDrawCmd<'a> {
         normalized_coords: &'a [i16],
         x: f32,
         y: f32,
+        x_axis: [f32; 2],
+        y_axis: [f32; 2],
         color: [f32; 4],
     },
     Rect {
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
+        ox: f32,
+        oy: f32,
+        w: f32,
+        h: f32,
+        x_axis: [f32; 2],
+        y_axis: [f32; 2],
+        color: [f32; 4],
+    },
+    RoundedRect {
+        ox: f32,
+        oy: f32,
+        w: f32,
+        h: f32,
+        corner_radius: f32,
+        x_axis: [f32; 2],
+        y_axis: [f32; 2],
         color: [f32; 4],
     },
 }
@@ -367,11 +384,13 @@ fn flush_glyph_batch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     pipeline: &wgpu::RenderPipeline,
-    accum_view: &wgpu::TextureView,
+    target_view: &wgpu::TextureView,
     atlas: &GpuGlyphAtlas,
     w: u32,
     h: u32,
+    clear_target: bool,
     insts: &[GlyphInstance],
+    batched_encoder: Option<&mut wgpu::CommandEncoder>,
 ) {
     if insts.is_empty() {
         return;
@@ -380,18 +399,20 @@ fn flush_glyph_batch(
     queue.write_buffer(&atlas.uniform_buf, 0, bytemuck::cast_slice(&vp));
     queue.write_buffer(&atlas.instance_buf, 0, bytemuck::cast_slice(insts));
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("rona_glyph_atlas_enc"),
-    });
-    {
+    let load_op = if clear_target {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    } else {
+        wgpu::LoadOp::Load
+    };
+    if let Some(encoder) = batched_encoder {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rona_glyph_atlas_rpass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: accum_view,
+                view: target_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: load_op,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -404,14 +425,44 @@ fn flush_glyph_batch(
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, &atlas.bind_group, &[]);
         rpass.draw(0..6, 0..insts.len() as u32);
+    } else {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rona_glyph_atlas_enc"),
+        });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rona_glyph_atlas_rpass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_op,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+            rpass.set_pipeline(pipeline);
+            rpass.set_bind_group(0, &atlas.bind_group, &[]);
+            rpass.draw(0..6, 0..insts.len() as u32);
+        }
+        queue.submit(Some(encoder.finish()));
     }
-    queue.submit(Some(encoder.finish()));
 }
 
 impl GpuEngine {
     /// Uploads any missing glyphs into `GpuGlyphAtlas` (`2048x2048` `R8Unorm`) and draws ALL
-    /// glyphs and solid decorations (`underline`/`strikethrough`) directly onto `accum`.
-    /// Otomatis me-flush batch jika buffer instance atau halaman atlas penuh (0 korup UV, 0 batas 4096).
+    /// glyphs, rounded-rect pill backgrounds, drop shadows, and decorations directly on GPU.
+    /// - When `accum` is opaque (`accum_is_opaque == true`): draws directly onto `accum` via
+    ///   hardware alpha blending (0 extra passes, 0 ping-pong).
+    /// - When `accum` is transparent (e.g. `overlay_cache` capture or transparent export):
+    ///   accumulates exact premultiplied SrcOver into cleared `pixel_tex`, then composites
+    ///   onto straight-alpha `accum` via `tex_composite` (zero dark halos!).
     pub(crate) fn gpu_accum_draw_glyph_atlas(
         &self,
         width: u32,
@@ -432,44 +483,94 @@ impl GpuEngine {
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
         pool.ensure_glyph_atlas(&self.device, &self.pipelines);
 
+        let direct_opaque = pool.accum_is_opaque;
+        if direct_opaque {
+            pool.prepare_batched_slots(&self.queue, DIRTY_GLYPH_ATLAS);
+        } else {
+            pool.flush_pending_encoder(&self.queue);
+        }
+        let mut flushed_any = false;
         let mut insts: Vec<GlyphInstance> = Vec::with_capacity(cmds.len().min(MAX_GLYPH_INSTANCES));
+        let mut batched_enc = if direct_opaque {
+            Some(pool.take_batched_encoder_or_create(&self.device, "rona_frame_batched_enc"))
+        } else {
+            None
+        };
         {
-            let accum_view = if pool.accum_is_a {
-                &pool.accum_a.view
+            let target_view = if direct_opaque {
+                if pool.accum_is_a {
+                    &pool.accum_a.view
+                } else {
+                    &pool.accum_b.view
+                }
             } else {
-                &pool.accum_b.view
+                &pool.pixel_tex.view
             };
             let atlas = pool.glyph_atlas.as_mut().unwrap();
             atlas.ensure_white_texel(&self.queue);
 
             for cmd in cmds {
                 if insts.len() >= MAX_GLYPH_INSTANCES {
+                    if let Some(enc) = batched_enc.take() {
+                        self.queue.submit(Some(enc.finish()));
+                    }
                     flush_glyph_batch(
                         &self.device,
                         &self.queue,
                         &self.pipelines.glyph_atlas.1,
-                        accum_view,
+                        target_view,
                         atlas,
                         w,
                         h,
+                        !direct_opaque && !flushed_any,
                         &insts,
+                        None,
                     );
+                    flushed_any = true;
                     insts.clear();
                 }
 
                 match *cmd {
                     GlyphAtlasDrawCmd::Rect {
-                        x0,
-                        y0,
-                        x1,
-                        y1,
+                        ox,
+                        oy,
+                        w: rw,
+                        h: rh,
+                        x_axis,
+                        y_axis,
                         color,
                     } => {
-                        if x1 > x0 && y1 > y0 {
+                        if rw > 0.0 && rh > 0.0 {
                             insts.push(GlyphInstance {
-                                dst_rect: [x0, y0, x1, y1],
+                                origin_size: [ox, oy, rw, rh],
+                                x_y_axis: [x_axis[0], x_axis[1], y_axis[0], y_axis[1]],
                                 uv_rect: [WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV],
                                 color,
+                                sdf_params: [0.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                    }
+                    GlyphAtlasDrawCmd::RoundedRect {
+                        ox,
+                        oy,
+                        w: rw,
+                        h: rh,
+                        corner_radius,
+                        x_axis,
+                        y_axis,
+                        color,
+                    } => {
+                        if rw > 0.0 && rh > 0.0 {
+                            // Pad quad by 1px on all sides for smooth analytical SDF AA even when rotated
+                            let pad = 1.0_f32;
+                            let pox = ox - pad * (x_axis[0] + y_axis[0]);
+                            let poy = oy - pad * (x_axis[1] + y_axis[1]);
+                            insts.push(GlyphInstance {
+                                origin_size: [pox, poy, rw + 2.0 * pad, rh + 2.0 * pad],
+                                x_y_axis: [x_axis[0], x_axis[1], y_axis[0], y_axis[1]],
+                                uv_rect: [WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV],
+                                color,
+                                sdf_params: [rw * 0.5, rh * 0.5, corner_radius.max(0.0), 1.0],
                             });
                         }
                     }
@@ -481,9 +582,19 @@ impl GpuEngine {
                         normalized_coords,
                         x,
                         y,
+                        x_axis,
+                        y_axis,
                         color,
                     } => {
-                        let (base_x, sp_bin, sp_x) = subpixel_bin(x, font_size);
+                        let is_axis_aligned = (x_axis[0] - 1.0).abs() <= 1e-4
+                            && x_axis[1].abs() <= 1e-4
+                            && y_axis[0].abs() <= 1e-4
+                            && (y_axis[1] - 1.0).abs() <= 1e-4;
+                        let (base_x, sp_bin, sp_x) = if is_axis_aligned {
+                            subpixel_bin(x, font_size)
+                        } else {
+                            (x, 0, 0.0)
+                        };
                         let entry = match atlas.try_get_or_upload(
                             &self.queue,
                             font_bytes,
@@ -496,16 +607,22 @@ impl GpuEngine {
                         ) {
                             AtlasLookup::Hit(e) => e,
                             AtlasLookup::NeedsFlush => {
+                                if let Some(enc) = batched_enc.take() {
+                                    self.queue.submit(Some(enc.finish()));
+                                }
                                 flush_glyph_batch(
                                     &self.device,
                                     &self.queue,
                                     &self.pipelines.glyph_atlas.1,
-                                    accum_view,
+                                    target_view,
                                     atlas,
                                     w,
                                     h,
+                                    !direct_opaque && !flushed_any,
                                     &insts,
+                                    None,
                                 );
+                                flushed_any = true;
                                 insts.clear();
                                 atlas.reset(&self.queue);
                                 match atlas.try_get_or_upload(
@@ -531,14 +648,24 @@ impl GpuEngine {
                         } else {
                             1.0
                         };
-                        let x0 = base_x + e.offset_x as f32 * scale;
-                        let y0 = y.round() + e.offset_y as f32 * scale;
+                        let ox_local = e.offset_x as f32 * scale;
+                        let oy_local = e.offset_y as f32 * scale;
                         let rw = e.width as f32 * scale;
                         let rh = e.height as f32 * scale;
+                        let (ox, oy) = if is_axis_aligned {
+                            (base_x + ox_local, y.round() + oy_local)
+                        } else {
+                            (
+                                x + ox_local * x_axis[0] + oy_local * y_axis[0],
+                                y + ox_local * x_axis[1] + oy_local * y_axis[1],
+                            )
+                        };
                         insts.push(GlyphInstance {
-                            dst_rect: [x0, y0, x0 + rw, y0 + rh],
+                            origin_size: [ox, oy, rw, rh],
+                            x_y_axis: [x_axis[0], x_axis[1], y_axis[0], y_axis[1]],
                             uv_rect: [e.u0, e.v0, e.u1, e.v1],
                             color,
+                            sdf_params: [0.0, 0.0, 0.0, 0.0],
                         });
                     }
                 }
@@ -549,13 +676,69 @@ impl GpuEngine {
                     &self.device,
                     &self.queue,
                     &self.pipelines.glyph_atlas.1,
-                    accum_view,
+                    target_view,
                     atlas,
                     w,
                     h,
+                    !direct_opaque && !flushed_any,
                     &insts,
+                    batched_enc.as_mut(),
                 );
+                flushed_any = true;
             }
+        }
+        if let Some(enc) = batched_enc {
+            pool.pending_encoder = Some(enc);
+            pool.pending_dirty_slots |= DIRTY_GLYPH_ATLAS;
+        }
+
+        if !direct_opaque && flushed_any {
+            let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+            let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
+            self.queue
+                .write_buffer(&pool.param_buf, comp_off, bytemuck::cast_slice(&params));
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_glyph_atlas_tex_comp_bg"),
+                layout: &self.pipelines.tex_composite.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&pool.next_accum().view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&pool.current_accum().view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&pool.pixel_tex.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &pool.param_buf,
+                            offset: comp_off,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                ],
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rona_glyph_atlas_tex_comp_enc"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_glyph_atlas_tex_comp_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.tex_composite.1);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            pool.flip_accum();
+            self.queue.submit(Some(encoder.finish()));
         }
         Ok(())
     }
@@ -612,5 +795,11 @@ mod tests {
         assert_eq!(hash_coords(&[]), 0);
         assert_ne!(hash_coords(&[0]), hash_coords(&[4096]));
         assert_ne!(hash_coords(&[4096]), hash_coords(&[-4096]));
+    }
+
+    #[test]
+    fn glyph_instance_is_80_bytes_and_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<GlyphInstance>(), 80);
+        assert_eq!(std::mem::size_of::<GlyphInstance>() % 16, 0);
     }
 }

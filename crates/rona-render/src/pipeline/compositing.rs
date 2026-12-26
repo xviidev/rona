@@ -1,6 +1,6 @@
 use super::planner::item_needs_gpu_mask;
 pub(crate) use super::masking::composite_gpu_masked_item;
-pub(crate) use super::text_roi::{try_composite_shape_roi, try_composite_text_roi};
+pub(crate) use super::text_roi::{try_composite_composition_cached, try_composite_shape_roi, try_composite_text_roi};
 pub(crate) use super::video_quad::{try_composite_gpu_image_quad, try_composite_gpu_video_quad};
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider};
@@ -898,16 +898,23 @@ pub(crate) fn draw_item_into_scene<'f>(
                 if clip_img {
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                 }
-                // GPU-side Affine scaling & MediaFit positioning (0 CPU resize, 100% static Blob cache hit)
+                // Pick pre-filtered mip level matching rendered pixel size (eliminates Nyquist aliasing in Vello)
+                let tc = tr.as_coeffs();
+                let tr_sx = tc[0].hypot(tc[1]);
+                let tr_sy = tc[2].hypot(tc[3]);
+                let (mw, mh, mrgba) = img.select_mip(draw_w * tr_sx, draw_h * tr_sy);
                 let img_tr = tr
                     * Affine::translate((-lbw * 0.5 + ox, -lbh * 0.5 + oy))
-                    * Affine::scale_non_uniform(draw_w / sw, draw_h / sh);
+                    * Affine::scale_non_uniform(
+                        draw_w / mw.max(1) as f64,
+                        draw_h / mh.max(1) as f64,
+                    );
                 draw_static_rgba_into_scene(
                     scene,
                     cache,
-                    Arc::clone(&img.rgba),
-                    img.width,
-                    img.height,
+                    mrgba,
+                    mw,
+                    mh,
                     img_tr,
                     1.0,
                 );

@@ -313,16 +313,20 @@ pub(crate) fn try_composite_gpu_image_quad(
         crop: eff_crop,
         radii: eff_radii,
     };
-    let tex_cache_key = (std::sync::Arc::as_ptr(&img.rgba) as u64)
-        ^ ((img.width as u64) << 32)
-        ^ ((img.height as u64) << 16);
+    let tc = tr.as_coeffs();
+    let tr_sx = tc[0].hypot(tc[1]);
+    let tr_sy = tc[2].hypot(tc[3]);
+    let (mw, mh, mrgba) = img.select_mip(eff_bw as f64 * tr_sx, eff_bh as f64 * tr_sy);
+    let tex_cache_key = (std::sync::Arc::as_ptr(&mrgba) as u64)
+        ^ ((mw as u64) << 32)
+        ^ ((mh as u64) << 16);
 
     gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
     engine.gpu_accum_composite_cached_rgba_quad(
         tex_cache_key,
-        &img.rgba,
-        img.width,
-        img.height,
+        &mrgba,
+        mw,
+        mh,
         out_w,
         out_h,
         quad,

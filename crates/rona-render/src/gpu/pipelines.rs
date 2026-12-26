@@ -9,6 +9,7 @@ pub(crate) const COMPOSITE_WGSL: &str = include_str!("shaders/composite.wgsl");
 pub(crate) const MASK_WGSL: &str = include_str!("shaders/mask.wgsl");
 pub(crate) const YUV_CONVERT_WGSL: &str = include_str!("shaders/yuv_convert.wgsl");
 pub(crate) const HW_BLEND_WGSL: &str = include_str!("shaders/hw_blend.wgsl");
+pub(crate) const HW_QUAD_BLEND_WGSL: &str = include_str!("shaders/hw_quad_blend.wgsl");
 pub(crate) const VIDEO_QUAD_WGSL: &str = include_str!("shaders/video_quad.wgsl");
 pub(crate) const GLYPH_ATLAS_WGSL: &str = include_str!("shaders/glyph_atlas.wgsl");
 
@@ -92,6 +93,7 @@ pub(crate) struct BuiltinPipelines {
     pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_overlay_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) hw_blend: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
+    pub(crate) hw_quad_blend: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     pub(crate) glyph_atlas: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     pub(crate) linear_sampler: wgpu::Sampler,
     pub(crate) nearest_sampler: wgpu::Sampler,
@@ -132,6 +134,7 @@ impl BuiltinPipelines {
             nv12_to_rgba: build_nv12_to_rgba(device, &yuv_mod),
             nv12_overlay_nv12: build_nv12_overlay_pipe(device, &yuv_mod),
             hw_blend: build_hw_blend(device),
+            hw_quad_blend: build_hw_quad_blend(device),
             glyph_atlas: build_glyph_atlas(device),
             linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("rona_linear_sampler"),
@@ -566,6 +569,78 @@ fn build_hw_blend(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Render
     (bgl, pipeline)
 }
 
+
+fn build_hw_quad_blend(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_hw_quad_blend_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(HW_QUAD_BLEND_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("rona_hw_quad_blend_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("rona_hw_quad_blend_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rona_hw_quad_blend_pipe"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_quad"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_quad"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (bgl, pipeline)
+}
 
 fn build_glyph_atlas(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

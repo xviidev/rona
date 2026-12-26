@@ -104,7 +104,9 @@ pub struct FfmpegDecodeStream {
     pending_frame: Option<DecodedVideoFrame>,
     last_frame: Option<DecodedVideoFrame>,
     decoded_buf: VideoFrame,
+    sw_buf: VideoFrame,
     scaled_buf: VideoFrame,
+    hw_device_ctx: *mut ffmpeg::ffi::AVBufferRef,
 }
 
 impl FfmpegDecodeStream {
@@ -131,18 +133,8 @@ impl FfmpegDecodeStream {
             1.0 / 30.0
         };
 
-        let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|e| MediaError::DecodeFailed(format!("Parameter video invalid: {e}")))?;
-
-        dec_ctx.set_threading(ffmpeg::threading::Config {
-            kind: ffmpeg::threading::Type::Frame,
-            count: decode_threads,
-        });
-
-        let decoder = dec_ctx
-            .decoder()
-            .video()
-            .map_err(|e| MediaError::DecodeFailed(format!("Gagal membuka dekoder video: {e}")))?;
+        let params = stream.parameters();
+        let (decoder, hw_device_ctx) = open_video_decoder_with_hw_fallback(&params, decode_threads)?;
 
         let start = req.start_time_secs.max(0.0);
         if start > 0.05 {
@@ -170,7 +162,9 @@ impl FfmpegDecodeStream {
             pending_frame: None,
             last_frame: None,
             decoded_buf: VideoFrame::empty(),
+            sw_buf: VideoFrame::empty(),
             scaled_buf: VideoFrame::empty(),
+            hw_device_ctx,
         })
     }
 
@@ -211,29 +205,65 @@ impl FfmpegDecodeStream {
     }
 
     fn convert_current_frame(&mut self) -> Option<DecodedVideoFrame> {
-        let src_w = self.decoded_buf.width();
-        let src_h = self.decoded_buf.height();
+        let is_hw_frame = unsafe { !(*self.decoded_buf.as_ptr()).hw_frames_ctx.is_null() };
+        if is_hw_frame {
+            unsafe {
+                ffmpeg::ffi::av_frame_unref(self.sw_buf.as_mut_ptr());
+                if ffmpeg::ffi::av_hwframe_transfer_data(
+                    self.sw_buf.as_mut_ptr(),
+                    self.decoded_buf.as_ptr(),
+                    0,
+                ) < 0
+                {
+                    return None;
+                }
+                let _ = ffmpeg::ffi::av_frame_copy_props(
+                    self.sw_buf.as_mut_ptr(),
+                    self.decoded_buf.as_ptr(),
+                );
+            }
+        }
+        let active_frame = if is_hw_frame {
+            &self.sw_buf
+        } else {
+            &self.decoded_buf
+        };
+
+        let src_w = active_frame.width();
+        let src_h = active_frame.height();
         if src_w == 0 || src_h == 0 {
             return None;
         }
-        let src_fmt = self.decoded_buf.format();
-        let raw_ts = self
-            .decoded_buf
+        let src_fmt = active_frame.format();
+        let raw_ts = active_frame
             .timestamp()
-            .or_else(|| self.decoded_buf.pts())
+            .or_else(|| active_frame.pts())
             .unwrap_or(0);
         let pts_secs = (raw_ts as f64 * self.time_base).max(0.0);
+        let tv_range = src_fmt != Pixel::YUVJ420P
+            && active_frame.color_range() != ffmpeg::color::Range::JPEG;
 
         let use_nv12 = self.prefer_nv12 && self.fit == MediaFit::Fill;
         if use_nv12 {
             let dst_w = (self.target_w & !1).max(2);
             let dst_h = (self.target_h & !1).max(2);
             let nv12 = if src_fmt == Pixel::NV12 && src_w == dst_w && src_h == dst_h {
-                pack_nv12(&self.decoded_buf, dst_w, dst_h)
+                pack_nv12(active_frame, dst_w, dst_h)
+            } else if matches!(src_fmt, Pixel::YUV420P | Pixel::YUVJ420P)
+                && src_w == dst_w
+                && src_h == dst_h
+            {
+                // Zero-swscale bit-exact YUV420P -> NV12 interleave fast path
+                pack_yuv420p_to_nv12(active_frame, dst_w, dst_h)
             } else {
                 self.ensure_scaler(src_fmt, src_w, src_h, dst_w, dst_h, Pixel::NV12)?;
                 let scaler = self.scaler.as_mut()?;
-                scaler.run(&self.decoded_buf, &mut self.scaled_buf).ok()?;
+                let src_ref = if is_hw_frame {
+                    &self.sw_buf
+                } else {
+                    &self.decoded_buf
+                };
+                scaler.run(src_ref, &mut self.scaled_buf).ok()?;
                 pack_nv12(&self.scaled_buf, dst_w, dst_h)
             };
             return Some(DecodedVideoFrame {
@@ -243,7 +273,7 @@ impl FfmpegDecodeStream {
                 pts_secs,
                 format: VideoPixelFormat::Nv12 {
                     bt709: dst_w >= 1280 || dst_h >= 720,
-                    tv_range: true,
+                    tv_range,
                 },
             });
         }
@@ -251,7 +281,12 @@ impl FfmpegDecodeStream {
         let (scaled_w, scaled_h) = compute_scaled_dims(src_w, src_h, self.target_w, self.target_h, self.fit);
         self.ensure_scaler(src_fmt, src_w, src_h, scaled_w, scaled_h, Pixel::RGBA)?;
         let scaler = self.scaler.as_mut()?;
-        scaler.run(&self.decoded_buf, &mut self.scaled_buf).ok()?;
+        let src_ref = if is_hw_frame {
+            &self.sw_buf
+        } else {
+            &self.decoded_buf
+        };
+        scaler.run(src_ref, &mut self.scaled_buf).ok()?;
 
         let rgba = compose_rgba_with_fit(
             &self.scaled_buf,
@@ -289,8 +324,81 @@ impl FfmpegDecodeStream {
     }
 }
 
+impl Drop for FfmpegDecodeStream {
+    fn drop(&mut self) {
+        if !self.hw_device_ctx.is_null() {
+            unsafe {
+                ffmpeg::ffi::av_buffer_unref(&mut self.hw_device_ctx);
+            }
+        }
+    }
+}
+
 // SAFETY: FfmpegDecodeStream owns its FFmpeg contexts exclusively and is only accessed via `&mut self`.
 unsafe impl Send for FfmpegDecodeStream {}
+
+fn open_video_decoder_with_hw_fallback(
+    params: &ffmpeg::codec::Parameters,
+    decode_threads: usize,
+) -> Result<(ffmpeg::decoder::Video, *mut ffmpeg::ffi::AVBufferRef), MediaError> {
+    let allow_hw = std::env::var("RONA_HW_DECODE").ok().as_deref() != Some("0");
+    if allow_hw {
+        #[cfg(target_os = "windows")]
+        let hw_candidates: &[ffmpeg::ffi::AVHWDeviceType] = &[
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DXVA2,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+        ];
+        #[cfg(target_os = "macos")]
+        let hw_candidates: &[ffmpeg::ffi::AVHWDeviceType] = &[
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        ];
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let hw_candidates: &[ffmpeg::ffi::AVHWDeviceType] = &[
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+        ];
+
+        for &hw_type in hw_candidates {
+            let mut hw_ctx: *mut ffmpeg::ffi::AVBufferRef = std::ptr::null_mut();
+            let rc = unsafe {
+                ffmpeg::ffi::av_hwdevice_ctx_create(
+                    &mut hw_ctx,
+                    hw_type,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 || hw_ctx.is_null() {
+                continue;
+            }
+            if let Ok(mut dec_ctx) = ffmpeg::codec::context::Context::from_parameters(params.clone()) {
+                unsafe {
+                    (*dec_ctx.as_mut_ptr()).hw_device_ctx = ffmpeg::ffi::av_buffer_ref(hw_ctx);
+                }
+                if let Ok(decoder) = dec_ctx.decoder().video() {
+                    return Ok((decoder, hw_ctx));
+                }
+            }
+            unsafe {
+                ffmpeg::ffi::av_buffer_unref(&mut hw_ctx);
+            }
+        }
+    }
+
+    let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(params.clone())
+        .map_err(|e| MediaError::DecodeFailed(format!("Parameter video invalid: {e}")))?;
+    dec_ctx.set_threading(ffmpeg::threading::Config {
+        kind: ffmpeg::threading::Type::Frame,
+        count: decode_threads,
+    });
+    let decoder = dec_ctx
+        .decoder()
+        .video()
+        .map_err(|e| MediaError::DecodeFailed(format!("Gagal membuka dekoder video: {e}")))?;
+    Ok((decoder, std::ptr::null_mut()))
+}
 
 impl VideoDecodeStream for FfmpegDecodeStream {
     fn next_frame(&mut self) -> Option<DecodedVideoFrame> {
@@ -448,6 +556,45 @@ fn pack_nv12(frame: &VideoFrame, w: u32, h: u32) -> Vec<u8> {
         let d_off = uv_base + row * w;
         if s_off + w <= uv_data.len() {
             out[d_off..d_off + w].copy_from_slice(&uv_data[s_off..s_off + w]);
+        }
+    }
+    out
+}
+
+fn pack_yuv420p_to_nv12(frame: &VideoFrame, w: u32, h: u32) -> Vec<u8> {
+    let w = w as usize;
+    let h = h as usize;
+    let mut out = vec![0u8; w * h * 3 / 2];
+
+    let y_stride = frame.stride(0);
+    let y_data = frame.data(0);
+    for row in 0..h {
+        let s_off = row * y_stride;
+        let d_off = row * w;
+        if s_off + w <= y_data.len() {
+            out[d_off..d_off + w].copy_from_slice(&y_data[s_off..s_off + w]);
+        }
+    }
+
+    let u_stride = frame.stride(1);
+    let u_data = frame.data(1);
+    let v_stride = frame.stride(2);
+    let v_data = frame.data(2);
+    let half_w = w / 2;
+    let half_h = h / 2;
+    let uv_base = w * h;
+    for row in 0..half_h {
+        let u_off = row * u_stride;
+        let v_off = row * v_stride;
+        let d_off = uv_base + row * w;
+        if u_off + half_w <= u_data.len() && v_off + half_w <= v_data.len() {
+            let u_row = &u_data[u_off..u_off + half_w];
+            let v_row = &v_data[v_off..v_off + half_w];
+            let dst_row = &mut out[d_off..d_off + w];
+            for x in 0..half_w {
+                dst_row[x * 2] = u_row[x];
+                dst_row[x * 2 + 1] = v_row[x];
+            }
         }
     }
     out

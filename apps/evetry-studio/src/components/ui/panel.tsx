@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type PointerEvent,
   type ReactNode,
 } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -22,6 +23,9 @@ import { cn } from "@/lib/utils";
  */
 export interface PanelProps {
   side?: "left" | "right";
+  presentation?: "side" | "sheet";
+  defaultDetent?: "half" | "full";
+  sheetBottomOffset?: string;
   title: string;
   width?: number;
   onClose?: () => void;
@@ -33,6 +37,9 @@ export interface PanelProps {
 
 export function Panel({
   side = "left",
+  presentation = "side",
+  defaultDetent = "half",
+  sheetBottomOffset = "calc(56px + env(safe-area-inset-bottom, 0px))",
   title,
   width,
   onClose,
@@ -42,6 +49,106 @@ export function Panel({
   children,
 }: PanelProps) {
   const resolvedWidth = width ?? (side === "left" ? 310 : 300);
+  const [detent, setDetent] = useState<"half" | "full">(defaultDetent);
+  const dragStartYRef = useRef<number | null>(null);
+  const draggedRef = useRef(false);
+
+  useEffect(() => {
+    setDetent(defaultDetent);
+  }, [defaultDetent]);
+
+  if (presentation === "sheet") {
+    const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+      dragStartYRef.current = e.clientY;
+      draggedRef.current = false;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    };
+
+    const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+      if (dragStartYRef.current === null) return;
+      const dy = e.clientY - dragStartYRef.current;
+      if (Math.abs(dy) > 10) {
+        draggedRef.current = true;
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+      if (dragStartYRef.current === null) return;
+      const dy = e.clientY - dragStartYRef.current;
+      dragStartYRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+
+      if (!draggedRef.current) {
+        setDetent((prev) => (prev === "half" ? "full" : "half"));
+        return;
+      }
+
+      if (dy < -36) {
+        setDetent("full");
+      } else if (dy > 56) {
+        if (detent === "full") {
+          setDetent("half");
+        } else {
+          onClose?.();
+        }
+      } else if (dy > 32 && detent === "full") {
+        setDetent("half");
+      }
+    };
+
+    return (
+      <aside
+        style={{
+          bottom: sheetBottomOffset,
+          height: detent === "full" ? "calc(82dvh - 56px)" : "46dvh",
+          maxHeight: "calc(100dvh - 104px)",
+        }}
+        className={cn(
+          "fixed inset-x-0 z-40 flex flex-col overflow-hidden rounded-t-2xl border-t border-[#26262e] bg-[#121215]/98 text-[#fafafa] shadow-[0_-12px_36px_rgba(0,0,0,0.65)] backdrop-blur-xl transition-[height] duration-200 ease-out select-none",
+          className
+        )}
+      >
+        {/* Drag / Tap Handle to switch Half <-> Full detent or swipe down to dismiss */}
+        <div
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={() => {
+            dragStartYRef.current = null;
+          }}
+          title={detent === "full" ? "Collapse sheet" : "Expand sheet"}
+          className="flex h-5 shrink-0 cursor-ns-resize touch-none items-center justify-center"
+        >
+          <span className="h-1 w-9 rounded-full bg-[#3a3a44]" />
+        </div>
+
+        {/* Compact Sheet Header */}
+        <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#1f1f25] pl-4 pr-2.5">
+          <span className="truncate text-[14px] font-medium leading-none text-[#fafafa]">
+            {title}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            {headerRight}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                title={closeTitle}
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[#8a8a93] transition-colors duration-100 hover:bg-[#1e1e24] hover:text-white"
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={15} strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Sheet Body */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+      </aside>
+    );
+  }
 
   return (
     <aside
@@ -301,7 +408,7 @@ export function PanelTabs({
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     const scroller = scrollerRef.current;
     if (!scroller || e.button !== 0) return;
     if (scroller.scrollWidth - scroller.clientWidth <= 1) return;
@@ -314,7 +421,7 @@ export function PanelTabs({
     wasDraggedRef.current = false;
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const scroller = scrollerRef.current;
     const d = dragStateRef.current;
     if (!scroller || !d.active) return;

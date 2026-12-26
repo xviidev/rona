@@ -123,12 +123,133 @@ impl<V: Clone> LruCache<V> {
     }
 }
 
-/// Decoded static RGBA8 image cached once per asset; scaling & `MediaFit` run 100% on GPU via `Affine`.
+/// Pre-filtered half-resolution mip level for alias-free downscaling across both Vello and GPU quads.
+#[derive(Clone)]
+pub(crate) struct RgbaMipLevel {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Arc<Vec<u8>>,
+}
+
+/// Converts straight RGBA8 into premultiplied RGBA8 for halo-free Lanczos3 filtering.
+fn straight_to_premul_rgba(src: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len()];
+    for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = src_px[3] as u32;
+        if a == 255 {
+            dst_px.copy_from_slice(src_px);
+        } else if a > 0 {
+            dst_px[0] = ((src_px[0] as u32 * a + 127) / 255) as u8;
+            dst_px[1] = ((src_px[1] as u32 * a + 127) / 255) as u8;
+            dst_px[2] = ((src_px[2] as u32 * a + 127) / 255) as u8;
+            dst_px[3] = a as u8;
+        }
+    }
+    out
+}
+
+/// Converts premultiplied RGBA8 back into straight RGBA8 in place.
+fn premul_to_straight_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            let half = a / 2;
+            px[0] = (((px[0] as u32) * 255 + half) / a).min(255) as u8;
+            px[1] = (((px[1] as u32) * 255 + half) / a).min(255) as u8;
+            px[2] = (((px[2] as u32) * 255 + half) / a).min(255) as u8;
+        } else if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        }
+    }
+}
+
+/// Decoded static RGBA8 image cached once per asset with dense sqrt(2) Lanczos3 mip pyramid
+/// so extreme downscales (e.g. 2000px logo -> 140px) preserve crisp 1px thin lines & smooth edges
+/// on both Vello (`ImageBrush`) and GPU quad (`video_quad.wgsl`) paths.
 #[derive(Clone)]
 pub(crate) struct CachedRgbaImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Arc<Vec<u8>>,
+    pub(crate) mips: Arc<Vec<RgbaMipLevel>>,
+}
+
+impl CachedRgbaImage {
+    pub(crate) fn from_rgba(width: u32, height: u32, raw: Vec<u8>) -> (Self, usize) {
+        let mut total_bytes = raw.len();
+        let mut mips = Vec::new();
+        if width >= 48 && height >= 48 {
+            let premul_base = straight_to_premul_rgba(&raw);
+            if let Some(base_img) = image::RgbaImage::from_raw(width, height, premul_base) {
+                const SQRT2_INV: f64 = std::f64::consts::FRAC_1_SQRT_2;
+                let mut scale = SQRT2_INV;
+                let mut prev_w = width;
+                let mut prev_h = height;
+                for _ in 0..10 {
+                    let nw = ((width as f64) * scale).round() as u32;
+                    let nh = ((height as f64) * scale).round() as u32;
+                    if nw < 32 || nh < 32 {
+                        break;
+                    }
+                    if nw < prev_w && nh < prev_h {
+                        let resized = image::imageops::resize(
+                            &base_img,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Lanczos3,
+                        );
+                        let mut level_raw = resized.into_raw();
+                        premul_to_straight_rgba_in_place(&mut level_raw);
+                        total_bytes += level_raw.len();
+                        mips.push(RgbaMipLevel {
+                            width: nw,
+                            height: nh,
+                            rgba: Arc::new(level_raw),
+                        });
+                        prev_w = nw;
+                        prev_h = nh;
+                    }
+                    scale *= SQRT2_INV;
+                }
+            }
+        }
+        let base = Arc::new(raw);
+        (
+            Self {
+                width,
+                height,
+                rgba: base,
+                mips: Arc::new(mips),
+            },
+            total_bytes,
+        )
+    }
+
+    /// Selects the smallest pre-filtered Lanczos3 mip level that still covers at least `1.0x`
+    /// the rendered pixel size `(target_w, target_h)`, keeping GPU bilinear downscale
+    /// strictly inside `[1.0x .. 1.41x]` (crisp thin lines, zero Nyquist aliasing).
+    pub(crate) fn select_mip(&self, target_w: f64, target_h: f64) -> (u32, u32, Arc<Vec<u8>>) {
+        if !target_w.is_finite() || !target_h.is_finite() || target_w <= 0.0 || target_h <= 0.0 {
+            return (self.width, self.height, Arc::clone(&self.rgba));
+        }
+        let min_w = target_w;
+        let min_h = target_h;
+        let mut best_w = self.width;
+        let mut best_h = self.height;
+        let mut best_rgba = &self.rgba;
+        for mip in self.mips.iter() {
+            if (mip.width as f64) >= min_w && (mip.height as f64) >= min_h {
+                best_w = mip.width;
+                best_h = mip.height;
+                best_rgba = &mip.rgba;
+            } else {
+                break;
+            }
+        }
+        (best_w, best_h, Arc::clone(best_rgba))
+    }
 }
 
 /// Per-session cache for static assets (decoded RGBA8 images, static RGBA blobs, font blobs,
@@ -245,12 +366,7 @@ impl VectorCache {
         let width = rgba_img.width();
         let height = rgba_img.height();
         let raw = rgba_img.into_raw();
-        let bytes = raw.len();
-        let cached = CachedRgbaImage {
-            width,
-            height,
-            rgba: Arc::new(raw),
-        };
+        let (cached, bytes) = CachedRgbaImage::from_rgba(width, height, raw);
         self.disk_images
             .insert(key, bytes, (now, file_len, mtime, cached.clone()));
         Some(cached)
@@ -282,12 +398,7 @@ impl VectorCache {
         let width = rgba_img.width();
         let height = rgba_img.height();
         let raw_rgba = rgba_img.into_raw();
-        let bytes = raw_rgba.len();
-        let cached = CachedRgbaImage {
-            width,
-            height,
-            rgba: Arc::new(raw_rgba),
-        };
+        let (cached, bytes) = CachedRgbaImage::from_rgba(width, height, raw_rgba);
         self.bytes_images.insert(key, bytes, cached.clone());
         Some(cached)
     }

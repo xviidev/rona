@@ -639,7 +639,7 @@ impl VideoStreamPool {
 
         let slot = self.export_streams.get_mut(&key)?;
         if let Some(ref cached) = slot.last_frame {
-            if (t - slot.last_pts).abs() <= 0.008 {
+            if (t - slot.last_pts).abs() <= 0.004 {
                 return Some(cached.clone());
             }
         }
@@ -665,7 +665,7 @@ impl VideoStreamPool {
                     slot.last_pts = pts;
                     slot.last_frame = Some(frame.clone());
                     latest = Some(frame);
-                    if pts + 0.008 >= t {
+                    if pts + 0.004 >= t {
                         break;
                     }
                 }

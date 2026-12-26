@@ -32,6 +32,7 @@ interface ExportPanelProps {
   onClose: () => void;
   onExportVideo: (options: VideoExportOptions) => void;
   onExportImage: (options: ImageExportOptions) => void;
+  isMobile?: boolean;
 }
 
 function resolveResolution(preset: ResolutionPreset, cw: number, ch: number): [number, number] {
@@ -81,6 +82,7 @@ export function ExportPanel({
   onClose,
   onExportVideo,
   onExportImage,
+  isMobile = false,
 }: ExportPanelProps) {
   // Reel (Video) settings
   const [videoFormat, setVideoFormat] = useState<VideoExportFormat>("mp4");
@@ -155,6 +157,9 @@ export function ExportPanel({
   return (
     <Panel
       side="right"
+      presentation={isMobile ? "sheet" : "side"}
+      defaultDetent="full"
+      className={isMobile ? "z-50" : undefined}
       title="Ekspor"
       width={300}
       onClose={onClose}

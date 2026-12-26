@@ -31,6 +31,7 @@ import { AiCopilotDrawer } from "@/features/ai/AiCopilotDrawer";
 import { TimelineDock } from "@/components/TimelineDock";
 import { Button } from "@/components/ui/button";
 import { ViewportStage } from "@/components/ViewportStage";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import { isEditableEvent } from "@/lib/editable-target";
 import {
   REEL_TRACK_AUDIO,
@@ -1049,8 +1050,16 @@ export default function App() {
     void handleInput({ type: "fit_scene", padding_px: 32 });
   };
 
+  const isMobile = useIsMobile();
+  const hasSelection = (state?.selected?.length ?? 0) > 0 || Boolean(transitionBoundary);
+  const handleBackToLeftDock = () => {
+    setTransitionBoundary(null);
+    setCurveMode(false);
+    void handleInput({ type: "select_nodes", ids: [] });
+  };
+
   return (
-    <div className={`flex h-screen w-screen flex-col overflow-hidden text-zinc-100 ${nativeGpu && mode !== "launcher" ? "bg-transparent" : "bg-[#0e0e11]"}`}>
+    <div className={`flex h-[100dvh] w-screen flex-col overflow-hidden text-zinc-100 ${nativeGpu && mode !== "launcher" ? "bg-transparent" : "bg-[#0e0e11]"}`}>
       {/* Minimal Topbar ala egui + shadcn/ui */}
       <header className="no-scrollbar flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[#1f1f25]/90 bg-[#0e0e11] px-3">
         <div className="flex shrink-0 items-center gap-1.5">
@@ -1088,37 +1097,39 @@ export default function App() {
               >
                 <HugeiconsIcon icon={RedoIcon} size={14} strokeWidth={1.8} />
               </Button>
-              <div className="mx-1 h-4 w-px bg-zinc-800" />
-              <Button
-                size="icon"
-                variant="ghost"
-                title="Buka .rona (Ctrl+O)"
-                onClick={() => {
-                  void (async () => {
-                    const p = await ronaBridge.pickOpenProject();
-                    if (p) {
-                      await runAction(`Opened: ${p}`, () => ronaBridge.openProject(p));
-                      setMode("forma");
-                    }
-                  })();
-                }}
-              >
-                <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                title="Simpan .rona (Ctrl+S)"
-                onClick={() => {
-                  void (async () => {
-                    const p =
-                      state?.project_path ?? (await ronaBridge.pickSaveProject("project.rona"));
-                    if (p) await runAction(`Saved: ${p}`, () => ronaBridge.saveProject(p));
-                  })();
-                }}
-              >
-                <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={1.8} />
-              </Button>
+              <div className="hidden items-center gap-1.5 md:flex">
+                <div className="mx-1 h-4 w-px bg-zinc-800" />
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="Buka .rona (Ctrl+O)"
+                  onClick={() => {
+                    void (async () => {
+                      const p = await ronaBridge.pickOpenProject();
+                      if (p) {
+                        await runAction(`Opened: ${p}`, () => ronaBridge.openProject(p));
+                        setMode("forma");
+                      }
+                    })();
+                  }}
+                >
+                  <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
+                </Button>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="Simpan .rona (Ctrl+S)"
+                  onClick={() => {
+                    void (async () => {
+                      const p =
+                        state?.project_path ?? (await ronaBridge.pickSaveProject("project.rona"));
+                      if (p) await runAction(`Saved: ${p}`, () => ronaBridge.saveProject(p));
+                    })();
+                  }}
+                >
+                  <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={1.8} />
+                </Button>
+              </div>
             </>
           )}
         </div>
@@ -1174,10 +1185,13 @@ export default function App() {
           }}
         />
       ) : (
-        /* Unified 3-Column Full-Height Shell (persis layout Reel & Forma egui) */
-        <main className={`flex min-h-0 flex-1 overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
-          {/* Kolom Kiri (Full Height) */}
-          <LeftSidebar
+        /* Responsive Shell: 3-Column on Desktop, Vertical Stack + Single Contextual Bottom Dock on Mobile */
+        <main className={`flex min-h-0 flex-1 overflow-hidden ${isMobile ? "flex-col" : "flex-row"} ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
+          {(() => {
+            const leftSidebarNode = (
+              <LeftSidebar
+            isMobile={isMobile}
+            hideMobileRail={hasSelection}
             mode={mode}
             state={state}
             onSelect={(ids) => {
@@ -1265,10 +1279,8 @@ export default function App() {
               void runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
             }}
           />
-
-          {/* Area Kanan: [Viewport + Panel Kanan (berhenti di atas Dock)] + Bottom Dock penuh di bawah */}
-          <div className={`flex min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
-            <div className="flex min-h-0 flex-1 overflow-hidden">
+            );
+            const viewportNode = (
               <div className="relative flex min-w-0 flex-1 overflow-hidden">
               <ViewportStage
                 state={state}
@@ -1290,7 +1302,7 @@ export default function App() {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: 8, scale: 0.96 }}
                     transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                    className="pointer-events-auto absolute bottom-3.5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-white/[0.09] bg-[#0c0d11]/90 px-3 py-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.6),0_1px_0_rgba(255,255,255,0.06)_inset] backdrop-blur-xl"
+                    className={`pointer-events-auto absolute left-1/2 z-30 flex -translate-x-1/2 items-center rounded-2xl border border-white/[0.09] bg-[#0c0d11]/90 shadow-[0_14px_36px_rgba(0,0,0,0.6),0_1px_0_rgba(255,255,255,0.06)_inset] backdrop-blur-xl ${isMobile ? "bottom-2 gap-1.5 px-2.5 py-1" : "bottom-3.5 gap-2.5 px-3 py-1.5"}`}
                   >
                     <div className="flex items-center gap-2 pl-0.5">
                       <span
@@ -1370,9 +1382,10 @@ export default function App() {
                       </motion.button>
                     </div>
 
-                    <div className="h-4 w-px bg-white/[0.08]" />
-
-                    <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-white/[0.03] p-0.5">
+                    {!isMobile && (
+                      <>
+                        <div className="h-4 w-px bg-white/[0.08]" />
+                        <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-white/[0.03] p-0.5">
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.88 }}
@@ -1400,15 +1413,17 @@ export default function App() {
                       >
                         +
                       </motion.button>
-                    </div>
+                        </div>
+                      </>
+                    )}
                   </motion.div>
                 )}
               </AnimatePresence>
               </div>
-
-              {/* Panel Kanan kontekstual + Detached AI Copilot */}
-              {exportPanelOpen ? (
-                <ExportPanel
+            );
+            const exportPanelNode = (
+              <ExportPanel
+                  isMobile={isMobile}
                   mode={mode}
                   state={state}
                   exporting={exporting}
@@ -1418,8 +1433,12 @@ export default function App() {
                   onExportVideo={(opts) => void handleExportVideo(opts)}
                   onExportImage={(opts) => void handleExportImage(opts)}
                 />
-              ) : (
-                <InspectorPanel
+            );
+            const inspectorPanelNode = (
+              <InspectorPanel
+                  isMobile={isMobile}
+                  showMobileRail={hasSelection}
+                  onBackToLeftDock={handleBackToLeftDock}
                   mode={mode}
                   state={state}
                   curveMode={curveMode}
@@ -1501,13 +1520,11 @@ export default function App() {
                     )
                   }
                 />
-              )}
-
-            </div>
-
-            {/* Bottom Dock penuh di bawah Viewport + Panel Kanan */}
-            {mode === "reel" ? (
+            );
+            const bottomTimelineNode =
+              mode === "reel" ? (
               <TimelineDock
+                isMobile={isMobile}
                 state={state}
                 toolbarSlot={
                   <EditorToolbar
@@ -1616,7 +1633,7 @@ export default function App() {
             ) : (
               /* Forma Pages Dock (persis referensi Forma egui) */
               <section className="flex shrink-0 flex-col border-t border-[#1f1f25] bg-[#0e0e11] select-none">
-                <div className="flex h-9 items-center justify-between border-b border-[#1f1f25]/80 px-3">
+                <div className="no-scrollbar flex h-9 items-center justify-between gap-2 overflow-x-auto border-b border-[#1f1f25]/80 px-3">
                   <div className="flex items-center gap-1">
                     <Button
                       size="icon"
@@ -1704,6 +1721,7 @@ export default function App() {
                   </div>
                 </div>
 
+                {!isMobile && (
                 <div className="flex h-[96px] items-center gap-2.5 overflow-x-auto px-3 py-2">
                   <button
                     type="button"
@@ -1729,9 +1747,37 @@ export default function App() {
                     <span className="text-[10px]">Tambah</span>
                   </button>
                 </div>
+                )}
               </section>
-            )}
-          </div>
+            );
+
+            if (isMobile) {
+              return (
+                <div className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
+                  {viewportNode}
+                  {bottomTimelineNode}
+                  <div className="shrink-0">
+                    {leftSidebarNode}
+                    {inspectorPanelNode}
+                    {exportPanelOpen && exportPanelNode}
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <>
+                {leftSidebarNode}
+                <div className={`flex min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
+                  <div className="flex min-h-0 flex-1 overflow-hidden">
+                    {viewportNode}
+                    {exportPanelOpen ? exportPanelNode : inspectorPanelNode}
+                  </div>
+                  {bottomTimelineNode}
+                </div>
+              </>
+            );
+          })()}
 
           {state && (
             <AiCopilotDrawer

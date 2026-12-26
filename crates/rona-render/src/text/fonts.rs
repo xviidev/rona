@@ -477,6 +477,8 @@ pub struct FontRegistry {
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
     shape_cache_order: VecDeque<u64>,
     pub(crate) text_doc_meta_cache: HashMap<u64, (f32, f64, f64)>,
+    pub(crate) text_doc_layout_cache: HashMap<u64, Arc<super::layout::CachedTextDocLayout>>,
+    pub(crate) doc_bounds_cache: HashMap<u64, (f32, f32)>,
     cached_system_families: Option<Vec<String>>,
     registered_font_count: usize,
 }
@@ -566,6 +568,8 @@ impl FontRegistry {
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
             text_doc_meta_cache: HashMap::new(),
+            text_doc_layout_cache: HashMap::new(),
+            doc_bounds_cache: HashMap::new(),
             cached_system_families: None,
             registered_font_count: 1,
         }
@@ -598,6 +602,8 @@ impl FontRegistry {
         self.shape_cache.clear();
         self.shape_cache_order.clear();
         self.text_doc_meta_cache.clear();
+        self.text_doc_layout_cache.clear();
+        self.doc_bounds_cache.clear();
         self.font_blob_cache.clear();
         self.font_blob_cache_order.clear();
     }
@@ -618,6 +624,8 @@ impl FontRegistry {
         self.shape_cache.clear();
         self.shape_cache_order.clear();
         self.text_doc_meta_cache.clear();
+        self.text_doc_layout_cache.clear();
+        self.doc_bounds_cache.clear();
     }
 
     fn build_layout(

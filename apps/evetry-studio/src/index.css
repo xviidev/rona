@@ -51,6 +51,7 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
+  overscroll-behavior: none;
   user-select: none;
   background: var(--background);
   color: var(--foreground);
@@ -94,6 +95,10 @@ body,
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .mono {

@@ -227,6 +227,9 @@ impl GpuEngine {
     pub(crate) fn trim_scratch_buffers(&self) {
         let _op = self.lock_op();
         if let Ok(mut guard) = self.pool.lock() {
+            if let Some(pool) = guard.as_mut() {
+                pool.flush_pending_encoder(&self.queue);
+            }
             *guard = None;
         }
         if let Ok(mut targets) = self.vello_targets.lock() {
@@ -255,6 +258,9 @@ impl GpuEngine {
             None => (true, w, h),
         };
         if needs_alloc {
+            if let Some(pool) = guard.as_mut() {
+                pool.flush_pending_encoder(&self.queue);
+            }
             *guard = Some(GpuSurfacePool::allocate(
                 &self.device,
                 &self.pipelines,

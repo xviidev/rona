@@ -123,7 +123,7 @@ pub(crate) fn draw_text_doc_into_scene(
                     y1: f64,
                 }
                 let mut boxes: Vec<LineBox> = Vec::with_capacity(line_inks.len());
-                for ink in &line_inks {
+                for ink in line_inks {
                     let line = &layout.lines[ink.idx];
                     let lw = line.width.max(1.0);
                     let lx = match doc.align {
@@ -342,7 +342,7 @@ pub(crate) fn draw_text_doc_into_scene(
     }
 
     struct PositionedSeg<'a> {
-        seg: &'a TextDocSegment<'a>,
+        seg: &'a TextDocSegment,
         span_tr: Affine,
         seg_bounds: Rect,
         sw: f64,
@@ -377,11 +377,11 @@ pub(crate) fn draw_text_doc_into_scene(
 
             let base_span_tr = tr
                 * Affine::translate((
-                    cursor_x + seg.span.offset.x as f64,
-                    cursor_y + baseline_off + seg.span.offset.y as f64,
+                    cursor_x + doc.spans[seg.span_idx].offset.x as f64,
+                    cursor_y + baseline_off + doc.spans[seg.span_idx].offset.y as f64,
                 ));
-            let pop_scale = seg.span.scale.max(0.1) as f64;
-            let rot_rad = (seg.span.rotation as f64).to_radians();
+            let pop_scale = doc.spans[seg.span_idx].scale.max(0.1) as f64;
+            let rot_rad = (doc.spans[seg.span_idx].rotation as f64).to_radians();
             let span_tr = if (pop_scale - 1.0).abs() > 0.001 || rot_rad.abs() > 1e-4 {
                 let cx = sw * 0.5;
                 let cy = (ink_top + ink_bot) * 0.5;
@@ -401,7 +401,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 seg_baseline,
                 ink_top,
                 ink_bot,
-                is_active: seg.span.active_progress > 0.001,
+                is_active: doc.spans[seg.span_idx].active_progress > 0.001,
             });
             cursor_x += seg.width;
         }
@@ -420,7 +420,7 @@ pub(crate) fn draw_text_doc_into_scene(
     let mut has_batched_shadows = false;
     if can_gpu_blur_batch {
         for ps in &positioned {
-            let active_sh_slice: &[ResolvedShadow] = match ps.seg.span.drop_shadow.as_ref() {
+            let active_sh_slice: &[ResolvedShadow] = match doc.spans[ps.seg.span_idx].drop_shadow.as_ref() {
                 Some(ash) => std::slice::from_ref(ash),
                 None => item.style.shadows.as_slice(),
             };
@@ -466,8 +466,8 @@ pub(crate) fn draw_text_doc_into_scene(
 
             let mut sh_scene = vello::Scene::new();
             for ps in &positioned {
-                let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
-                let active_sh_slice: &[ResolvedShadow] = match ps.seg.span.drop_shadow.as_ref() {
+                let span_opacity = doc.spans[ps.seg.span_idx].opacity.clamp(0.0, 1.0);
+                let active_sh_slice: &[ResolvedShadow] = match doc.spans[ps.seg.span_idx].drop_shadow.as_ref() {
                     Some(ash) => std::slice::from_ref(ash),
                     None => item.style.shadows.as_slice(),
                 };
@@ -539,7 +539,7 @@ pub(crate) fn draw_text_doc_into_scene(
             let ink_top = ps.ink_top;
             let ink_bot = ps.ink_bot;
 
-            let span_opacity = (seg.span.opacity * item_op).clamp(0.0, 1.0);
+            let span_opacity = (doc.spans[seg.span_idx].opacity * item_op).clamp(0.0, 1.0);
             let pushed_span_layer = span_opacity < 0.999;
             if pushed_span_layer {
                 scene.push_layer(
@@ -551,14 +551,14 @@ pub(crate) fn draw_text_doc_into_scene(
                 );
             }
 
-            if let Some(sp_bg) = seg.span.background.as_ref() {
+            if let Some(sp_bg) = doc.spans[seg.span_idx].background.as_ref() {
                 let pad_x = sp_bg.padding.x.max(0.0) as f64;
                 let pad_y = sp_bg.padding.y.max(0.0) as f64;
                 let pill_r = sp_bg.corner_radius.max(0.0) as f64;
                 let hl_rect = Rect::new(-pad_x, ink_top - pad_y, sw + pad_x, ink_bot + pad_y);
                 let hl_shape = RoundedRect::from_rect(hl_rect, pill_r);
                 draw_paint_fill(scene, &sp_bg.paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
-            } else if let Some(hl_paint) = seg.span.highlight.as_ref() {
+            } else if let Some(hl_paint) = doc.spans[seg.span_idx].highlight.as_ref() {
                 let pad_x = (seg.font_size as f64 * 0.16).clamp(3.0, 10.0);
                 let pad_y = (seg.font_size as f64 * 0.08).clamp(1.5, 6.0);
                 let pill_r = (seg.font_size as f64 * 0.28).clamp(4.0, 14.0);
@@ -567,7 +567,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 draw_paint_fill(scene, hl_paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
             }
 
-            let active_sh_slice: &[ResolvedShadow] = match seg.span.drop_shadow.as_ref() {
+            let active_sh_slice: &[ResolvedShadow] = match doc.spans[seg.span_idx].drop_shadow.as_ref() {
                 Some(ash) => std::slice::from_ref(ash),
                 None => item.style.shadows.as_slice(),
             };
@@ -601,8 +601,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 }
             }
 
-            let eff_stroke = seg
-                .span
+            let eff_stroke = doc.spans[seg.span_idx]
                 .stroke
                 .as_ref()
                 .or(doc.stroke.as_ref())
@@ -627,7 +626,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 cache,
                 &seg.runs,
                 span_tr,
-                &seg.span.fill,
+                &doc.spans[seg.span_idx].fill,
                 seg_bounds,
                 None,
             );
@@ -652,8 +651,8 @@ pub(crate) fn draw_text_doc_into_scene(
                 }
             }
 
-            if seg.span.underline || seg.span.strikethrough {
-                let deco_color = match &seg.span.fill {
+            if doc.spans[seg.span_idx].underline || doc.spans[seg.span_idx].strikethrough {
+                let deco_color = match &doc.spans[seg.span_idx].fill {
                     Paint::Solid(c) => c.to_rgba8()
                         .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
                         .unwrap_or(Color::WHITE),
@@ -667,12 +666,12 @@ pub(crate) fn draw_text_doc_into_scene(
                 };
                 let thick = (seg.font_size as f64 * 0.07).max(1.5);
                 let base_y = ps.seg_baseline;
-                if seg.span.underline {
+                if doc.spans[seg.span_idx].underline {
                     let uy = base_y + (seg.font_size as f64 * 0.12).max(thick * 0.8);
                     let u_rect = Rect::new(0.0, uy, sw, uy + thick);
                     scene.fill(Fill::NonZero, span_tr, deco_color, None, &u_rect);
                 }
-                if seg.span.strikethrough {
+                if doc.spans[seg.span_idx].strikethrough {
                     let sy = base_y - seg.font_size as f64 * 0.30;
                     let s_rect = Rect::new(0.0, sy, sw, sy + thick);
                     scene.fill(Fill::NonZero, span_tr, deco_color, None, &s_rect);
@@ -776,9 +775,36 @@ pub(crate) fn draw_gpu_glyph_runs_paint(
     }
 }
 
-/// Attempts to render a `TextDoc` (including animated karaoke spans) directly via the
-/// 100% GPU-resident `GpuGlyphAtlas` (`R8Unorm` shelf-packed texture + 1 instanced draw call),
-/// bypassing Vello completely when the text is axis-aligned, solid-filled, unstroked, and unshadowed.
+/// Decomposes a rigid 2D similarity affine (`translate * rotate * uniform_scale`) into
+/// `(eff_scale, x_axis_unit, y_axis_unit)`. Rejects skew, non-uniform scale (> 2%), or mirror.
+fn decompose_rigid_affine(tr: Affine) -> Option<(f32, [f32; 2], [f32; 2])> {
+    let c = tr.as_coeffs();
+    let sx = c[0].hypot(c[1]);
+    let sy = c[2].hypot(c[3]);
+    if !sx.is_finite() || !sy.is_finite() || sx <= 1e-3 || sy <= 1e-3 {
+        return None;
+    }
+    if ((sx - sy).abs() / sx.max(sy)) > 0.02 {
+        return None;
+    }
+    // Positive determinant (no mirror) & near-orthogonal axes (no skew)
+    let det = c[0] * c[3] - c[1] * c[2];
+    if det <= 0.0 {
+        return None;
+    }
+    let dot = (c[0] * c[2] + c[1] * c[3]).abs() / (sx * sy);
+    if dot > 0.015 {
+        return None;
+    }
+    let x_axis = [(c[0] / sx) as f32, (c[1] / sx) as f32];
+    let y_axis = [(c[2] / sy) as f32, (c[3] / sy) as f32];
+    Some((((sx + sy) * 0.5) as f32, x_axis, y_axis))
+}
+
+/// Attempts to render a `TextDoc` (including animated karaoke spans, 2D rotation, solid
+/// rounded-rect/pill backgrounds, span highlights, and crisp drop shadows) directly via
+/// the 100% GPU-resident `GpuGlyphAtlas` (`R8Unorm` shelf-packed texture + SDF rounded-rect
+/// instanced draw call), bypassing Vello completely.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_draw_text_doc_glyph_atlas(
     item: &RenderItem,
@@ -790,26 +816,37 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     fonts: &mut FontRegistry,
     engine: &GpuEngine,
 ) -> Result<bool, String> {
-    if out_w < 512
+    if out_w.max(out_h) < 512
         || !item.masks.is_empty()
         || item.style.blend_mode != rona_core::BlendMode::Normal
         || item.style.crop.is_some()
         || !item.style.strokes.is_empty()
-        || !item.style.shadows.is_empty()
-        
         || doc.stroke.is_some()
-        || doc.background.is_some()
+        || doc.path.is_some()
     {
         return Ok(false);
     }
-    let coeffs = tr.as_coeffs();
-    // Require axis-aligned (no rotation/skew) and positive uniform/near-uniform scale
-    if coeffs[1].abs() > 1e-4 || coeffs[2].abs() > 1e-4 || coeffs[0] <= 1e-3 || coeffs[3] <= 1e-3 {
+    // Reject inset or blurred item-level shadows (hard/low-blur drop shadows are drawn on GPU!)
+    if item
+        .style
+        .shadows
+        .iter()
+        .any(|sh| sh.inset || sh.blur > 0.5 || sh.color.to_rgba8().is_none())
+    {
         return Ok(false);
     }
-    if ((coeffs[0] - coeffs[3]).abs() / coeffs[0].max(coeffs[3])) > 0.02 {
-        return Ok(false);
+    // Check document background paint is solid if present
+    if let Some(ref bg) = doc.background {
+        let Paint::Solid(ref c) = bg.paint else {
+            return Ok(false);
+        };
+        if c.to_rgba8().is_none() {
+            return Ok(false);
+        }
     }
+    let Some((doc_scale, doc_x_axis, doc_y_axis)) = decompose_rigid_affine(tr) else {
+        return Ok(false);
+    };
     let Paint::Solid(ref base_col) = doc.fill else {
         return Ok(false);
     };
@@ -817,13 +854,29 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
         return Ok(false);
     };
     for sp in &doc.spans {
-        if sp.stroke.is_some()
-            || sp.drop_shadow.is_some()
-            || sp.background.is_some()
-            || sp.highlight.is_some()
-            || sp.rotation.abs() > 0.05
-        {
+        if sp.stroke.is_some() {
             return Ok(false);
+        }
+        if let Some(ref sh) = sp.drop_shadow {
+            if sh.inset || sh.blur > 0.5 || sh.color.to_rgba8().is_none() {
+                return Ok(false);
+            }
+        }
+        if let Some(ref sp_bg) = sp.background {
+            let Paint::Solid(ref c) = sp_bg.paint else {
+                return Ok(false);
+            };
+            if c.to_rgba8().is_none() {
+                return Ok(false);
+            }
+        }
+        if let Some(ref hl) = sp.highlight {
+            let Paint::Solid(ref c) = hl else {
+                return Ok(false);
+            };
+            if c.to_rgba8().is_none() {
+                return Ok(false);
+            }
         }
         if !matches!(sp.fill, Paint::Solid(_)) {
             return Ok(false);
@@ -835,7 +888,14 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     if !has_any_segment {
         return Ok(true);
     }
-    let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
+    // Multi-line PerLine backgrounds use concave corner bridges in Vello; handle Box and single-line PerLine here.
+    if let Some(ref bg) = doc.background {
+        if bg.mode == TextBackgroundMode::PerLine && layout.lines.len() > 1 {
+            return Ok(false);
+        }
+    }
+
+    let (vis_top, vis_bot, line_inks) = compute_text_doc_visual_metrics(&layout);
     let vis_h = (vis_bot - vis_top).max(1.0);
     let vis_mid_y = (vis_top + vis_bot) * 0.5;
     let mw = if doc.align != TextAlign::Center {
@@ -859,11 +919,16 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     };
 
     struct AtlasPositionedSeg<'a> {
-        seg: &'a TextDocSegment<'a>,
+        seg: &'a TextDocSegment,
         span_tr: Affine,
         sw: f64,
         seg_baseline: f64,
+        ink_top: f64,
+        ink_bot: f64,
         eff_scale: f32,
+        x_axis: [f32; 2],
+        y_axis: [f32; 2],
+        span_op: f32,
         color: [f32; 4],
         is_active: bool,
     }
@@ -892,23 +957,26 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
 
             let base_span_tr = tr
                 * Affine::translate((
-                    cursor_x + seg.span.offset.x as f64,
-                    cursor_y + baseline_off + seg.span.offset.y as f64,
+                    cursor_x + doc.spans[seg.span_idx].offset.x as f64,
+                    cursor_y + baseline_off + doc.spans[seg.span_idx].offset.y as f64,
                 ));
-            let pop_scale = seg.span.scale.max(0.1) as f64;
-            let span_tr = if (pop_scale - 1.0).abs() > 0.001 {
+            let pop_scale = doc.spans[seg.span_idx].scale.max(0.1) as f64;
+            let rot_rad = (doc.spans[seg.span_idx].rotation as f64).to_radians();
+            let span_tr = if (pop_scale - 1.0).abs() > 0.001 || rot_rad.abs() > 1e-4 {
                 let cx = sw * 0.5;
                 let cy = (ink_top + ink_bot) * 0.5;
                 base_span_tr
                     * Affine::translate((cx, cy))
+                    * Affine::rotate(rot_rad)
                     * Affine::scale(pop_scale)
                     * Affine::translate((-cx, -cy))
             } else {
                 base_span_tr
             };
 
-            let sc = span_tr.as_coeffs();
-            let eff_scale = ((sc[0].abs() + sc[3].abs()) * 0.5) as f32;
+            let Some((eff_scale, x_axis, y_axis)) = decompose_rigid_affine(span_tr) else {
+                return Ok(false);
+            };
             // Fallback otomatis ke vektor Vello jika teks raksasa (> 180px) atau mengandung Color Emoji
             for run in &seg.runs {
                 if run.font_size * eff_scale > crate::gpu::glyph_atlas::MAX_ATLAS_FONT_SIZE {
@@ -921,11 +989,11 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                 }
             }
 
-            let rgba = match &seg.span.fill {
+            let rgba = match &doc.spans[seg.span_idx].fill {
                 Paint::Solid(c) => c.to_rgba8().unwrap_or(base_rgba),
                 _ => base_rgba,
             };
-            let span_op = (opacity * seg.span.opacity).clamp(0.0, 1.0);
+            let span_op = (opacity * doc.spans[seg.span_idx].opacity).clamp(0.0, 1.0);
             let color = [
                 rgba[0] as f32 / 255.0,
                 rgba[1] as f32 / 255.0,
@@ -937,9 +1005,14 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                 span_tr,
                 sw,
                 seg_baseline,
+                ink_top,
+                ink_bot,
                 eff_scale,
+                x_axis,
+                y_axis,
+                span_op,
                 color,
-                is_active: seg.span.active_progress > 0.001,
+                is_active: doc.spans[seg.span_idx].active_progress > 0.001,
             });
             cursor_x += seg.width;
         }
@@ -947,12 +1020,161 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     }
 
     let mut cmds: Vec<crate::gpu::glyph_atlas::GlyphAtlasDrawCmd<'_>> = Vec::new();
-    // Z-ordered karaoke passes: inactive words first, active karaoke words on top
+    let item_op = opacity.clamp(0.0, 1.0);
+
+    // 1. Document-level solid rounded-rect background (Box or single-line PerLine)
+    if let Some(ref bg) = doc.background {
+        if let Paint::Solid(ref c) = bg.paint {
+            if let Some(rgba) = c.to_rgba8() {
+                let bg_color = [
+                    rgba[0] as f32 / 255.0,
+                    rgba[1] as f32 / 255.0,
+                    rgba[2] as f32 / 255.0,
+                    (rgba[3] as f32 / 255.0) * item_op,
+                ];
+                let rx = bg.corner_radius.max(0.0) * doc_scale;
+                let px = bg.padding.x as f64;
+                let py = bg.padding.y as f64;
+                let rect_opt = match bg.mode {
+                    TextBackgroundMode::Box => Some(Rect::new(
+                        x0 - px,
+                        -vis_h * 0.5 - py,
+                        x0 + mw + px,
+                        vis_h * 0.5 + py,
+                    )),
+                    TextBackgroundMode::PerLine => line_inks.first().map(|ink| {
+                        let line = &layout.lines[ink.idx];
+                        let lw = line.width.max(1.0);
+                        let lx = match doc.align {
+                            TextAlign::Left | TextAlign::Justify => x0,
+                            TextAlign::Center => x0 + (mw - lw) * 0.5,
+                            TextAlign::Right => x0 + (mw - lw),
+                        };
+                        let y_top = y0 + ink.top - py;
+                        let y_bot = (y0 + ink.bot + py).max(y_top + 1.0);
+                        Rect::new(lx - px, y_top, lx + lw + px, y_bot)
+                    }),
+                };
+                if let Some(r) = rect_opt {
+                    let origin = tr * vello::kurbo::Point::new(r.x0, r.y0);
+                    let rw = (r.width() as f32) * doc_scale;
+                    let rh = (r.height() as f32) * doc_scale;
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::RoundedRect {
+                        ox: origin.x as f32,
+                        oy: origin.y as f32,
+                        w: rw,
+                        h: rh,
+                        corner_radius: rx,
+                        x_axis: doc_x_axis,
+                        y_axis: doc_y_axis,
+                        color: bg_color,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Z-ordered karaoke passes: inactive words first, active karaoke words on top
     for pass_active in [false, true] {
         for ps in &positioned {
             if ps.is_active != pass_active {
                 continue;
             }
+            // Per-span pill background or karaoke highlight
+            if let Some(ref sp_bg) = doc.spans[ps.seg.span_idx].background {
+                if let Paint::Solid(ref c) = sp_bg.paint {
+                    if let Some(rgba) = c.to_rgba8() {
+                        let pad_x = sp_bg.padding.x.max(0.0) as f64;
+                        let pad_y = sp_bg.padding.y.max(0.0) as f64;
+                        let pill_r = sp_bg.corner_radius.max(0.0) * ps.eff_scale;
+                        let origin =
+                            ps.span_tr * vello::kurbo::Point::new(-pad_x, ps.ink_top - pad_y);
+                        let rw = ((ps.sw + pad_x * 2.0) as f32) * ps.eff_scale;
+                        let rh = (((ps.ink_bot - ps.ink_top) + pad_y * 2.0).max(1.0) as f32)
+                            * ps.eff_scale;
+                        cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::RoundedRect {
+                            ox: origin.x as f32,
+                            oy: origin.y as f32,
+                            w: rw,
+                            h: rh,
+                            corner_radius: pill_r,
+                            x_axis: ps.x_axis,
+                            y_axis: ps.y_axis,
+                            color: [
+                                rgba[0] as f32 / 255.0,
+                                rgba[1] as f32 / 255.0,
+                                rgba[2] as f32 / 255.0,
+                                (rgba[3] as f32 / 255.0) * ps.span_op,
+                            ],
+                        });
+                    }
+                }
+            } else if let Some(Paint::Solid(ref c)) = doc.spans[ps.seg.span_idx].highlight {
+                if let Some(rgba) = c.to_rgba8() {
+                    let pad_x = (ps.seg.font_size as f64 * 0.16).clamp(3.0, 10.0);
+                    let pad_y = (ps.seg.font_size as f64 * 0.08).clamp(1.5, 6.0);
+                    let pill_r = ((ps.seg.font_size as f64 * 0.28).clamp(4.0, 14.0) as f32)
+                        * ps.eff_scale;
+                    let origin =
+                        ps.span_tr * vello::kurbo::Point::new(-pad_x, ps.ink_top - pad_y);
+                    let rw = ((ps.sw + pad_x * 2.0) as f32) * ps.eff_scale;
+                    let rh = (((ps.ink_bot - ps.ink_top) + pad_y * 2.0).max(1.0) as f32)
+                        * ps.eff_scale;
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::RoundedRect {
+                        ox: origin.x as f32,
+                        oy: origin.y as f32,
+                        w: rw,
+                        h: rh,
+                        corner_radius: pill_r,
+                        x_axis: ps.x_axis,
+                        y_axis: ps.y_axis,
+                        color: [
+                            rgba[0] as f32 / 255.0,
+                            rgba[1] as f32 / 255.0,
+                            rgba[2] as f32 / 255.0,
+                            (rgba[3] as f32 / 255.0) * ps.span_op,
+                        ],
+                    });
+                }
+            }
+
+            // Hard / low-blur drop shadows (drawn before foreground glyphs)
+            let active_sh_slice: &[ResolvedShadow] = match doc.spans[ps.seg.span_idx].drop_shadow.as_ref() {
+                Some(ash) => std::slice::from_ref(ash),
+                None => item.style.shadows.as_slice(),
+            };
+            for sh_spec in active_sh_slice {
+                if let Some([r, g, b, a]) = sh_spec.color.to_rgba8() {
+                    let sh_color = [
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        (a as f32 / 255.0) * 0.65 * ps.span_op,
+                    ];
+                    let sh_tr = ps.span_tr
+                        * Affine::translate((sh_spec.offset.x as f64, sh_spec.offset.y as f64));
+                    for run in &ps.seg.runs {
+                        let scaled_fs = run.font_size * ps.eff_scale;
+                        for gl in &run.glyphs {
+                            let pt = sh_tr * vello::kurbo::Point::new(gl.x as f64, gl.y as f64);
+                            cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Glyph {
+                                font_bytes: run.font_bytes.as_slice(),
+                                face_index: run.face_index,
+                                glyph_id: gl.id,
+                                font_size: scaled_fs,
+                                normalized_coords: run.normalized_coords.as_slice(),
+                                x: pt.x as f32,
+                                y: pt.y as f32,
+                                x_axis: ps.x_axis,
+                                y_axis: ps.y_axis,
+                                color: sh_color,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Foreground glyphs
             for run in &ps.seg.runs {
                 let scaled_fs = run.font_size * ps.eff_scale;
                 for g in &run.glyphs {
@@ -965,34 +1187,42 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                         normalized_coords: run.normalized_coords.as_slice(),
                         x: pt.x as f32,
                         y: pt.y as f32,
+                        x_axis: ps.x_axis,
+                        y_axis: ps.y_axis,
                         color: ps.color,
                     });
                 }
             }
-            if ps.seg.span.underline || ps.seg.span.strikethrough {
+
+            // Underline & strikethrough decorations (respecting rotation)
+            if doc.spans[ps.seg.span_idx].underline || doc.spans[ps.seg.span_idx].strikethrough {
                 let thick = (ps.seg.font_size as f64 * 0.07).max(1.5);
                 let base_y = ps.seg_baseline;
-                if ps.seg.span.underline {
+                let rw = (ps.sw as f32) * ps.eff_scale;
+                let rh = (thick as f32) * ps.eff_scale;
+                if doc.spans[ps.seg.span_idx].underline {
                     let uy = base_y + (ps.seg.font_size as f64 * 0.12).max(thick * 0.8);
                     let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, uy);
-                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, uy + thick);
                     cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {
-                        x0: p0.x as f32,
-                        y0: p0.y as f32,
-                        x1: p1.x as f32,
-                        y1: p1.y as f32,
+                        ox: p0.x as f32,
+                        oy: p0.y as f32,
+                        w: rw,
+                        h: rh,
+                        x_axis: ps.x_axis,
+                        y_axis: ps.y_axis,
                         color: ps.color,
                     });
                 }
-                if ps.seg.span.strikethrough {
+                if doc.spans[ps.seg.span_idx].strikethrough {
                     let sy = base_y - ps.seg.font_size as f64 * 0.30;
                     let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, sy);
-                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, sy + thick);
                     cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {
-                        x0: p0.x as f32,
-                        y0: p0.y as f32,
-                        x1: p1.x as f32,
-                        y1: p1.y as f32,
+                        ox: p0.x as f32,
+                        oy: p0.y as f32,
+                        w: rw,
+                        h: rh,
+                        x_axis: ps.x_axis,
+                        y_axis: ps.y_axis,
                         color: ps.color,
                     });
                 }
@@ -1003,7 +1233,6 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     engine.gpu_accum_draw_glyph_atlas(out_w, out_h, &cmds)?;
     Ok(true)
 }
-
 fn sample_polyline_at(pts: &[(kurbo::Point, f64)], dist: f64) -> Option<(kurbo::Point, f64)> {
     if pts.len() < 2 {
         return None;
@@ -1324,9 +1553,9 @@ fn draw_text_on_path_into_scene(
     let mut glyph_idx_global = 0usize;
     for line in &layout.lines {
         for seg in &line.segments {
-            let eff_opacity = (seg.span.opacity * item_opacity).clamp(0.0, 1.0);
-            let is_gradient = !matches!(seg.span.fill, Paint::Solid(_));
-            let solid_color = match &seg.span.fill {
+            let eff_opacity = (flat_doc.spans[seg.span_idx].opacity * item_opacity).clamp(0.0, 1.0);
+            let is_gradient = !matches!(flat_doc.spans[seg.span_idx].fill, Paint::Solid(_));
+            let solid_color = match &flat_doc.spans[seg.span_idx].fill {
                 Paint::Solid(c) => c
                     .to_rgba8()
                     .map(|[r, g, b, a]| {
@@ -1336,8 +1565,7 @@ fn draw_text_on_path_into_scene(
                     .unwrap_or(Color::WHITE),
                 _ => Color::WHITE,
             };
-            let stroke_spec = seg
-                .span
+            let stroke_spec = flat_doc.spans[seg.span_idx]
                 .stroke
                 .as_ref()
                 .or(doc.stroke.as_ref())
@@ -1423,7 +1651,7 @@ fn draw_text_on_path_into_scene(
                             if let Some(st) = stroke_spec {
                                 draw_stroke(scene, st, tr, &gpath, bounds, eff_opacity);
                             }
-                            draw_paint_fill(scene, &seg.span.fill, Fill::NonZero, tr, &gpath, bounds, eff_opacity);
+                            draw_paint_fill(scene, &flat_doc.spans[seg.span_idx].fill, Fill::NonZero, tr, &gpath, bounds, eff_opacity);
                             continue;
                         }
                     }
@@ -1511,9 +1739,8 @@ fn draw_warped_text_doc_into_scene(
         };
         for seg in &line.segments {
             let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
-            let eff_opacity = (seg.span.opacity * item_opacity).clamp(0.0, 1.0);
-            let stroke_spec = seg
-                .span
+            let eff_opacity = (doc.spans[seg.span_idx].opacity * item_opacity).clamp(0.0, 1.0);
+            let stroke_spec = doc.spans[seg.span_idx]
                 .stroke
                 .as_ref()
                 .or(doc.stroke.as_ref())
@@ -1528,8 +1755,8 @@ fn draw_warped_text_doc_into_scene(
                         g.id,
                         run.font_size,
                         &run.normalized_coords,
-                        cur_x + seg.span.offset.x as f64 + g.x as f64,
-                        y0 + cur_y + baseline_off + seg.span.offset.y as f64 + g.y as f64,
+                        cur_x + doc.spans[seg.span_idx].offset.x as f64 + g.x as f64,
+                        y0 + cur_y + baseline_off + doc.spans[seg.span_idx].offset.y as f64 + g.y as f64,
                     ) {
                         seg_path.extend(gp.elements().iter().copied());
                     }
@@ -1555,7 +1782,7 @@ fn draw_warped_text_doc_into_scene(
                 if let Some(st) = stroke_spec {
                     draw_stroke(scene, st, tr, &warped, bounds, eff_opacity);
                 }
-                draw_paint_fill(scene, &seg.span.fill, Fill::NonZero, tr, &warped, bounds, eff_opacity);
+                draw_paint_fill(scene, &doc.spans[seg.span_idx].fill, Fill::NonZero, tr, &warped, bounds, eff_opacity);
             }
             cur_x += seg.width;
         }

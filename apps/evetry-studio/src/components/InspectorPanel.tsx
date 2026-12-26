@@ -92,6 +92,9 @@ interface InspectorPanelProps {
   onStartShapeBuilder?: () => void;
   aiOpen?: boolean;
   onToggleAi?: () => void;
+  isMobile?: boolean;
+  showMobileRail?: boolean;
+  onBackToLeftDock?: () => void;
 }
 
 export function InspectorPanel({
@@ -122,6 +125,9 @@ export function InspectorPanel({
   onStartShapeBuilder,
   aiOpen = false,
   onToggleAi,
+  isMobile = false,
+  showMobileRail = false,
+  onBackToLeftDock,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
   const selectedInfo =
@@ -135,7 +141,17 @@ export function InspectorPanel({
   const [activePanel, setActivePanel] =
     useState<InspectorRailPanelId>("transform");
   const [activeTab, setActiveTab] = useState<string>("geometry");
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(!isMobile);
+
+  useEffect(() => {
+    setDrawerOpen(!isMobile);
+  }, [isMobile]);
+
+  useEffect(() => {
+    if (isMobile && !showMobileRail) {
+      setDrawerOpen(false);
+    }
+  }, [isMobile, showMobileRail]);
   const lastLayerIdRef = useRef<string | undefined>(undefined);
   const [transitionCurveOpen, setTransitionCurveOpen] =
     useState<boolean>(false);
@@ -381,11 +397,18 @@ export function InspectorPanel({
     );
   };
 
+  const showSheetOrPanel = drawerOpen && (!isMobile || showMobileRail);
+  const showRail = !isMobile || showMobileRail;
+
   return (
-    <div className="flex h-full shrink-0">
-      {drawerOpen ? (
+    <div className={isMobile ? "w-full shrink-0" : "flex h-full shrink-0"}>
+      {showSheetOrPanel ? (
         <Panel
           side="right"
+          presentation={isMobile ? "sheet" : "side"}
+          defaultDetent="half"
+          onClose={isMobile ? () => setDrawerOpen(false) : undefined}
+          closeTitle="Close inspector"
           title={activePanelDef.title}
           width={300}
           headerRight={
@@ -753,14 +776,18 @@ export function InspectorPanel({
           )}
         </Panel>
       ) : null}
-      <InspectorRail
-        activePanel={drawerOpen ? resolvedPanel : null}
-        layer={layer}
-        context={inspectorCtx}
-        onSelectPanel={handleSelectRailPanel}
-        aiOpen={aiOpen}
-        onToggleAi={onToggleAi}
-      />
+      {showRail && (
+        <InspectorRail
+          activePanel={showSheetOrPanel ? resolvedPanel : null}
+          layer={layer}
+          context={inspectorCtx}
+          onSelectPanel={handleSelectRailPanel}
+          aiOpen={aiOpen}
+          onToggleAi={onToggleAi}
+          orientation={isMobile ? "horizontal" : "vertical"}
+          onBackToLeftDock={isMobile ? onBackToLeftDock : undefined}
+        />
+      )}
     </div>
   );
 }

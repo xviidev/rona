@@ -282,7 +282,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 color = u.scene_bg.rgb;
                 if (has_tex) {
                     let uv = clamp((p - vec2<f32>(sx0, sy0)) / vec2<f32>(sw, sh), vec2<f32>(0.0), vec2<f32>(1.0));
-                    let tex = textureSampleLevel(canvas_tex, canvas_sampler, uv, 0.0);
+                    let tex_dims = vec2<f32>(textureDimensions(canvas_tex, 0));
+                    let foot_x = tex_dims.x / max(sw, 1.0);
+                    let foot_y = tex_dims.y / max(sh, 1.0);
+                    var tex = vec4<f32>(0.0);
+                    if (foot_x <= 1.25 && foot_y <= 1.25) {
+                        tex = textureSampleLevel(canvas_tex, canvas_sampler, uv, 0.0);
+                    } else {
+                        let nx = select(1, clamp(i32(ceil(foot_x * 0.6)), 2, 4), foot_x > 1.25);
+                        let ny = select(1, clamp(i32(ceil(foot_y * 0.6)), 2, 4), foot_y > 1.25);
+                        let du = 1.0 / max(sw, 1.0);
+                        let dv = 1.0 / max(sh, 1.0);
+                        for (var iy: i32 = 0; iy < ny; iy = iy + 1) {
+                            let oy = (f32(iy) + 0.5) / f32(ny) - 0.5;
+                            for (var ix: i32 = 0; ix < nx; ix = ix + 1) {
+                                let ox = (f32(ix) + 0.5) / f32(nx) - 0.5;
+                                let suv = clamp(uv + vec2<f32>(ox * du, oy * dv), vec2<f32>(0.0), vec2<f32>(1.0));
+                                tex = tex + textureSampleLevel(canvas_tex, canvas_sampler, suv, 0.0);
+                            }
+                        }
+                        tex = tex / f32(nx * ny);
+                    }
                     // Vello / render_to_texture outputs premultiplied RGBA8
                     color = clamp(tex.rgb + color * (1.0 - tex.a), vec3<f32>(0.0), vec3<f32>(1.0));
                 }

@@ -153,18 +153,24 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const computeTargetScale = useCallback((st: StudioState | null): number => {
     if (!st) return 1;
     const maxEdge = Math.max(st.scene.width || 1, st.scene.height || 1);
-    // Saat playback atau drag/resize aktif, batasi sisi terpanjang preview ke 720px (seperti preview_dims_for_canvas egui)
-    // agar GPU readback + IPC + createImageBitmap ~7x lebih cepat dan elemen menempel erat ke gizmo.
-    if (st.clock.is_playing || isDraggingRef.current) {
+    // Saat playback aktif (atau drag pada fallback 2D non-GPU), batasi sisi terpanjang preview ke 720px
+    // agar readback CPU + IPC tetap ringan. Pada native GPU surface, drag gizmo tetap mengikuti zoom (maks 2x).
+    if (st.clock.is_playing || (isDraggingRef.current && !nativeGpuRef.current)) {
       return Math.max(0.25, Math.min(1, 720 / maxEdge));
     }
     const dpr = window.devicePixelRatio || 1;
     const effective = st.camera.zoom * dpr;
-    if (effective <= 1.15) return 1;
-    if (effective <= 1.65) return 1.5;
-    if (effective <= 2.15) return 2;
-    if (effective <= 2.65) return 2.5;
-    return 3;
+    const tier =
+      effective <= 1.15
+        ? 1
+        : effective <= 1.65
+          ? 1.5
+          : effective <= 2.15
+            ? 2
+            : effective <= 2.65
+              ? 2.5
+              : 3;
+    return isDraggingRef.current ? Math.min(tier, 2) : tier;
   }, []);
 
   // Selalu baca stateRef.current agar tidak pernah terkena stale closure saat renderFrame() selesai terlambat

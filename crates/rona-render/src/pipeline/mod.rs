@@ -11,12 +11,13 @@ use crate::registry::EffectRegistry;
 use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
 use compositing::{
-    draw_item_into_scene, try_composite_gpu_image_quad, try_composite_gpu_video_quad,
-    try_composite_shape_roi, try_composite_text_roi, GpuAccumState,
+    draw_item_into_scene, try_composite_composition_cached, try_composite_gpu_image_quad,
+    try_composite_gpu_video_quad, try_composite_shape_roi, try_composite_text_roi, GpuAccumState,
 };
 use planner::{
-    bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
-    try_plain_single_video_bypass, try_plain_single_video_nv12_bypass,
+    bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params,
+    plan_benefits_from_gpu_fast_paths, plan_requires_gpu_graph, try_plain_single_video_bypass,
+    try_plain_single_video_nv12_bypass,
 };
 use rona_core::{parse_hex_rgba, BlendMode, RenderPlan, ResolvedContent};
 use transition::execute_gpu_transition;
@@ -105,7 +106,8 @@ pub(crate) fn execute_render_plan<'f>(
         }
     }
 
-    let mut gpu_accum_active = plan_requires_gpu_graph(plan);
+    let mut gpu_accum_active =
+        plan_requires_gpu_graph(plan) || plan_benefits_from_gpu_fast_paths(plan, w, h);
     let mut skipped_base_video_idx: Option<usize> = None;
 
     // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays.
@@ -282,6 +284,10 @@ pub(crate) fn execute_render_plan<'f>(
                         height: h,
                     });
                 }
+                // Only capture into `overlay_cache_tex` when the exact same overlay stack repeats
+                // on consecutive frames (static subtitles/logos). Animated overlays skip capture
+                // completely, avoiding 4 full-canvas copies and keeping opaque HW blending active!
+                if engine.should_capture_overlay_cache(ov_key, w, h) {
                 let mut dyn_split = plan.items.len();
                 while dyn_split > ov_start {
                     let prev = &plan.items[dyn_split - 1];
@@ -321,6 +327,7 @@ pub(crate) fn execute_render_plan<'f>(
                     engine.gpu_overlay_cache_begin(w, h)?;
                 }
                 capturing_overlay_cache_key = Some(ov_key);
+                }
             }
         }
         if let Some(until) = skip_static_until {
@@ -540,6 +547,29 @@ pub(crate) fn execute_render_plan<'f>(
                 {
                     continue;
                 }
+                if *ga.active
+                    && matches!(item.content, ResolvedContent::Composition { .. })
+                    && try_composite_composition_cached(
+                        item,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                        &[],
+                        op,
+                        &mut scene,
+                        &mut ga,
+                    )?
+                {
+                    continue;
+                }
                 draw_item_into_scene(
                     &mut scene,
                     item,
@@ -684,10 +714,6 @@ fn hash_text_bg_fast<H: std::hash::Hasher>(
 fn hash_render_item_fast<H: std::hash::Hasher>(it: &rona_core::RenderItem, hasher: &mut H) {
     use std::hash::Hash;
     it.node_id.hash(hasher);
-    it.local_bounds.min_x.to_bits().hash(hasher);
-    it.local_bounds.min_y.to_bits().hash(hasher);
-    it.local_bounds.max_x.to_bits().hash(hasher);
-    it.local_bounds.max_y.to_bits().hash(hasher);
     it.world_bounds.min_x.to_bits().hash(hasher);
     it.world_bounds.min_y.to_bits().hash(hasher);
     it.world_bounds.max_x.to_bits().hash(hasher);
@@ -702,10 +728,32 @@ fn hash_render_item_fast<H: std::hash::Hasher>(it: &rona_core::RenderItem, hashe
     it.anchor.x.to_bits().hash(hasher);
     it.anchor.y.to_bits().hash(hasher);
     it.opacity.to_bits().hash(hasher);
+    (it.style.blend_mode as u8).hash(hasher);
+    it.masks.len().hash(hasher);
+    for m in &it.masks {
+        (m.kind as u8).hash(hasher);
+        (m.mode as u8).hash(hasher);
+        m.feather.to_bits().hash(hasher);
+        m.keep_mask_visible.hash(hasher);
+        hash_render_item_fast(&m.item, hasher);
+    }
+    hash_item_local_content(it, hasher);
+}
+
+/// Transform- and opacity-invariant binary hash of a `RenderItem`'s local visual content & style.
+/// Used by the per-node VRAM layer cache so slide/scale/rotate/fade animations hit 100% cache.
+pub(crate) fn hash_item_local_content<H: std::hash::Hasher>(
+    it: &rona_core::RenderItem,
+    hasher: &mut H,
+) {
+    use std::hash::Hash;
+    it.local_bounds.min_x.to_bits().hash(hasher);
+    it.local_bounds.min_y.to_bits().hash(hasher);
+    it.local_bounds.max_x.to_bits().hash(hasher);
+    it.local_bounds.max_y.to_bits().hash(hasher);
 
     let s = &it.style;
     s.opacity.to_bits().hash(hasher);
-    (s.blend_mode as u8).hash(hasher);
     s.clip_content.hash(hasher);
     for r in s.corners.radius {
         r.to_bits().hash(hasher);
@@ -744,15 +792,6 @@ fn hash_render_item_fast<H: std::hash::Hasher>(it: &rona_core::RenderItem, hashe
     s.shadows.len().hash(hasher);
     for sh in &s.shadows {
         hash_shadow_fast(sh, hasher);
-    }
-
-    it.masks.len().hash(hasher);
-    for m in &it.masks {
-        (m.kind as u8).hash(hasher);
-        (m.mode as u8).hash(hasher);
-        m.feather.to_bits().hash(hasher);
-        m.keep_mask_visible.hash(hasher);
-        hash_render_item_fast(&m.item, hasher);
     }
 
     match &it.content {

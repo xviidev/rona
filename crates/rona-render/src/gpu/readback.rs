@@ -1,4 +1,4 @@
-use super::pool::{aligned_rgba_bpr, SLOT_AUX_PARAMS, SLOT_COMPOSITE, UNIFORM_STRIDE};
+use super::pool::{aligned_rgba_bpr, DIRTY_PARAM0, SLOT_AUX_PARAMS, SLOT_COMPOSITE, UNIFORM_STRIDE};
 use super::GpuEngine;
 use crate::target::{AsyncExportTicket, ExportFormat};
 use std::sync::atomic::Ordering;
@@ -29,11 +29,12 @@ impl GpuEngine {
         let w = width.max(1);
         let h = height.max(1);
         let _op = self.lock_op();
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.prepare_batched_slots(&self.queue, DIRTY_PARAM0);
         let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
         self.queue
             .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&params));
@@ -59,11 +60,7 @@ impl GpuEngine {
                 },
             ],
         });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_straight_to_premul_enc"),
-            });
+        let mut encoder = pool.take_batched_encoder_or_create(&self.device, "rona_straight_to_premul_enc");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rona_straight_to_premul_pass"),
@@ -147,17 +144,13 @@ impl GpuEngine {
         let copy_len = (padded_bpr as u64) * (h as u64);
         let _op = self.lock_op();
         self.record_readback();
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_accum_finish_enc"),
-            });
+        let mut encoder = pool.take_batched_encoder_or_create(&self.device, "rona_accum_finish_enc");
         encoder.copy_texture_to_buffer(
             pool.current_accum().tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -300,17 +293,24 @@ impl GpuEngine {
         self.ensure_pool(w, h)?;
         self.record_readback();
 
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_export_async_enc"),
-            });
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        if scene_opt.is_some() {
+            pool.flush_pending_encoder(&self.queue);
+        } else if matches!(format, ExportFormat::Nv12 { .. }) {
+            pool.prepare_batched_slots(&self.queue, DIRTY_PARAM0);
+        }
+        let mut encoder = if scene_opt.is_some() {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rona_export_async_enc"),
+                })
+        } else {
+            pool.take_batched_encoder_or_create(&self.device, "rona_export_async_enc")
+        };
 
         if let Some((scene, base_color)) = scene_opt {
             self.encode_vello_into_pixel_tex(&mut encoder, pool, scene, w, h, base_color)?;
@@ -435,6 +435,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
 
         let padded_len = ((nv12_bytes + 3) & !3) as usize;
         if nv12.len() >= padded_len {

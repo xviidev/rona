@@ -1,22 +1,11 @@
 //! GPU-resident frame accumulator operations (begin, Vello scene compositing, adjustment effects).
 
-use super::pool::{SLOT_COMPOSITE, UNIFORM_STRIDE};
+use super::pool::{DIRTY_COMPOSITE, SLOT_COMPOSITE, UNIFORM_STRIDE};
 use super::{copy_tex, GpuEngine};
 use crate::registry::GpuEffectOp;
 use rona_core::BlendMode;
 
 impl GpuEngine {
-    /// Mengembalikan `true` jika tekstur `accum` saat ini berstatus opaque (`dst.a == 1.0`).
-    /// Digunakan `GpuGlyphAtlas` karena hardware `ALPHA_BLENDING` hanya akurat 1:1 terhadap
-    /// format straight-alpha ketika target `accum` bersifat opaque.
-    pub(crate) fn is_accum_opaque(&self) -> bool {
-        self.pool
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|p| p.accum_is_opaque))
-            .unwrap_or(false)
-    }
-
     /// Samples a zero-copy GPU `wgpu::TextureView` (e.g. Android `MediaCodec` `AHardwareBuffer` or desktop HW surface)
     /// directly into `accum` using hardware bilinear filtering + `MediaFit` aspect handling (0 CPU byte copies!).
     #[allow(clippy::too_many_arguments)]
@@ -38,6 +27,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.prepare_batched_slots(&self.queue, DIRTY_COMPOSITE);
         pool.accum_is_opaque = true;
 
         let fit_u = match fit {
@@ -88,11 +78,7 @@ impl GpuEngine {
                 },
             ],
         });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_tex_sample_to_accum_enc"),
-            });
+        let encoder = pool.get_or_create_batched_encoder(&self.device, "rona_frame_batched_enc");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rona_tex_sample_to_accum_pass"),
@@ -102,7 +88,6 @@ impl GpuEngine {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
-        self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
 
@@ -121,20 +106,18 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_accum_begin_enc"),
-            });
+        pool.prepare_batched_slots(&self.queue, DIRTY_COMPOSITE);
         let clear = [
             base_color_rgba[0] as f32 / 255.0,
             base_color_rgba[1] as f32 / 255.0,
             base_color_rgba[2] as f32 / 255.0,
             base_color_rgba[3] as f32 / 255.0,
         ];
+        let mut encoder = pool.take_batched_encoder_or_create(&self.device, "rona_frame_batched_enc");
         self.encode_composite_pixel_over_accum(&mut encoder, pool, w, h, 1.0, 99, clear);
         pool.accum_is_opaque = base_color_rgba[3] == 255;
-        self.queue.submit(Some(encoder.finish()));
+        pool.pending_encoder = Some(encoder);
+        pool.pending_dirty_slots |= DIRTY_COMPOSITE;
         Ok(())
     }
 
@@ -158,6 +141,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -307,6 +291,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -392,6 +377,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.flush_pending_encoder(&self.queue);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

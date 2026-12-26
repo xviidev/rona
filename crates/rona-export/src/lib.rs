@@ -539,48 +539,106 @@ where
             encoder: Some(encoder_name.clone()),
         });
 
-        // Double-buffered async pipeline: GPU render frame N paralel dengan encode frame N-1
-        let mut pending: Option<(usize, rona_render::AsyncExportTicket)> = None;
+        // Triple-stage async pipeline:
+        // Stage 1 (this thread): eval + decode + GPU submit frame N + async readback frame N-1
+        // Stage 2 (dedicated encoder thread, bounded channel 2): FFmpeg encode + mux frame N-1/N-2
+        let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<(u32, f64, Vec<u8>)>(2);
+        let enc_handle = std::thread::spawn(move || -> Result<Box<dyn rona_media::VideoEncodeSink>, ExportError> {
+            for (frame_idx, pts, bytes) in enc_rx {
+                sink.write_video_frame(frame_idx, pts, &bytes, pixel_fmt)
+                    .map_err(|e| ExportError::Media(e.to_string()))?;
+            }
+            Ok(sink)
+        });
+
+        // Use depth-2 in-flight queue across the 3-slot GPU `readback_ring`:
+        // Frame N submits into slot N%3 while N-1 executes on GPU and N-2 is already mapped
+        // for zero-wait readback -> dedicated encoder thread (`sync_channel(2)`).
+        const EXPORT_IN_FLIGHT_DEPTH: usize = 2;
+        let mut render_err: Option<ExportError> = None;
+        let mut pending: std::collections::VecDeque<(usize, rona_render::AsyncExportTicket)> =
+            std::collections::VecDeque::with_capacity(EXPORT_IN_FLIGHT_DEPTH + 1);
         for idx in 0..total_frames {
             let t = (idx as f64) / (fps_target as f64);
             let plan = eval_scene_at(scene, t, script_runtime);
             let mut reb = video_provider.as_deref_mut().map(|vp| ReborrowProvider(scene, vp));
             let fp = reb.as_mut().map(|r| r as &mut dyn FrameProvider);
-            let next_ticket = render_ctx
-                .submit_export_frame(&plan, fp, assets, export_fmt)
-                .map_err(|e| ExportError::Render(e.to_string()))?;
+            let next_ticket = match render_ctx.submit_export_frame(&plan, fp, assets, export_fmt) {
+                Ok(t) => t,
+                Err(e) => {
+                    render_err = Some(ExportError::Render(e.to_string()));
+                    break;
+                }
+            };
+            pending.push_back((idx, next_ticket));
 
-            if let Some((prev_idx, prev_ticket)) = pending.replace((idx, next_ticket)) {
-                let bytes = render_ctx
-                    .collect_export_frame(prev_ticket)
-                    .map_err(|e| ExportError::Render(e.to_string()))?;
-                let pts = (prev_idx as f64) / (fps_target as f64);
-                sink.write_video_frame(prev_idx as u32, pts, &bytes, pixel_fmt)
-                    .map_err(|e| ExportError::Media(e.to_string()))?;
+            if pending.len() > EXPORT_IN_FLIGHT_DEPTH {
+                if let Some((prev_idx, prev_ticket)) = pending.pop_front() {
+                    let bytes = match render_ctx.collect_export_frame(prev_ticket) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            render_err = Some(ExportError::Render(e.to_string()));
+                            break;
+                        }
+                    };
+                    let pts = (prev_idx as f64) / (fps_target as f64);
+                    if enc_tx.send((prev_idx as u32, pts, bytes)).is_err() {
+                        break;
+                    }
 
-                let done = prev_idx + 1;
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let cur_fps = done as f64 / elapsed;
-                let pct = ((done * 100) / total_frames).min(99) as u32;
-                on_progress(ExportProgress {
-                    current: done,
-                    total: total_frames,
-                    percent: pct,
-                    fps: cur_fps,
-                    stage: format!("Mengekspor ({encoder_name})..."),
-                    encoder: Some(encoder_name.clone()),
-                });
+                    let done = prev_idx + 1;
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let cur_fps = done as f64 / elapsed;
+                    let pct = ((done * 100) / total_frames).min(99) as u32;
+                    on_progress(ExportProgress {
+                        current: done,
+                        total: total_frames,
+                        percent: pct,
+                        fps: cur_fps,
+                        stage: format!("Mengekspor ({encoder_name})..."),
+                        encoder: Some(encoder_name.clone()),
+                    });
+                }
             }
         }
 
-        if let Some((last_idx, last_ticket)) = pending.take() {
-            let bytes = render_ctx
-                .collect_export_frame(last_ticket)
-                .map_err(|e| ExportError::Render(e.to_string()))?;
-            let pts = (last_idx as f64) / (fps_target as f64);
-            sink.write_video_frame(last_idx as u32, pts, &bytes, pixel_fmt)
-                .map_err(|e| ExportError::Media(e.to_string()))?;
+        if render_err.is_none() {
+            while let Some((last_idx, last_ticket)) = pending.pop_front() {
+                match render_ctx.collect_export_frame(last_ticket) {
+                    Ok(bytes) => {
+                        let pts = (last_idx as f64) / (fps_target as f64);
+                        if enc_tx.send((last_idx as u32, pts, bytes)).is_err() {
+                            break;
+                        }
+                        let done = last_idx + 1;
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let cur_fps = done as f64 / elapsed;
+                        let pct = ((done * 100) / total_frames).min(99) as u32;
+                        on_progress(ExportProgress {
+                            current: done,
+                            total: total_frames,
+                            percent: pct,
+                            fps: cur_fps,
+                            stage: format!("Mengekspor ({encoder_name})..."),
+                            encoder: Some(encoder_name.clone()),
+                        });
+                    }
+                    Err(e) => {
+                        render_err = Some(ExportError::Render(e.to_string()));
+                        break;
+                    }
+                }
+            }
         }
+        drop(enc_tx);
+
+        let enc_res = enc_handle
+            .join()
+            .map_err(|_| ExportError::Media("Thread encoder video berhenti tak terduga".to_string()))?;
+        if let Some(err) = render_err {
+            return Err(err);
+        }
+        let mut sink = enc_res?;
 
         if has_audio {
             on_progress(ExportProgress {
