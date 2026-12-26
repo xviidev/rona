@@ -601,7 +601,7 @@ impl GpuEngine {
                             base_color: vello::peniko::Color::TRANSPARENT,
                             width: tw,
                             height: th,
-                            antialiasing_method: vello::AaConfig::Area,
+                            antialiasing_method: vello::AaConfig::Msaa16,
                         },
                     )
                     .map_err(|e| format!("Vello cached layer render error: {e:?}"))?;

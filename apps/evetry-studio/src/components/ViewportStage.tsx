@@ -52,8 +52,12 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const hudRef = useRef<HTMLDivElement>(null);
   const isDraggingRef = useRef(false);
+  const isManualPanRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const lastDragStateSyncRef = useRef(0);
+  const lastPointerRef = useRef<{ x: number; y: number; modifiers: Modifiers } | null>(null);
+  const autoPanRafRef = useRef<number | null>(null);
+  const autoPanLastTsRef = useRef(0);
   const pendingOverlayRef = useRef<OverlayFrame | null>(null);
   const renderInFlightRef = useRef(false);
   const renderQueuedRef = useRef(false);
@@ -66,6 +70,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
   const liveMoveHandlerRef = useRef<(nextState: StudioState) => Promise<void>>(async () => {});
+  const zoomSettleRenderRef = useRef<() => void>(() => {});
 
   const flushQueue = async () => {
     if (queueInFlightRef.current) return;
@@ -104,6 +109,17 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
     } else {
       q.push(input);
     }
+    if (input.type === "zoom_at" && nativeGpuRef.current) {
+      isZoomingRef.current = true;
+      if (gpuZoomSettleTimerRef.current !== null) {
+        window.clearTimeout(gpuZoomSettleTimerRef.current);
+      }
+      gpuZoomSettleTimerRef.current = window.setTimeout(() => {
+        gpuZoomSettleTimerRef.current = null;
+        isZoomingRef.current = false;
+        zoomSettleRenderRef.current();
+      }, 95);
+    }
     if (input.type === "zoom_at" || input.type === "pan") {
       if (!queueInFlightRef.current && !wheelRafRef.current) {
         wheelRafRef.current = requestAnimationFrame(() => {
@@ -123,6 +139,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const renderedScaleRef = useRef(1);
   const queuedScaleRef = useRef<number | null>(null);
   const queuedForceRef = useRef(false);
+  const queuedDeferRef = useRef(false);
+  const isZoomingRef = useRef(false);
+  const gpuZoomSettleTimerRef = useRef<number | null>(null);
   const renderWaitersRef = useRef<Array<() => void>>([]);
   const webGpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [webGpuActive, setWebGpuActive] = useState(false);
@@ -152,25 +171,22 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
 
   const computeTargetScale = useCallback((st: StudioState | null): number => {
     if (!st) return 1;
+    // Pada native GPU / WebGPU, backend merender hanya area kamera yang terlihat 1:1 piksel fisik,
+    // sehingga playback saat zoom maupun drag gizmo tetap tajam tanpa menurunkan resolusi ke 720px.
+    if (nativeGpuRef.current) {
+      return 1;
+    }
     const maxEdge = Math.max(st.scene.width || 1, st.scene.height || 1);
-    // Saat playback aktif (atau drag pada fallback 2D non-GPU), batasi sisi terpanjang preview ke 720px
-    // agar readback CPU + IPC tetap ringan. Pada native GPU surface, drag gizmo tetap mengikuti zoom (maks 2x).
-    if (st.clock.is_playing || (isDraggingRef.current && !nativeGpuRef.current)) {
+    if (st.clock.is_playing || isDraggingRef.current) {
       return Math.max(0.25, Math.min(1, 720 / maxEdge));
     }
     const dpr = window.devicePixelRatio || 1;
     const effective = st.camera.zoom * dpr;
-    const tier =
-      effective <= 1.15
-        ? 1
-        : effective <= 1.65
-          ? 1.5
-          : effective <= 2.15
-            ? 2
-            : effective <= 2.65
-              ? 2.5
-              : 3;
-    return isDraggingRef.current ? Math.min(tier, 2) : tier;
+    if (effective <= 1.15) return 1;
+    if (effective <= 1.65) return 1.5;
+    if (effective <= 2.15) return 2;
+    if (effective <= 2.65) return 2.5;
+    return 3;
   }, []);
 
   // Selalu baca stateRef.current agar tidak pernah terkena stale closure saat renderFrame() selesai terlambat
@@ -242,13 +258,14 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
     }
   }, []);
 
-  const requestRender = useCallback(async (scale?: number, force = false): Promise<void> => {
+  const requestRender = useCallback(async (scale?: number, force = false, deferRerender = false): Promise<void> => {
     if (!ronaBridge.isAvailable()) return;
     const targetScale = scale ?? computeTargetScale(stateRef.current);
     if (renderInFlightRef.current) {
       renderQueuedRef.current = true;
       queuedScaleRef.current = targetScale;
       queuedForceRef.current = queuedForceRef.current || force;
+      queuedDeferRef.current = !queuedForceRef.current && deferRerender;
       await new Promise<void>((resolve) => {
         renderWaitersRef.current.push(resolve);
       });
@@ -257,7 +274,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
     renderInFlightRef.current = true;
     try {
       if (nativeGpuRef.current) {
-        const presented = await ronaBridge.presentNativeFrame(targetScale, force);
+        const presented = await ronaBridge.presentNativeFrame(targetScale, force, deferRerender);
         if (presented) {
           hasPresentedNativeRef.current = true;
           if (force || stateRef.current?.needs_render) {
@@ -289,15 +306,25 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
         renderQueuedRef.current = false;
         const nextScale = queuedScaleRef.current ?? computeTargetScale(stateRef.current);
         const nextForce = queuedForceRef.current;
+        const nextDefer = queuedDeferRef.current;
         queuedScaleRef.current = null;
         queuedForceRef.current = false;
-        await requestRender(nextScale, nextForce);
+        queuedDeferRef.current = false;
+        await requestRender(nextScale, nextForce, nextDefer);
       } else {
         const waiters = renderWaitersRef.current.splice(0);
         for (const resolve of waiters) resolve();
       }
     }
   }, [computeTargetScale, drawStage]);
+
+  zoomSettleRenderRef.current = () => {
+    const latest = stateRef.current;
+    if (!latest || latest.clock.is_playing) return;
+    void requestRender(computeTargetScale(latest), true, false).then(() => {
+      drawOverlay();
+    });
+  };
 
   liveMoveHandlerRef.current = async (liveState: StudioState) => {
     stateRef.current = liveState;
@@ -345,11 +372,11 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       const mustRerender = state.needs_render || !hasPresentedNativeRef.current;
       if (mustRerender) {
         pendingOverlayRef.current = state.overlay;
-        void requestRender(computeTargetScale(state), true).then(() => {
+        void requestRender(computeTargetScale(state), true, false).then(() => {
           drawOverlay();
         });
       } else {
-        void requestRender(computeTargetScale(state), false).then(() => {
+        void requestRender(computeTargetScale(state), false, isZoomingRef.current).then(() => {
           drawOverlay();
         });
       }
@@ -364,9 +391,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
     }
   }, [state, effectiveGpu, computeTargetScale, drawStage, drawOverlay, requestRender]);
 
-  // Saat zoom berhenti (idle 180ms), render ulang preview versi resolusi tinggi (1.5x–3x) agar vektor & teks tajam
+  // Saat zoom berhenti (idle 180ms), render ulang preview versi resolusi tinggi (khusus fallback 2D non-GPU)
   useEffect(() => {
-    if (!state || state.clock.is_playing) return;
+    if (!state || state.clock.is_playing || effectiveGpu) return;
     const desired = computeTargetScale(state);
     if (zoomSettleTimerRef.current !== null) {
       window.clearTimeout(zoomSettleTimerRef.current);
@@ -391,6 +418,34 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       }
     };
   }, [state?.camera.zoom, state?.clock.is_playing, effectiveGpu, computeTargetScale, requestRender]);
+
+  // Setelah scrub saat pause, lakukan polling ringan 2x agar frame video exact dari background worker langsung tampil
+  useEffect(() => {
+    if (!state || state.clock.is_playing || !effectiveGpu) return;
+    const t1 = window.setTimeout(() => {
+      const latest = stateRef.current;
+      if (!latest || latest.clock.is_playing) return;
+      void requestRender(computeTargetScale(latest), false, false);
+    }, 120);
+    const t2 = window.setTimeout(() => {
+      const latest = stateRef.current;
+      if (!latest || latest.clock.is_playing) return;
+      void requestRender(computeTargetScale(latest), false, false);
+    }, 320);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [state?.clock.time, state?.clock.is_playing, effectiveGpu, computeTargetScale, requestRender]);
+
+  useEffect(() => {
+    return () => {
+      if (gpuZoomSettleTimerRef.current !== null) {
+        window.clearTimeout(gpuZoomSettleTimerRef.current);
+        gpuZoomSettleTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -649,6 +704,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       spaceHeldRef.current = false;
       setSpaceHeld(false);
       setSpacePanning(false);
+      stopAutoPan();
+      lastPointerRef.current = null;
+      isManualPanRef.current = false;
       if (isDraggingRef.current) {
         isDraggingRef.current = false;
         activePointerIdRef.current = null;
@@ -664,6 +722,88 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       window.removeEventListener("blur", onBlur);
     };
   }, []);
+
+  const stopAutoPan = useCallback(() => {
+    if (autoPanRafRef.current !== null) {
+      cancelAnimationFrame(autoPanRafRef.current);
+      autoPanRafRef.current = null;
+    }
+    autoPanLastTsRef.current = 0;
+  }, []);
+
+  const ensureAutoPanLoop = useCallback(() => {
+    if (autoPanRafRef.current !== null) return;
+    const EDGE_MARGIN = 64;
+    const edgeFactor = (pos: number, size: number) => {
+      if (pos < EDGE_MARGIN) return Math.min(1.6, (EDGE_MARGIN - pos) / EDGE_MARGIN);
+      if (pos > size - EDGE_MARGIN) return -Math.min(1.6, (pos - (size - EDGE_MARGIN)) / EDGE_MARGIN);
+      return 0;
+    };
+    const speedPxPerSec = (f: number) =>
+      Math.sign(f) * (320 + 1280 * Math.pow(Math.min(1.6, Math.abs(f)), 1.35));
+
+    const tick = (ts: number) => {
+      autoPanRafRef.current = null;
+      const st = stateRef.current;
+      const ptr = lastPointerRef.current;
+      const el = containerRef.current;
+      const activeDrag = isDraggingRef.current && !isManualPanRef.current;
+      const activePenPath =
+        Boolean(st?.overlay?.vector_edit?.pen_preview) ||
+        st?.overlay?.vector_edit?.tool === "Pen";
+      if (!st || st.clock.is_playing || !ptr || !el || (!activeDrag && !activePenPath)) {
+        autoPanLastTsRef.current = 0;
+        return;
+      }
+      const vw = el.clientWidth;
+      const vh = el.clientHeight;
+      if (vw <= EDGE_MARGIN * 2 || vh <= EDGE_MARGIN * 2) {
+        autoPanLastTsRef.current = 0;
+        return;
+      }
+      const fx = edgeFactor(ptr.x, vw);
+      const fy = edgeFactor(ptr.y, vh);
+      if (fx === 0 && fy === 0) {
+        autoPanLastTsRef.current = 0;
+        return;
+      }
+      if (!queueInFlightRef.current && queueRef.current.length === 0) {
+        const dt =
+          autoPanLastTsRef.current > 0
+            ? Math.min(0.08, Math.max(0.008, (ts - autoPanLastTsRef.current) / 1000))
+            : 1 / 60;
+        autoPanLastTsRef.current = ts;
+        const dx = speedPxPerSec(fx) * dt;
+        const dy = speedPxPerSec(fy) * dt;
+        enqueueRef.current({ type: "pan", delta: { x: dx, y: dy } });
+        enqueueRef.current({
+          type: "pointer_move",
+          pos: { x: ptr.x, y: ptr.y },
+          modifiers: ptr.modifiers,
+        });
+      } else if (autoPanLastTsRef.current === 0) {
+        autoPanLastTsRef.current = ts;
+      }
+      autoPanRafRef.current = requestAnimationFrame(tick);
+    };
+
+    autoPanRafRef.current = requestAnimationFrame(tick);
+  }, []);
+
+  useEffect(() => () => stopAutoPan(), [stopAutoPan]);
+
+  const buildModifiers = (ev: React.PointerEvent): Modifiers => ({
+    ...(keymap
+      ? {
+          additive_select: keyActive(ev, keymap.additive_select),
+          constrain: keyActive(ev, keymap.constrain),
+          from_center: keyActive(ev, keymap.from_center),
+          bypass_snap: keyActive(ev, keymap.bypass_snap),
+          edit_pivot: keyActive(ev, keymap.edit_pivot ?? "alt"),
+        }
+      : getModifiers(ev)),
+    scale_mode: toolModeRef.current === "scale",
+  });
 
   const getLocalPos = (ev: React.PointerEvent | React.WheelEvent) => {
     const rect = containerRef.current!.getBoundingClientRect();
@@ -685,53 +825,53 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
         const isPanAction = KEYMAP.panPointer(ev) || isSpacePan;
         if (playingNow && !isPanAction) return;
         isDraggingRef.current = true;
+        isManualPanRef.current = isPanAction;
         activePointerIdRef.current = ev.pointerId;
         ev.currentTarget.setPointerCapture(ev.pointerId);
         if (isSpacePan) {
           setSpacePanning(true);
           (window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned = true;
         }
+        const pos = getLocalPos(ev);
+        const modifiers = buildModifiers(ev);
+        lastPointerRef.current = { x: pos.x, y: pos.y, modifiers };
         enqueueInput({
           type: "pointer_down",
-          pos: getLocalPos(ev),
-          pan: KEYMAP.panPointer(ev) || isSpacePan,
-          modifiers: {
-            ...(keymap
-              ? {
-                  additive_select: keyActive(ev, keymap.additive_select),
-                  constrain: keyActive(ev, keymap.constrain),
-                  from_center: keyActive(ev, keymap.from_center),
-                  bypass_snap: keyActive(ev, keymap.bypass_snap),
-                  edit_pivot: keyActive(ev, keymap.edit_pivot ?? "alt"),
-                }
-              : getModifiers(ev)),
-            scale_mode: toolModeRef.current === "scale",
-          },
+          pos,
+          pan: isPanAction,
+          modifiers,
         });
       }}
       onPointerMove={(ev) => {
         if (stateRef.current?.clock.is_playing && !isDraggingRef.current) return;
+        const pos = getLocalPos(ev);
+        const modifiers = buildModifiers(ev);
+        lastPointerRef.current = { x: pos.x, y: pos.y, modifiers };
         enqueueInput({
           type: "pointer_move",
-          pos: getLocalPos(ev),
-          modifiers: {
-            ...(keymap
-              ? {
-                  additive_select: keyActive(ev, keymap.additive_select),
-                  constrain: keyActive(ev, keymap.constrain),
-                  from_center: keyActive(ev, keymap.from_center),
-                  bypass_snap: keyActive(ev, keymap.bypass_snap),
-                  edit_pivot: keyActive(ev, keymap.edit_pivot ?? "alt"),
-                }
-              : getModifiers(ev)),
-            scale_mode: toolModeRef.current === "scale",
-          },
+          pos,
+          modifiers,
         });
+        if (
+          (isDraggingRef.current && !isManualPanRef.current) ||
+          Boolean(stateRef.current?.overlay?.vector_edit?.pen_preview) ||
+          stateRef.current?.overlay?.vector_edit?.tool === "Pen"
+        ) {
+          ensureAutoPanLoop();
+        }
+      }}
+      onPointerLeave={() => {
+        if (!isDraggingRef.current) {
+          lastPointerRef.current = null;
+          stopAutoPan();
+        }
       }}
       onPointerCancel={(ev) => {
         if (!isDraggingRef.current) return;
         isDraggingRef.current = false;
+        isManualPanRef.current = false;
         activePointerIdRef.current = null;
+        stopAutoPan();
         setSpacePanning(false);
         if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
           ev.currentTarget.releasePointerCapture(ev.pointerId);
@@ -741,26 +881,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       onPointerUp={(ev) => {
         if (stateRef.current?.clock.is_playing && !isDraggingRef.current) return;
         isDraggingRef.current = false;
+        isManualPanRef.current = false;
         activePointerIdRef.current = null;
+        stopAutoPan();
         setSpacePanning(false);
         if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
           ev.currentTarget.releasePointerCapture(ev.pointerId);
         }
+        const pos = getLocalPos(ev);
+        const modifiers = buildModifiers(ev);
+        lastPointerRef.current = { x: pos.x, y: pos.y, modifiers };
         enqueueInput({
           type: "pointer_up",
-          pos: getLocalPos(ev),
-          modifiers: {
-            ...(keymap
-              ? {
-                  additive_select: keyActive(ev, keymap.additive_select),
-                  constrain: keyActive(ev, keymap.constrain),
-                  from_center: keyActive(ev, keymap.from_center),
-                  bypass_snap: keyActive(ev, keymap.bypass_snap),
-                  edit_pivot: keyActive(ev, keymap.edit_pivot ?? "alt"),
-                }
-              : getModifiers(ev)),
-            scale_mode: toolModeRef.current === "scale",
-          },
+          pos,
+          modifiers,
         });
         // Setelah drag selesai, render ulang di resolusi tajam penuh hanya bila skala berubah atau scene kotor
         const latest = stateRef.current;

@@ -108,6 +108,7 @@ pub(crate) fn execute_gpu_transition<'f>(
                     w,
                     h,
                     None,
+                    None,
                     assets,
                     frames.as_deref_mut(),
                     engine,

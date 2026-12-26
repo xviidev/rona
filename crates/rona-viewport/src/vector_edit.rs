@@ -357,7 +357,12 @@ impl VectorEditState {
                 Some(VectorHit::Vertex(i)) if self.selected_vertices.contains(&i) => CursorHint::Move,
                 _ => CursorHint::Crosshair,
             },
-            VectorEditTool::Pen | VectorEditTool::Cut => CursorHint::Crosshair,
+            VectorEditTool::Pen => match self.hover {
+                Some(VectorHit::Handle { .. }) => CursorHint::Move,
+                Some(VectorHit::Vertex(_)) | Some(VectorHit::Segment { .. }) => CursorHint::Move,
+                _ => CursorHint::Crosshair,
+            },
+            VectorEditTool::Cut => CursorHint::Crosshair,
             VectorEditTool::Bend => match self.hover {
                 Some(VectorHit::Segment { .. }) | Some(VectorHit::Vertex(_)) => CursorHint::Move,
                 _ => CursorHint::Crosshair,
@@ -423,8 +428,8 @@ impl VectorEditState {
         const HANDLE_R: f32 = 8.0;
         const SEG_R: f32 = 7.0;
 
-        // 1. Semua handle tangent Bezier yang terlihat (prioritas tertinggi di Move & Bend mode)
-        if matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend) {
+        // 1. Semua handle tangent Bezier yang terlihat (prioritas tertinggi di Move, Bend & Pen mode)
+        if matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend | VectorEditTool::Pen) {
             for (seg_idx, seg) in net.segments.iter().enumerate() {
                 if seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3 {
                     if let Some(vs) = net.vertices.get(seg.start) {
@@ -605,6 +610,18 @@ impl VectorEditState {
             }
             VectorEditTool::Pen => {
                 match hit {
+                    Some(VectorHit::Handle { seg, is_start }) => {
+                        // Gaya Illustrator: Pen tool dapat langsung menarik handle Bezier pada path yang sudah ada
+                        if let Some(s) = net.segments.get(seg).copied() {
+                            let vi = if is_start { s.start } else { s.end };
+                            self.selected_vertices = vec![vi];
+                            if modifiers.from_center || modifiers.edit_pivot {
+                                net.set_vertex_mirroring(vi, HandleMirroring::None);
+                            }
+                        }
+                        self.drag = Some(VectorDrag::MoveHandle { seg, is_start });
+                        false
+                    }
                     Some(VectorHit::Vertex(v_idx)) => {
                         if let Some(prev) = self.active_pen_vertex {
                             if prev == v_idx {
@@ -624,17 +641,71 @@ impl VectorEditState {
                             });
                             return true;
                         }
-                        self.active_pen_vertex = Some(v_idx);
-                        self.pending_out_tangent = None;
-                        self.selected_vertices = vec![v_idx];
-                        false
+                        // Tidak sedang menyambung rantai pen -> edit anchor yang sudah ada (gaya Illustrator):
+                        // - Alt+klik/drag: Convert Anchor Point (reset sudut tajam / tarik handle halus)
+                        // - Ujung terbuka (degree <= 1): lanjutkan menggambar dari titik ujung tersebut
+                        // - Titik tengah/interior (degree >= 2): hapus anchor sambil menyambung kurva (Pen `-`)
+                        if modifiers.from_center || modifiers.edit_pivot {
+                            net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                            for s in &mut net.segments {
+                                if s.start == v_idx {
+                                    s.tangent_start = Vec2::ZERO;
+                                }
+                                if s.end == v_idx {
+                                    s.tangent_end = Vec2::ZERO;
+                                }
+                            }
+                            let incoming_seg = net
+                                .segments
+                                .iter()
+                                .position(|s| s.end == v_idx || s.start == v_idx);
+                            self.selected_vertices = vec![v_idx];
+                            self.pending_out_tangent = None;
+                            self.drag = Some(VectorDrag::PenPullHandle {
+                                v_idx,
+                                incoming_seg,
+                            });
+                            return true;
+                        }
+                        let degree = net
+                            .segments
+                            .iter()
+                            .filter(|s| s.start == v_idx || s.end == v_idx)
+                            .count();
+                        if degree <= 1 {
+                            self.active_pen_vertex = Some(v_idx);
+                            self.pending_out_tangent = None;
+                            self.selected_vertices = vec![v_idx];
+                            let incoming_seg = net
+                                .segments
+                                .iter()
+                                .position(|s| s.end == v_idx || s.start == v_idx);
+                            self.drag = Some(VectorDrag::PenPullHandle {
+                                v_idx,
+                                incoming_seg,
+                            });
+                            false
+                        } else {
+                            let dissolved = net.dissolve_vertex(v_idx);
+                            self.selected_vertices.clear();
+                            self.active_pen_vertex = None;
+                            self.pending_out_tangent = None;
+                            dissolved
+                        }
                     }
                     Some(VectorHit::Segment { seg, t }) => {
-                        // Klik di atas segmen dengan Pen tool = sisipkan titik baru (de Casteljau)
+                        // Gaya Illustrator (Pen `+`): sisipkan titik baru di segmen tanpa membuat garis menggantung,
+                        // dan langsung izinkan geser titik baru jika pengguna menahan klik-drag.
                         if let Some(new_v) = net.split_segment(seg, t) {
                             self.selected_vertices = vec![new_v];
-                            self.active_pen_vertex = Some(new_v);
+                            self.active_pen_vertex = None;
                             self.pending_out_tangent = None;
+                            if let Some(v) = net.vertices.get(new_v) {
+                                self.drag = Some(VectorDrag::MoveVertices {
+                                    start_local: local,
+                                    origins: vec![(new_v, v.pos())],
+                                });
+                            }
                             return true;
                         }
                         false

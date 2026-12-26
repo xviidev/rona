@@ -252,21 +252,42 @@ impl GpuEngine {
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let round_bucket = |v: u32| -> u32 {
+            let v = v.max(512);
+            ((v + 255) & !255).min(4096)
+        };
         let (needs_alloc, alloc_w, alloc_h) = match guard.as_ref() {
             Some(p) if p.width >= w && p.height >= h => (false, p.width, p.height),
-            Some(p) => (true, p.width.max(w), p.height.max(h)),
-            None => (true, w, h),
+            Some(p) => (
+                true,
+                round_bucket(p.width.max(w)),
+                round_bucket(p.height.max(h)),
+            ),
+            None => (true, round_bucket(w), round_bucket(h)),
         };
         if needs_alloc {
+            let mut prev_assets = std::collections::HashMap::new();
+            let mut prev_layers = std::collections::HashMap::new();
+            let mut prev_layer_clock = 0u64;
+            let mut prev_layer_bytes = 0u64;
             if let Some(pool) = guard.as_mut() {
                 pool.flush_pending_encoder(&self.queue);
+                prev_assets = std::mem::take(&mut pool.asset_tex_cache);
+                prev_layers = std::mem::take(&mut pool.layer_tex_cache);
+                prev_layer_clock = pool.layer_tex_clock;
+                prev_layer_bytes = pool.layer_tex_bytes;
             }
-            *guard = Some(GpuSurfacePool::allocate(
+            let mut new_pool = GpuSurfacePool::allocate(
                 &self.device,
                 &self.pipelines,
                 alloc_w,
                 alloc_h,
-            ));
+            );
+            new_pool.asset_tex_cache = prev_assets;
+            new_pool.layer_tex_cache = prev_layers;
+            new_pool.layer_tex_clock = prev_layer_clock;
+            new_pool.layer_tex_bytes = prev_layer_bytes;
+            *guard = Some(new_pool);
         }
         Ok(())
     }
@@ -491,7 +512,7 @@ impl GpuEngine {
                         base_color,
                         width: w,
                         height: h,
-                        antialiasing_method: vello::AaConfig::Area,
+                        antialiasing_method: vello::AaConfig::Msaa16,
                     },
                 )
                 .map_err(|e| format!("Vello render error: {e:?}"))?;

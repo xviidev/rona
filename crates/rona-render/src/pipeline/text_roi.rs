@@ -225,6 +225,7 @@ pub(crate) fn try_composite_text_roi<'f>(
     out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
+    parent_tr: Option<Affine>,
     assets: &AssetStore<'_>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
@@ -257,17 +258,21 @@ pub(crate) fn try_composite_text_roi<'f>(
         return Ok(false);
     }
 
-    let tr = build_item_affine(
-        item,
-        0.0,
-        0.0,
-        sx_scale as f64,
-        sy_scale as f64,
-        doc_w,
-        assets.elements,
-        fonts,
-        cache,
-    );
+    let tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, assets.elements, fonts, cache)
+    } else {
+        build_item_affine(
+            item,
+            0.0,
+            0.0,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
 
     // Fast path 1: 100% GPU Glyph Atlas (1 instanced RenderPass draw call, 0 Vello!).
     // Works on BOTH opaque `accum` (direct HW blend) and transparent `accum` (e.g. `overlay_cache`).
@@ -379,8 +384,8 @@ pub(crate) fn try_composite_text_roi<'f>(
     }
 
     gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
-    let roi_parent = Affine::translate((-(rx0 as f64), -(ry0 as f64)))
-        * Affine::scale_non_uniform(sx_scale as f64, sy_scale as f64);
+    let base_parent = parent_tr.unwrap_or_else(|| Affine::scale_non_uniform(sx_scale as f64, sy_scale as f64));
+    let roi_parent = Affine::translate((-(rx0 as f64), -(ry0 as f64))) * base_parent;
     let mut roi_scene = vello::Scene::new();
     draw_item_into_scene(
         &mut roi_scene,
@@ -425,6 +430,7 @@ pub(crate) fn try_composite_shape_roi<'f>(
     out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
+    parent_tr: Option<Affine>,
     assets: &AssetStore<'_>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
@@ -464,17 +470,31 @@ pub(crate) fn try_composite_shape_roi<'f>(
     if !is_warped && !is_line {
         let (bw, bh) = item_local_bounds_size(item, doc_w, assets.elements, fonts, cache);
         if bw > 0.5 && bh > 0.5 {
-            let tr = build_item_affine(
-                item,
-                0.0,
-                0.0,
-                sx_scale as f64,
-                sy_scale as f64,
-                doc_w,
-                assets.elements,
-                fonts,
-                cache,
-            );
+            let tr = if let Some(ptr) = parent_tr {
+                ptr * build_item_affine(
+                    item,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    doc_w,
+                    assets.elements,
+                    fonts,
+                    cache,
+                )
+            } else {
+                build_item_affine(
+                    item,
+                    0.0,
+                    0.0,
+                    sx_scale as f64,
+                    sy_scale as f64,
+                    doc_w,
+                    assets.elements,
+                    fonts,
+                    cache,
+                )
+            };
             let hw = bw * 0.5 + pad;
             let hh = bh * 0.5 + pad;
             if try_composite_cached_layer_quad(
@@ -493,11 +513,19 @@ pub(crate) fn try_composite_shape_roi<'f>(
     // Fallback: tight screen-space ROI Vello render for small shapes (< 33% canvas)
     let sx = sx_scale as f64;
     let sy = sy_scale as f64;
+    let base_parent = parent_tr.unwrap_or_else(|| Affine::scale_non_uniform(sx, sy));
     let wb = &item.world_bounds;
-    let min_x = wb.min_x as f64 * sx - pad;
-    let min_y = wb.min_y as f64 * sy - pad;
-    let max_x = wb.max_x as f64 * sx + pad;
-    let max_y = wb.max_y as f64 * sy + pad;
+    let pad_px = pad * sx.max(sy).max(1.0);
+    let wb_corners = [
+        base_parent * Point::new(wb.min_x as f64, wb.min_y as f64),
+        base_parent * Point::new(wb.max_x as f64, wb.min_y as f64),
+        base_parent * Point::new(wb.max_x as f64, wb.max_y as f64),
+        base_parent * Point::new(wb.min_x as f64, wb.max_y as f64),
+    ];
+    let min_x = wb_corners.iter().map(|c| c.x).fold(f64::INFINITY, f64::min) - pad_px;
+    let min_y = wb_corners.iter().map(|c| c.y).fold(f64::INFINITY, f64::min) - pad_px;
+    let max_x = wb_corners.iter().map(|c| c.x).fold(f64::NEG_INFINITY, f64::max) + pad_px;
+    let max_y = wb_corners.iter().map(|c| c.y).fold(f64::NEG_INFINITY, f64::max) + pad_px;
     if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         return Ok(false);
     }
@@ -515,8 +543,7 @@ pub(crate) fn try_composite_shape_roi<'f>(
     }
 
     gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
-    let roi_parent =
-        Affine::translate((-(rx0 as f64), -(ry0 as f64))) * Affine::scale_non_uniform(sx, sy);
+    let roi_parent = Affine::translate((-(rx0 as f64), -(ry0 as f64))) * base_parent;
     let mut roi_scene = vello::Scene::new();
     draw_item_into_scene(
         &mut roi_scene,
@@ -572,6 +599,7 @@ pub(crate) fn try_composite_composition_cached<'f>(
     out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
+    parent_tr: Option<Affine>,
     assets: &AssetStore<'_>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
@@ -600,17 +628,21 @@ pub(crate) fn try_composite_composition_cached<'f>(
     if lbw <= 0.5 || lbh <= 0.5 {
         return Ok(false);
     }
-    let tr = build_item_affine(
-        item,
-        0.0,
-        0.0,
-        sx_scale as f64,
-        sy_scale as f64,
-        doc_w,
-        assets.elements,
-        fonts,
-        cache,
-    );
+    let tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, assets.elements, fonts, cache)
+    } else {
+        build_item_affine(
+            item,
+            0.0,
+            0.0,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
     try_composite_cached_layer_quad(
         item,
         lbw * 0.5,

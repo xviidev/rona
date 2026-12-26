@@ -66,7 +66,8 @@ interface RawRonaWasmEngine {
     vw: number,
     vh: number,
     show_canvas: boolean,
-    force: boolean
+    force: boolean,
+    defer_rerender?: boolean
   ): boolean;
   attach_export_canvas?(canvas: HTMLCanvasElement, width: number, height: number): void;
   detach_export_canvas?(): void;
@@ -947,7 +948,7 @@ export async function mountWebGpuRonaEngine(
         }
         return Promise.resolve(true);
       },
-      presentNativeFrame(scale = 1, force = false): Promise<boolean> {
+      presentNativeFrame(scale = 1, force = false, deferRerender = false): Promise<boolean> {
         const ok = engine.present_frame(
           scale,
           layoutRect.dpr,
@@ -956,7 +957,8 @@ export async function mountWebGpuRonaEngine(
           layoutRect.width,
           layoutRect.height,
           layoutRect.visible,
-          force
+          force,
+          deferRerender
         );
         return Promise.resolve(ok);
       },

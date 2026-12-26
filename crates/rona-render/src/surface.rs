@@ -36,6 +36,8 @@ pub struct PresentParams {
     pub viewport_rect: [f32; 4],
     /// Physical pixel rectangle `[x, y, w, h]` of the document canvas inside the window.
     pub scene_rect: [f32; 4],
+    /// Physical pixel rectangle `[x, y, w, h]` covered by `canvas_tex` (defaults to `scene_rect` when empty).
+    pub canvas_rect: [f32; 4],
     /// Document background fill color in sRGB `0.0..=1.0` RGBA.
     pub scene_bg_rgba: [f32; 4],
     /// Stage backdrop fill color in sRGB `0.0..=1.0` RGBA (default `#09090b`).
@@ -58,6 +60,7 @@ impl Default for PresentParams {
         Self {
             viewport_rect: [0.0, 0.0, 1.0, 1.0],
             scene_rect: [0.0, 0.0, 1.0, 1.0],
+            canvas_rect: [0.0, 0.0, 0.0, 0.0],
             scene_bg_rgba: [14.0 / 255.0, 19.0 / 255.0, 31.0 / 255.0, 1.0],
             stage_bg_rgba: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             dpr: 1.0,
@@ -74,6 +77,7 @@ impl Default for PresentParams {
 struct BlitUniforms {
     viewport_rect: [f32; 4],
     scene_rect: [f32; 4],
+    canvas_rect: [f32; 4],
     scene_bg: [f32; 4],
     stage_bg: [f32; 4],
     /// `[dpr, is_srgb_surface (0/1), show_canvas (0/1), has_texture (0/1)]`
@@ -94,6 +98,7 @@ struct GizmoHandleGpu {
 struct BlitUniforms {
     viewport_rect: vec4<f32>,
     scene_rect: vec4<f32>,
+    canvas_rect: vec4<f32>,
     scene_bg: vec4<f32>,
     stage_bg: vec4<f32>,
     flags: vec4<f32>,
@@ -280,19 +285,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let sh = u.scene_rect.w;
             if (sw > 0.5 && sh > 0.5 && p.x >= sx0 && p.x <= sx0 + sw && p.y >= sy0 && p.y <= sy0 + sh) {
                 color = u.scene_bg.rgb;
-                if (has_tex) {
-                    let uv = clamp((p - vec2<f32>(sx0, sy0)) / vec2<f32>(sw, sh), vec2<f32>(0.0), vec2<f32>(1.0));
+                let cx0 = u.canvas_rect.x;
+                let cy0 = u.canvas_rect.y;
+                let cw = u.canvas_rect.z;
+                let ch = u.canvas_rect.w;
+                if (has_tex && cw > 0.5 && ch > 0.5 && p.x >= cx0 && p.x <= cx0 + cw && p.y >= cy0 && p.y <= cy0 + ch) {
+                    let uv = clamp((p - vec2<f32>(cx0, cy0)) / vec2<f32>(cw, ch), vec2<f32>(0.0), vec2<f32>(1.0));
                     let tex_dims = vec2<f32>(textureDimensions(canvas_tex, 0));
-                    let foot_x = tex_dims.x / max(sw, 1.0);
-                    let foot_y = tex_dims.y / max(sh, 1.0);
+                    let foot_x = tex_dims.x / max(cw, 1.0);
+                    let foot_y = tex_dims.y / max(ch, 1.0);
                     var tex = vec4<f32>(0.0);
                     if (foot_x <= 1.25 && foot_y <= 1.25) {
                         tex = textureSampleLevel(canvas_tex, canvas_sampler, uv, 0.0);
                     } else {
                         let nx = select(1, clamp(i32(ceil(foot_x * 0.6)), 2, 4), foot_x > 1.25);
                         let ny = select(1, clamp(i32(ceil(foot_y * 0.6)), 2, 4), foot_y > 1.25);
-                        let du = 1.0 / max(sw, 1.0);
-                        let dv = 1.0 / max(sh, 1.0);
+                        let du = 1.0 / max(cw, 1.0);
+                        let dv = 1.0 / max(ch, 1.0);
                         for (var iy: i32 = 0; iy < ny; iy = iy + 1) {
                             let oy = (f32(iy) + 0.5) / f32(ny) - 0.5;
                             for (var ix: i32 = 0; ix < nx; ix = ix + 1) {
@@ -354,6 +363,8 @@ pub struct SurfacePresenter {
     blit_bind_group: wgpu::BindGroup,
     has_rendered_frame: bool,
     has_overlay_frame: bool,
+    last_canvas_key: Option<(u32, u32, Option<[u64; 4]>)>,
+    last_canvas_view_rect: Option<[f64; 4]>,
     #[cfg(target_arch = "wasm32")]
     export_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
 }
@@ -574,6 +585,7 @@ impl SurfacePresenter {
         let init_uniform = BlitUniforms {
             viewport_rect: [0.0, 0.0, width.max(1) as f32, height.max(1) as f32],
             scene_rect: [0.0, 0.0, 0.0, 0.0],
+            canvas_rect: [0.0, 0.0, 0.0, 0.0],
             scene_bg: [0.0, 0.0, 0.0, 1.0],
             stage_bg: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             flags: [1.0, if is_srgb_surface { 1.0 } else { 0.0 }, 0.0, 0.0],
@@ -617,6 +629,8 @@ impl SurfacePresenter {
             blit_bind_group,
             has_rendered_frame: false,
             has_overlay_frame: false,
+            last_canvas_key: None,
+            last_canvas_view_rect: None,
             #[cfg(target_arch = "wasm32")]
             export_surface: None,
         })
@@ -794,6 +808,49 @@ impl SurfacePresenter {
 
     pub fn invalidate_canvas(&mut self) {
         self.has_rendered_frame = false;
+        self.last_canvas_key = None;
+        self.last_canvas_view_rect = None;
+    }
+
+    pub fn has_rendered_frame(&self) -> bool {
+        self.has_rendered_frame
+    }
+
+    pub fn canvas_matches_key(&self, key: (u32, u32, Option<[u64; 4]>)) -> bool {
+        self.has_rendered_frame && self.last_canvas_key == Some(key)
+    }
+
+    pub fn set_canvas_key(&mut self, key: (u32, u32, Option<[u64; 4]>)) {
+        self.last_canvas_key = Some(key);
+    }
+
+    pub fn set_canvas_view_rect(&mut self, view_rect: Option<[f64; 4]>) {
+        self.last_canvas_view_rect = view_rect;
+    }
+
+    /// Projects the previously rendered `canvas_tex` onto the current `scene_rect` in screen pixels
+    /// so interactive zoom can blit the cached texture at 60-120fps with zero re-render.
+    pub fn project_cached_canvas_rect(
+        &self,
+        scene_rect: [f32; 4],
+        doc_w: f32,
+        doc_h: f32,
+    ) -> [f32; 4] {
+        let Some([vx, vy, vw, vh]) = self.last_canvas_view_rect else {
+            return scene_rect;
+        };
+        let dw = (doc_w as f64).max(1.0);
+        let dh = (doc_h as f64).max(1.0);
+        let sx = scene_rect[0] as f64;
+        let sy = scene_rect[1] as f64;
+        let sw = scene_rect[2] as f64;
+        let sh = scene_rect[3] as f64;
+        [
+            (sx + (vx / dw) * sw) as f32,
+            (sy + (vy / dh) * sh) as f32,
+            ((vw / dw) * sw).max(1.0) as f32,
+            ((vh / dh) * sh).max(1.0) as f32,
+        ]
     }
 
     pub fn invalidate_overlay(&mut self) {
@@ -895,9 +952,15 @@ impl SurfacePresenter {
         has_overlay_frame: bool,
         params: PresentParams,
     ) -> Result<(), RenderError> {
+        let canvas_rect = if params.canvas_rect[2] > 0.5 && params.canvas_rect[3] > 0.5 {
+            params.canvas_rect
+        } else {
+            params.scene_rect
+        };
         let uniform = BlitUniforms {
             viewport_rect: params.viewport_rect,
             scene_rect: params.scene_rect,
+            canvas_rect,
             scene_bg: params.scene_bg_rgba,
             stage_bg: params.stage_bg_rgba,
             flags: [

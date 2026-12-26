@@ -202,6 +202,7 @@ pub(crate) fn try_composite_gpu_image_quad(
     out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
+    parent_tr: Option<Affine>,
     assets: &AssetStore<'_>,
     engine: &GpuEngine,
     fonts: &mut FontRegistry,
@@ -282,17 +283,31 @@ pub(crate) fn try_composite_gpu_image_quad(
         _ => return Ok(false),
     };
 
-    let tr = build_item_affine(
-        item,
-        0.0,
-        0.0,
-        sx_scale as f64,
-        sy_scale as f64,
-        doc_w,
-        assets.elements,
-        fonts,
-        cache,
-    );
+    let tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(
+            item,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    } else {
+        build_item_affine(
+            item,
+            0.0,
+            0.0,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
     let det = tr.determinant();
     if !det.is_finite() || det.abs() < 1e-10 {
         return Ok(false);

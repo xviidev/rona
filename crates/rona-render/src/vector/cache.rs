@@ -134,7 +134,7 @@ pub(crate) struct RgbaMipLevel {
 /// Converts straight RGBA8 into premultiplied RGBA8 for halo-free Lanczos3 filtering.
 fn straight_to_premul_rgba(src: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
-    for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    for (dst_px, src_px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
         let a = src_px[3] as u32;
         if a == 255 {
             dst_px.copy_from_slice(src_px);
@@ -150,7 +150,7 @@ fn straight_to_premul_rgba(src: &[u8]) -> Vec<u8> {
 
 /// Converts premultiplied RGBA8 back into straight RGBA8 in place.
 fn premul_to_straight_rgba_in_place(buf: &mut [u8]) {
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a > 0 && a < 255 {
             let half = a / 2;
@@ -165,54 +165,107 @@ fn premul_to_straight_rgba_in_place(buf: &mut [u8]) {
     }
 }
 
-/// Decoded static RGBA8 image cached once per asset with dense sqrt(2) Lanczos3 mip pyramid
-/// so extreme downscales (e.g. 2000px logo -> 140px) preserve crisp 1px thin lines & smooth edges
-/// on both Vello (`ImageBrush`) and GPU quad (`video_quad.wgsl`) paths.
+/// Fast integer 2x2 box downsampler operating directly in premultiplied RGBA8 space.
+fn downsample_premul_2x(src: &[u8], sw: u32, sh: u32) -> (u32, u32, Vec<u8>) {
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    let sw_u = sw as usize;
+    let max_x = sw.saturating_sub(1) as usize;
+    let max_y = sh.saturating_sub(1) as usize;
+    for dy in 0..dh as usize {
+        let sy0 = (dy * 2).min(max_y);
+        let sy1 = (sy0 + 1).min(max_y);
+        let row0 = sy0 * sw_u;
+        let row1 = sy1 * sw_u;
+        let out_row = dy * (dw as usize);
+        for dx in 0..dw as usize {
+            let sx0 = (dx * 2).min(max_x);
+            let sx1 = (sx0 + 1).min(max_x);
+            let i0 = (row0 + sx0) * 4;
+            let i1 = (row0 + sx1) * 4;
+            let i2 = (row1 + sx0) * 4;
+            let i3 = (row1 + sx1) * 4;
+            let o = (out_row + dx) * 4;
+            for c in 0..4 {
+                let sum = src[i0 + c] as u32
+                    + src[i1 + c] as u32
+                    + src[i2 + c] as u32
+                    + src[i3 + c] as u32;
+                dst[o + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dw, dh, dst)
+}
+
+/// Builds a single halo-free premultiplied mip level: fast 2x2 box pre-shrinks until `< 2x`
+/// of `(target_w, target_h)`, then finishes with a single `CatmullRom` resize.
+fn build_mip_level(src: &[u8], src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> RgbaMipLevel {
+    let mut cur_buf = straight_to_premul_rgba(src);
+    let mut cur_w = src_w;
+    let mut cur_h = src_h;
+    while cur_w >= target_w.saturating_mul(2) && cur_h >= target_h.saturating_mul(2) {
+        let (nw, nh, next_buf) = downsample_premul_2x(&cur_buf, cur_w, cur_h);
+        cur_w = nw;
+        cur_h = nh;
+        cur_buf = next_buf;
+    }
+    if cur_w != target_w || cur_h != target_h {
+        if let Some(img) = image::RgbaImage::from_raw(cur_w, cur_h, cur_buf) {
+            cur_buf = image::imageops::resize(
+                &img,
+                target_w,
+                target_h,
+                image::imageops::FilterType::CatmullRom,
+            )
+            .into_raw();
+        } else {
+            cur_buf = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
+        }
+    }
+    premul_to_straight_rgba_in_place(&mut cur_buf);
+    RgbaMipLevel {
+        width: target_w,
+        height: target_h,
+        rgba: Arc::new(cur_buf),
+    }
+}
+
+/// Decoded static RGBA8 image cached once per asset with lazy on-demand sqrt(2) mip slots
+/// so initial decode/export startup is 0 ms while extreme downscales stay sharp and halo-free
+/// with permanently stable `Arc<Vec<u8>>` pointers for Vello & GPU texture caches.
+type LazyMipSlot = ((u32, u32), std::sync::OnceLock<RgbaMipLevel>);
+
 #[derive(Clone)]
 pub(crate) struct CachedRgbaImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Arc<Vec<u8>>,
-    pub(crate) mips: Arc<Vec<RgbaMipLevel>>,
+    pub(crate) mips: Arc<Vec<LazyMipSlot>>,
 }
 
 impl CachedRgbaImage {
     pub(crate) fn from_rgba(width: u32, height: u32, raw: Vec<u8>) -> (Self, usize) {
-        let mut total_bytes = raw.len();
+        let base_bytes = raw.len();
         let mut mips = Vec::new();
         if width >= 48 && height >= 48 {
-            let premul_base = straight_to_premul_rgba(&raw);
-            if let Some(base_img) = image::RgbaImage::from_raw(width, height, premul_base) {
-                const SQRT2_INV: f64 = std::f64::consts::FRAC_1_SQRT_2;
-                let mut scale = SQRT2_INV;
-                let mut prev_w = width;
-                let mut prev_h = height;
-                for _ in 0..10 {
-                    let nw = ((width as f64) * scale).round() as u32;
-                    let nh = ((height as f64) * scale).round() as u32;
-                    if nw < 32 || nh < 32 {
-                        break;
-                    }
-                    if nw < prev_w && nh < prev_h {
-                        let resized = image::imageops::resize(
-                            &base_img,
-                            nw,
-                            nh,
-                            image::imageops::FilterType::Lanczos3,
-                        );
-                        let mut level_raw = resized.into_raw();
-                        premul_to_straight_rgba_in_place(&mut level_raw);
-                        total_bytes += level_raw.len();
-                        mips.push(RgbaMipLevel {
-                            width: nw,
-                            height: nh,
-                            rgba: Arc::new(level_raw),
-                        });
-                        prev_w = nw;
-                        prev_h = nh;
-                    }
-                    scale *= SQRT2_INV;
+            const SQRT2_INV: f64 = std::f64::consts::FRAC_1_SQRT_2;
+            let mut scale = SQRT2_INV;
+            let mut prev_w = width;
+            let mut prev_h = height;
+            for _ in 0..10 {
+                let nw = ((width as f64) * scale).round() as u32;
+                let nh = ((height as f64) * scale).round() as u32;
+                if nw < 32 || nh < 32 {
+                    break;
                 }
+                if nw < prev_w && nh < prev_h {
+                    mips.push(((nw, nh), std::sync::OnceLock::new()));
+                    prev_w = nw;
+                    prev_h = nh;
+                }
+                scale *= SQRT2_INV;
             }
         }
         let base = Arc::new(raw);
@@ -223,32 +276,42 @@ impl CachedRgbaImage {
                 rgba: base,
                 mips: Arc::new(mips),
             },
-            total_bytes,
+            base_bytes,
         )
     }
 
-    /// Selects the smallest pre-filtered Lanczos3 mip level that still covers at least `1.0x`
-    /// the rendered pixel size `(target_w, target_h)`, keeping GPU bilinear downscale
-    /// strictly inside `[1.0x .. 1.41x]` (crisp thin lines, zero Nyquist aliasing).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut total = self.rgba.len();
+        for (_, slot) in self.mips.iter() {
+            if let Some(mip) = slot.get() {
+                total += mip.rgba.len();
+            }
+        }
+        total
+    }
+
+    /// Lazily selects (and builds once on demand) the smallest sqrt(2) mip level that still
+    /// covers at least `1.0x` the rendered pixel size `(target_w, target_h)`, keeping GPU
+    /// bilinear downscale strictly inside `[1.0x .. 1.41x]`.
     pub(crate) fn select_mip(&self, target_w: f64, target_h: f64) -> (u32, u32, Arc<Vec<u8>>) {
         if !target_w.is_finite() || !target_h.is_finite() || target_w <= 0.0 || target_h <= 0.0 {
             return (self.width, self.height, Arc::clone(&self.rgba));
         }
-        let min_w = target_w;
-        let min_h = target_h;
-        let mut best_w = self.width;
-        let mut best_h = self.height;
-        let mut best_rgba = &self.rgba;
-        for mip in self.mips.iter() {
-            if (mip.width as f64) >= min_w && (mip.height as f64) >= min_h {
-                best_w = mip.width;
-                best_h = mip.height;
-                best_rgba = &mip.rgba;
+        let mut best_idx: Option<usize> = None;
+        for (idx, ((mw, mh), _)) in self.mips.iter().enumerate() {
+            if (*mw as f64) >= target_w && (*mh as f64) >= target_h {
+                best_idx = Some(idx);
             } else {
                 break;
             }
         }
-        (best_w, best_h, Arc::clone(best_rgba))
+        if let Some(idx) = best_idx {
+            let ((mw, mh), slot) = &self.mips[idx];
+            let mip = slot.get_or_init(|| build_mip_level(&self.rgba, self.width, self.height, *mw, *mh));
+            return (mip.width, mip.height, Arc::clone(&mip.rgba));
+        }
+        (self.width, self.height, Arc::clone(&self.rgba))
     }
 }
 
@@ -353,7 +416,7 @@ impl VectorCache {
             let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta.and_then(|m| m.modified().ok());
             if cached_len == file_len && cached_mtime == mtime {
-                let bytes = hit.rgba.len();
+                let bytes = hit.estimated_bytes();
                 self.disk_images
                     .insert(key, bytes, (now, cached_len, cached_mtime, hit.clone()));
                 return Some(hit);

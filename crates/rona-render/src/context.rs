@@ -17,6 +17,8 @@ pub struct RenderConfig {
     pub doc_height: u32,
     pub out_width: u32,
     pub out_height: u32,
+    /// Optional document-space camera crop `[doc_x0, doc_y0, doc_vw, doc_vh]` mapped to `(0..out_w, 0..out_h)`.
+    pub view_rect: Option<[f64; 4]>,
     pub background_hex: Option<String>,
     pub bt709: bool,
     pub cache_budget_bytes: usize,
@@ -29,6 +31,7 @@ impl Default for RenderConfig {
             doc_height: 1080,
             out_width: 1920,
             out_height: 1080,
+            view_rect: None,
             background_hex: None,
             bt709: true,
             cache_budget_bytes: 512 * 1024 * 1024,
@@ -175,6 +178,11 @@ impl RenderContext {
         self.config.doc_height = doc_h.max(1);
         self.config.out_width = out_w.max(1);
         self.config.out_height = out_h.max(1);
+        self.config.view_rect = None;
+    }
+
+    pub fn set_view_rect(&mut self, view_rect: Option<[f64; 4]>) {
+        self.config.view_rect = view_rect;
     }
 
     pub fn set_background_hex(&mut self, bg_hex: Option<String>) {
@@ -246,6 +254,7 @@ impl RenderContext {
             dh,
             w,
             h,
+            self.config.view_rect,
             bg_hex,
             assets,
             frames,
@@ -266,7 +275,7 @@ impl RenderContext {
                     base_color_rgba[3] as f64 / 255.0,
                 ];
                 self.engine
-                    .render_vello_scene_into_texture_view(&scene, target_view, w, h, base_color, vello::AaConfig::Area)
+                    .render_vello_scene_into_texture_view(&scene, target_view, w, h, base_color, vello::AaConfig::Msaa16)
                     .map_err(RenderError::Gpu)
             }
             BuiltFrame::GpuAccumulated { width, height } => self
@@ -356,6 +365,7 @@ impl RenderContext {
             dh,
             w,
             h,
+            self.config.view_rect,
             bg_hex,
             assets,
             frames,
@@ -443,6 +453,7 @@ impl RenderContext {
             dh,
             w,
             h,
+            None,
             bg_hex,
             assets,
             frames_opt,

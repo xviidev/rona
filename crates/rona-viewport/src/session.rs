@@ -29,6 +29,17 @@ pub enum ViewportError {
     Render(#[from] RenderError),
 }
 
+/// Computed camera-crop render plan shared by Desktop (`SurfacePresenter`) and Web/WASM.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportCropPlan {
+    pub visible: bool,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub canvas_rect: [f32; 4],
+    pub view_rect: Option<[f64; 4]>,
+    pub cache_key: (u32, u32, Option<[u64; 4]>),
+}
+
 #[derive(Debug, Clone)]
 struct TextDragOrigin {
     font_size: f32,
@@ -818,10 +829,68 @@ impl ViewportSession {
                     }
                     self.sync_cursor_event(&mut events);
                 } else if !pan && self.pen_drawing_armed && self.vector_edit.is_none() {
-                    let world_pt = self.camera.screen_to_world(pos);
-                    let _nid = self.spawn_pen_path_node(world_pt, &mut events);
-                    // Evaluasi segera agar drag pertama Pen langsung bisa tarik outgoing handle
                     let _ = self.evaluate();
+                    let world_pt = self.camera.screen_to_world(pos);
+                    // Gaya Illustrator: bila mengklik tepat di atas anchor/handle/segmen path yang sudah ada,
+                    // masuk ke mode edit Pen pada path tersebut daripada membuat layer path baru.
+                    let existing_hit = self.cached_plan.as_ref().and_then(|plan| {
+                        let probe = VectorEditState::new(Uuid::nil(), VectorEditTool::Pen);
+                        for item in plan.items.iter().rev() {
+                            if item.locked {
+                                continue;
+                            }
+                            let Some(node) = find_node_ref(&self.scene.root, item.node_id) else {
+                                continue;
+                            };
+                            let Content::Shape(ShapeGeometry::Path {
+                                view_box,
+                                network: Some(net),
+                                ..
+                            }) = &node.content
+                            else {
+                                continue;
+                            };
+                            let xf = VectorTransform::from_item(item, *view_box);
+                            if probe.hit_test(pos, net, &xf, &self.camera).is_some() {
+                                return Some((item.node_id, xf));
+                            }
+                        }
+                        None
+                    });
+                    if let Some((nid, xf)) = existing_hit {
+                        self.gizmo.set_selection(vec![nid]);
+                        let mut ve = VectorEditState::new(nid, VectorEditTool::Pen);
+                        let mut changed = false;
+                        if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                ref mut d,
+                                network: Some(ref mut net),
+                                ..
+                            }) = node.content
+                            {
+                                changed = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
+                                if changed {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
+                            }
+                        }
+                        self.vector_edit = Some(ve);
+                        self.pen_drawing_armed = false;
+                        if changed {
+                            self.vector_edit_dirty = true;
+                            self.mark_dirty();
+                        }
+                        let _ = self.evaluate();
+                        events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
+                        events.push(ViewportEvent::VectorEditChanged {
+                            node_id: Some(nid),
+                            tool: Some(VectorEditTool::Pen),
+                        });
+                    } else {
+                        let _nid = self.spawn_pen_path_node(world_pt, &mut events);
+                        // Evaluasi segera agar drag pertama Pen langsung bisa tarik outgoing handle
+                        let _ = self.evaluate();
+                    }
                     self.sync_cursor_event(&mut events);
                 } else if !pan && self.direct_selection_armed && self.vector_edit.is_none() {
                     let _ = self.evaluate();
@@ -1841,12 +1910,133 @@ impl ViewportSession {
         )
     }
 
+    /// Computes the exact integer-snapped visible camera crop (`scene_rect ∩ viewport_rect`)
+    /// so zoomed-in viewports render only visible physical pixels (0-pixel drift vs SDF gizmos).
+    pub fn compute_viewport_crop(
+        &mut self,
+        viewport_rect: [f32; 4],
+        scene_rect: [f32; 4],
+        scale: f32,
+    ) -> ViewportCropPlan {
+        let _ = self.evaluate();
+        let has_active_transition = self.cached_plan.as_ref().is_some_and(|p| {
+            p.items.iter().any(|it| {
+                it.opacity > 0.004 && matches!(it.content, rona_core::ResolvedContent::Transition(_))
+            })
+        });
+        let vx0 = viewport_rect[0];
+        let vy0 = viewport_rect[1];
+        let vx1 = vx0 + viewport_rect[2].max(0.0);
+        let vy1 = vy0 + viewport_rect[3].max(0.0);
+        let sx0 = scene_rect[0];
+        let sy0 = scene_rect[1];
+        let sw = scene_rect[2].max(1.0);
+        let sh = scene_rect[3].max(1.0);
+        let sx1 = sx0 + sw;
+        let sy1 = sy0 + sh;
+
+        if sx1 <= vx0 || sy1 <= vy0 || sx0 >= vx1 || sy0 >= vy1 {
+            return ViewportCropPlan {
+                visible: false,
+                out_w: 1,
+                out_h: 1,
+                canvas_rect: [0.0; 4],
+                view_rect: None,
+                cache_key: (0, 0, None),
+            };
+        }
+
+        let overflows_viewport =
+            sx0 < vx0 - 1.0 || sy0 < vy0 - 1.0 || sx1 > vx1 + 1.0 || sy1 > vy1 + 1.0;
+
+        if overflows_viewport && !has_active_transition {
+            let cx0 = sx0.max(vx0).floor();
+            let cy0 = sy0.max(vy0).floor();
+            let cx1 = sx1.min(vx1).ceil();
+            let cy1 = sy1.min(vy1).ceil();
+            if cx1 <= cx0 || cy1 <= cy0 {
+                return ViewportCropPlan {
+                    visible: false,
+                    out_w: 1,
+                    out_h: 1,
+                    canvas_rect: [0.0; 4],
+                    view_rect: None,
+                    cache_key: (0, 0, None),
+                };
+            }
+            let vis_w = (cx1 - cx0).max(1.0);
+            let vis_h = (cy1 - cy0).max(1.0);
+            let doc_w = self.scene.width.max(1) as f64;
+            let doc_h = self.scene.height.max(1) as f64;
+            let doc_x0 = ((cx0 - sx0) as f64 / sw as f64) * doc_w;
+            let doc_y0 = ((cy0 - sy0) as f64 / sh as f64) * doc_h;
+            let doc_vw = ((cx1 - cx0) as f64 / sw as f64) * doc_w;
+            let doc_vh = ((cy1 - cy0) as f64 / sh as f64) * doc_h;
+            let s = if scale.is_finite() {
+                (scale * self.preview_quality.factor()).clamp(0.25, 2.0)
+            } else {
+                self.preview_quality.factor()
+            };
+            let out_w = (vis_w * s).round().clamp(1.0, 3840.0) as u32;
+            let out_h = (vis_h * s).round().clamp(1.0, 3840.0) as u32;
+            let q = |v: f64| -> u64 { (v * 10_000.0).round() as i64 as u64 };
+            let vr = [doc_x0, doc_y0, doc_vw, doc_vh];
+            return ViewportCropPlan {
+                visible: true,
+                out_w,
+                out_h,
+                canvas_rect: [cx0, cy0, vis_w, vis_h],
+                view_rect: Some(vr),
+                cache_key: (out_w, out_h, Some([q(vr[0]), q(vr[1]), q(vr[2]), q(vr[3])])),
+            };
+        }
+
+        // Render 1:1 terhadap piksel fisik `scene_rect` saat dokumen masih muat di viewport
+        // agar vektor & teks tetap tajam di zoom rendah/menengah (tanpa blur upscale maupun aliasing downscale).
+        let s = if scale.is_finite() {
+            (scale * self.preview_quality.factor()).clamp(0.25, 2.0)
+        } else {
+            self.preview_quality.factor()
+        };
+        let target_w = sw * s;
+        let target_h = sh * s;
+        let max_dim = target_w.max(target_h);
+        let fit = if max_dim > 3840.0 {
+            3840.0 / max_dim
+        } else {
+            1.0
+        };
+        let out_w = (target_w * fit).round().max(1.0) as u32;
+        let out_h = (target_h * fit).round().max(1.0) as u32;
+        ViewportCropPlan {
+            visible: true,
+            out_w,
+            out_h,
+            canvas_rect: scene_rect,
+            view_rect: None,
+            cache_key: (out_w, out_h, None),
+        }
+    }
+
     /// Merender frame aktif langsung ke `wgpu::TextureView` pada ukuran output tertentu `(out_w, out_h)`
     /// (zero-copy, zero CPU readback — untuk native `SurfacePresenter` Tauri & WebGPU).
     pub fn render_to_texture_scaled(
         &mut self,
         out_w: u32,
         out_h: u32,
+        video_provider: Option<&mut dyn FrameProvider>,
+        assets: &AssetStore<'_>,
+        target_view: &wgpu::TextureView,
+    ) -> Result<(), ViewportError> {
+        self.render_to_texture_view(out_w, out_h, None, video_provider, assets, target_view)
+    }
+
+    /// Merender area kamera `view_rect` (atau seluruh dokumen bila `None`) langsung ke `wgpu::TextureView`.
+    pub fn render_to_texture_view(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        view_rect: Option<[f64; 4]>,
         video_provider: Option<&mut dyn FrameProvider>,
         assets: &AssetStore<'_>,
         target_view: &wgpu::TextureView,
@@ -1859,6 +2049,7 @@ impl ViewportSession {
         let mut tr_provider = rona_render::SceneTransitionProvider::new(&self.scene, video_provider);
         let renderer = self.renderer.as_mut().expect("renderer initialized");
         renderer.resize(doc_w, doc_h, out_w.max(1), out_h.max(1));
+        renderer.set_view_rect(view_rect);
         renderer.render_to_texture(&plan, Some(&mut tr_provider), assets, target_view)?;
         self.dirty_render = false;
         Ok(())

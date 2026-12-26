@@ -163,7 +163,7 @@ fn set_viewport_surface_layout(
         return Ok(false);
     };
     let ctrl = editors.active_mut();
-    ctrl.render_to_surface(presenter, viewport_rect, dpr_safe, 1.0, show_canvas, false)?;
+    ctrl.render_to_surface(presenter, viewport_rect, dpr_safe, 1.0, show_canvas, false, false)?;
     Ok(true)
 }
 
@@ -173,6 +173,7 @@ fn set_viewport_surface_layout(
 fn present_native_frame(
     scale: Option<f32>,
     force: Option<bool>,
+    defer_rerender: Option<bool>,
     state: State<'_, AppState>,
     native: State<'_, NativeViewportState>,
 ) -> Result<bool, String> {
@@ -192,6 +193,7 @@ fn present_native_frame(
         scale.unwrap_or(1.0),
         show_canvas,
         force.unwrap_or(false),
+        defer_rerender.unwrap_or(false),
     )?;
     Ok(true)
 }

@@ -651,6 +651,7 @@ impl StudioController {
 
     /// Merender frame langsung ke tekstur GPU `SurfacePresenter` (bila kotor/dipaksa) lalu melakukan
     /// blit langsung ke `wgpu::Surface` jendela Tauri tanpa readback CPU maupun transfer IPC frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_surface(
         &mut self,
         presenter: &mut rona_render::SurfacePresenter,
@@ -659,6 +660,7 @@ impl StudioController {
         scale: f32,
         show_canvas: bool,
         force_rerender: bool,
+        defer_rerender: bool,
     ) -> Result<(), String> {
         let stage_bg = [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0];
         if !show_canvas {
@@ -691,16 +693,50 @@ impl StudioController {
             self.attach_shared_renderer(ctx);
         }
 
-        if force_rerender || self.core.session.needs_render() {
+        let crop = self
+            .core
+            .session
+            .compute_viewport_crop(viewport_rect, scene_rect, scale);
+        let scrub_updated = !self.core.session.clock.is_playing && self.media.take_scrub_updated();
+        let can_defer_blit = defer_rerender
+            && !force_rerender
+            && !scrub_updated
+            && !self.core.session.needs_render()
+            && presenter.has_rendered_frame();
+        let present_canvas_rect = if crop.visible
+            && !can_defer_blit
+            && (force_rerender
+                || scrub_updated
+                || self.core.session.needs_render()
+                || !presenter.canvas_matches_key(crop.cache_key))
+        {
             self.media.set_playing(self.core.session.clock.is_playing);
             let assets = self.media.as_asset_store();
             let mut video_provider = self.media.clone_provider();
-            let (out_w, out_h) = self.core.session.compute_scaled_dims(scale);
-            let target_view = presenter.ensure_canvas_texture(out_w, out_h);
-            self.core.session
-                .render_to_texture_scaled(out_w, out_h, Some(&mut video_provider), &assets, target_view)
+            let target_view = presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
+            self.core
+                .session
+                .render_to_texture_view(
+                    crop.out_w,
+                    crop.out_h,
+                    crop.view_rect,
+                    Some(&mut video_provider),
+                    &assets,
+                    target_view,
+                )
                 .map_err(|e| e.to_string())?;
-        }
+            presenter.set_canvas_key(crop.cache_key);
+            presenter.set_canvas_view_rect(crop.view_rect);
+            crop.canvas_rect
+        } else if can_defer_blit {
+            presenter.project_cached_canvas_rect(
+                scene_rect,
+                self.core.session.scene.width.max(1) as f32,
+                self.core.session.scene.height.max(1) as f32,
+            )
+        } else {
+            crop.canvas_rect
+        };
 
         let show_overlay = !self.core.session.clock.is_playing;
         let (handles, handle_count) = if show_overlay {
@@ -725,6 +761,7 @@ impl StudioController {
             .present(rona_render::PresentParams {
                 viewport_rect,
                 scene_rect,
+                canvas_rect: present_canvas_rect,
                 scene_bg_rgba: scene_bg,
                 stage_bg_rgba: stage_bg,
                 dpr: dpr_safe,

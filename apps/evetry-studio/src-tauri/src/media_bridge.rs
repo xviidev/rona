@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rona_audio::{compute_waveform_peaks, decode_file_to_48k_stereo, AudioSampleBuffer};
@@ -213,6 +213,7 @@ pub struct StudioMediaStore {
     native_nv12_cache: Arc<Mutex<HashMap<(Uuid, i64), NativeNv12Entry>>>,
     stream_pool: Arc<Mutex<rona_media::VideoStreamPool>>,
     is_playing: Arc<AtomicBool>,
+    last_seen_scrub_gen: Arc<AtomicU64>,
     export_mode: bool,
 }
 
@@ -228,6 +229,17 @@ impl StudioMediaStore {
                 pool.pause_streams();
             }
         }
+    }
+
+    /// Mengembalikan `true` jika background scrub worker baru saja selesai mendecode frame exact.
+    pub fn take_scrub_updated(&self) -> bool {
+        let current = self
+            .stream_pool
+            .lock()
+            .map(|p| p.scrub_generation())
+            .unwrap_or(0);
+        let prev = self.last_seen_scrub_gen.swap(current, Ordering::Relaxed);
+        current != prev
     }
 
     pub fn clear(&mut self) {
@@ -427,6 +439,7 @@ impl StudioMediaStore {
             native_nv12_cache: Arc::clone(&self.native_nv12_cache),
             stream_pool: Arc::clone(&self.stream_pool),
             is_playing: Arc::clone(&self.is_playing),
+            last_seen_scrub_gen: Arc::clone(&self.last_seen_scrub_gen),
             export_mode: self.export_mode,
         }
     }
@@ -442,6 +455,7 @@ impl StudioMediaStore {
             native_nv12_cache: Arc::new(Mutex::new(HashMap::new())),
             stream_pool: Arc::new(Mutex::new(rona_media::VideoStreamPool::default())),
             is_playing: Arc::new(AtomicBool::new(false)),
+            last_seen_scrub_gen: Arc::new(AtomicU64::new(0)),
             export_mode: true,
         }
     }
@@ -501,16 +515,19 @@ impl FrameProvider for StudioMediaStore {
         if let Ok(mut pool) = self.stream_pool.lock() {
             let sampled = if self.export_mode {
                 pool.sample_frame_exact(asset_id, &info.path, media_time.max(0.0), width.max(2), height.max(2), false)
+                    .map(|f| (f, true))
             } else {
-                pool.sample_frame_nonblocking(asset_id, &info.path, media_time.max(0.0), width.max(2), height.max(2), false, playing)
+                pool.sample_frame_nonblocking_ex(asset_id, &info.path, media_time.max(0.0), width.max(2), height.max(2), false, playing)
             };
-            if let Some(frame) = sampled {
+            if let Some((frame, is_exact)) = sampled {
                 if let Some(arc) = frame.into_rgba8() {
-                    if let Ok(mut cache) = self.frame_cache.lock() {
-                        if cache.len() > 96 {
-                            cache.clear();
+                    if is_exact {
+                        if let Ok(mut cache) = self.frame_cache.lock() {
+                            if cache.len() > 96 {
+                                cache.clear();
+                            }
+                            cache.insert(key, Arc::clone(&arc));
                         }
-                        cache.insert(key, Arc::clone(&arc));
                     }
                     return Some(arc);
                 }
@@ -571,16 +588,19 @@ impl FrameProvider for StudioMediaStore {
         if let Ok(mut pool) = self.stream_pool.lock() {
             let sampled = if self.export_mode {
                 pool.sample_frame_exact(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, false)
+                    .map(|f| (f, true))
             } else {
-                pool.sample_frame_nonblocking(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, false, playing)
+                pool.sample_frame_nonblocking_ex(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, false, playing)
             };
-            if let Some(frame) = sampled {
+            if let Some((frame, is_exact)) = sampled {
                 let fw = frame.width;
                 let fh = frame.height;
                 if let Some(arc) = frame.into_rgba8() {
-                    if let Ok(mut cache) = self.native_rgba_cache.lock() {
-                        evict_oldest_buckets(&mut cache, 96, 24);
-                        cache.insert(key, (fw, fh, Arc::clone(&arc)));
+                    if is_exact {
+                        if let Ok(mut cache) = self.native_rgba_cache.lock() {
+                            evict_oldest_buckets(&mut cache, 96, 24);
+                            cache.insert(key, (fw, fh, Arc::clone(&arc)));
+                        }
                     }
                     return Some((fw, fh, arc));
                 }
@@ -615,6 +635,12 @@ impl FrameProvider for StudioMediaStore {
         height: u32,
         fit: MediaFit,
     ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        // Pada mode preview, selalu delegasikan ke `sample_video_frame_nv12_native` (resolusi konstan
+        // `preview_video_dims` + hardware bilinear scaling di GPU) agar zoom/resize tidak pernah
+        // me-restart dekoder FFmpeg maupun mengosongkan cache frame.
+        if !self.export_mode {
+            return None;
+        }
         if width < 4 || height < 2 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
             return None;
         }
@@ -691,17 +717,20 @@ impl FrameProvider for StudioMediaStore {
         if let Ok(mut pool) = self.stream_pool.lock() {
             let sampled = if self.export_mode {
                 pool.sample_frame_exact(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, true)
+                    .map(|f| (f, true))
             } else {
-                pool.sample_frame_nonblocking(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, true, playing)
+                pool.sample_frame_nonblocking_ex(asset_id, &info.path, media_time.max(0.0), nat_w, nat_h, true, playing)
             };
-            if let Some(frame) = sampled {
+            if let Some((frame, is_exact)) = sampled {
                 if let rona_media::VideoPixelFormat::Nv12 { bt709, tv_range } = frame.format {
                     let w = frame.width;
                     let h = frame.height;
                     let arc = frame.data;
-                    if let Ok(mut cache) = self.native_nv12_cache.lock() {
-                        evict_oldest_buckets(&mut cache, 96, 24);
-                        cache.insert(key, (w, h, Arc::clone(&arc), bt709, tv_range));
+                    if is_exact {
+                        if let Ok(mut cache) = self.native_nv12_cache.lock() {
+                            evict_oldest_buckets(&mut cache, 96, 24);
+                            cache.insert(key, (w, h, Arc::clone(&arc), bt709, tv_range));
+                        }
                     }
                     return Some((w, h, arc, bt709, tv_range));
                 }

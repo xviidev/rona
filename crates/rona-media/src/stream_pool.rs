@@ -182,6 +182,7 @@ pub struct VideoStreamPool {
     scrub_queue: Arc<(Mutex<VecDeque<ScrubReq>>, Condvar)>,
     #[allow(clippy::type_complexity)]
     in_flight: Arc<Mutex<Vec<(Uuid, i64, u32, u32, bool)>>>,
+    scrub_completed_gen: Arc<AtomicU64>,
     workers_started: bool,
 }
 
@@ -205,8 +206,13 @@ impl VideoStreamPool {
             export_streams: HashMap::new(),
             scrub_queue: Arc::new((Mutex::new(VecDeque::new()), Condvar::new())),
             in_flight: Arc::new(Mutex::new(Vec::new())),
+            scrub_completed_gen: Arc::new(AtomicU64::new(0)),
             workers_started: false,
         }
+    }
+
+    pub fn scrub_generation(&self) -> u64 {
+        self.scrub_completed_gen.load(Ordering::Relaxed)
     }
 
     fn ensure_scrub_workers(&mut self) {
@@ -218,6 +224,7 @@ impl VideoStreamPool {
             let queue = Arc::clone(&self.scrub_queue);
             let cache = Arc::clone(&self.cache);
             let in_flight = Arc::clone(&self.in_flight);
+            let scrub_gen = Arc::clone(&self.scrub_completed_gen);
             std::thread::spawn(move || loop {
                 let req = {
                     let (lock, cvar) = &*queue;
@@ -253,6 +260,7 @@ impl VideoStreamPool {
                                 if let Ok(mut c) = cache.lock() {
                                     c.insert(asset_id, bucket, w, h, prefer_nv12, f);
                                 }
+                                scrub_gen.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -428,7 +436,11 @@ impl VideoStreamPool {
                 let Some(decoded) = stream.next_frame() else {
                     break;
                 };
-                let out_bucket = bucket + frame_idx;
+                let out_bucket = if decoded.pts_secs.is_finite() && decoded.pts_secs >= 0.0 {
+                    (decoded.pts_secs * DEFAULT_STREAM_FPS as f64).round() as i64
+                } else {
+                    bucket + frame_idx
+                };
                 last_bucket.store(out_bucket, Ordering::Relaxed);
                 frame_idx += 1;
 
@@ -509,6 +521,31 @@ impl VideoStreamPool {
         prefer_nv12: bool,
         is_playing: bool,
     ) -> Option<DecodedVideoFrame> {
+        self.sample_frame_nonblocking_ex(
+            asset_id,
+            path,
+            time_secs,
+            width,
+            height,
+            prefer_nv12,
+            is_playing,
+        )
+        .map(|(frame, _)| frame)
+    }
+
+    /// Sama seperti `sample_frame_nonblocking`, namun turut mengembalikan `is_exact` agar
+    /// pemanggil tidak menyimpan frame fallback (`near_hit`) ke cache lokal untuk `bucket` target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_frame_nonblocking_ex(
+        &mut self,
+        asset_id: Uuid,
+        path: &Path,
+        time_secs: f64,
+        width: u32,
+        height: u32,
+        prefer_nv12: bool,
+        is_playing: bool,
+    ) -> Option<(DecodedVideoFrame, bool)> {
         let _ = active_backend()?;
         let (target_w, target_h) = if prefer_nv12 {
             ((width & !3).max(4), (height & !1).max(2))
@@ -525,6 +562,20 @@ impl VideoStreamPool {
         let (exact_hit, near_hit) = if let Ok(mut c) = self.cache.lock() {
             if let Some(hit) = c.get(asset_id, bucket, target_w, target_h, prefer_nv12) {
                 (Some(hit), None)
+            } else if is_playing {
+                if let Some(adj) = c.get_nearest(asset_id, bucket, target_w, target_h, prefer_nv12, 1) {
+                    (Some(adj), None)
+                } else {
+                    let near = c.get_nearest(
+                        asset_id,
+                        bucket,
+                        target_w,
+                        target_h,
+                        prefer_nv12,
+                        PLAYBACK_STALE_BUCKETS,
+                    );
+                    (None, near)
+                }
             } else {
                 let near = c.get_nearest(
                     asset_id,
@@ -541,13 +592,13 @@ impl VideoStreamPool {
         };
 
         if let Some(hit) = exact_hit {
-            return Some(hit);
+            return Some((hit, true));
         }
         if let Some(near) = near_hit {
             if !is_playing {
                 self.enqueue_scrub(asset_id, path, bucket, t, target_w, target_h, prefer_nv12);
             }
-            return Some(near);
+            return Some((near, false));
         }
 
         // Cold start pertama (belum ada frame sama sekali di cache):
@@ -571,7 +622,7 @@ impl VideoStreamPool {
                     if let Ok(mut c) = self.cache.lock() {
                         c.insert(asset_id, bucket, target_w, target_h, prefer_nv12, f.clone());
                     }
-                    return Some(f);
+                    return Some((f, true));
                 }
             }
         }

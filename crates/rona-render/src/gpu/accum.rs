@@ -169,7 +169,7 @@ impl GpuEngine {
                             base_color: vello::peniko::Color::TRANSPARENT,
                             width: w,
                             height: h,
-                            antialiasing_method: vello::AaConfig::Area,
+                            antialiasing_method: vello::AaConfig::Msaa16,
                         },
                     )
                     .map_err(|e| format!("Vello render error: {e:?}"))?;

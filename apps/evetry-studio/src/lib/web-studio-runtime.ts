@@ -50,7 +50,7 @@ export interface WasmStudioEngineAdapter {
     dpr: number,
     visible: boolean
   ): Promise<boolean>;
-  presentNativeFrame?(scale?: number, force?: boolean): Promise<boolean>;
+  presentNativeFrame?(scale?: number, force?: boolean, deferRerender?: boolean): Promise<boolean>;
   importBrowserMedia?(files: File[], addToTimeline: boolean): Promise<StudioState>;
   exportVideo?(
     state: StudioState,
@@ -831,9 +831,9 @@ export const webStudioRuntime = {
     return Promise.resolve(false);
   },
 
-  presentNativeFrame(scale = 1.0, force = false): Promise<boolean> {
+  presentNativeFrame(scale = 1.0, force = false, deferRerender = false): Promise<boolean> {
     if (registeredWasmEngine?.presentNativeFrame) {
-      return registeredWasmEngine.presentNativeFrame(scale, force);
+      return registeredWasmEngine.presentNativeFrame(scale, force, deferRerender);
     }
     return Promise.resolve(false);
   },

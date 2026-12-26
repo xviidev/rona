@@ -404,6 +404,52 @@ impl VectorNetwork {
         self.regions.clear();
     }
 
+    /// Menghapus anchor interior `v_idx` gaya Adobe Illustrator (Pen `-`):
+    /// bila vertex terhubung tepat ke 2 segmen dengan 2 tetangga berbeda, kedua tetangga
+    /// disambung ulang dalam satu segmen kubik agar kontur tetap utuh.
+    pub fn dissolve_vertex(&mut self, v_idx: usize) -> bool {
+        if v_idx >= self.vertices.len() {
+            return false;
+        }
+        let incident: Vec<(usize, VectorSegment)> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.start == v_idx || s.end == v_idx)
+            .map(|(i, s)| (i, *s))
+            .collect();
+        if incident.len() == 2 {
+            let s0 = incident[0].1;
+            let s1 = incident[1].1;
+            let (n0, t0) = if s0.start == v_idx {
+                (s0.end, s0.tangent_end)
+            } else {
+                (s0.start, s0.tangent_start)
+            };
+            let (n1, t1) = if s1.start == v_idx {
+                (s1.end, s1.tangent_end)
+            } else {
+                (s1.start, s1.tangent_start)
+            };
+            if n0 != n1 && n0 != v_idx && n1 != v_idx {
+                let adj = |idx: usize| if idx > v_idx { idx - 1 } else { idx };
+                self.remove_vertex(v_idx);
+                let a = adj(n0);
+                let b = adj(n1);
+                let exists = self
+                    .segments
+                    .iter()
+                    .any(|s| (s.start == a && s.end == b) || (s.start == b && s.end == a));
+                if !exists {
+                    self.add_segment(a, b, t0, t1);
+                }
+                return true;
+            }
+        }
+        self.remove_vertex(v_idx);
+        true
+    }
+
     /// Mengembalikan bounding box `[min_x, min_y, width, height]` dari semua vertex & handle.
     pub fn bounding_box(&self) -> Option<[f32; 4]> {
         if self.vertices.is_empty() {

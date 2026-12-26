@@ -37,6 +37,68 @@ pub(crate) enum BuiltFrame {
     PreRenderedRgba(Vec<u8>),
 }
 
+fn item_outside_view_rect(item: &rona_core::RenderItem, vx0: f64, vy0: f64, vdw: f64, vdh: f64) -> bool {
+    match &item.content {
+        ResolvedContent::Effect(_)
+        | ResolvedContent::Transition(_)
+        | ResolvedContent::Composition { .. }
+        | ResolvedContent::Empty => return false,
+        ResolvedContent::Text(doc) if doc.path.is_some() => return false,
+        _ => {}
+    }
+    if item.style.warp.as_ref().is_some_and(|w| w.is_valid()) {
+        return false;
+    }
+    let wb = &item.world_bounds;
+    if !wb.min_x.is_finite()
+        || !wb.min_y.is_finite()
+        || !wb.max_x.is_finite()
+        || !wb.max_y.is_finite()
+    {
+        return false;
+    }
+    let max_stroke = item
+        .style
+        .strokes
+        .iter()
+        .map(|s| s.width as f64)
+        .fold(0.0_f64, f64::max);
+    let mut max_shadow = item
+        .style
+        .shadows
+        .iter()
+        .filter(|sh| !sh.inset)
+        .map(|sh| {
+            sh.blur as f64 * 3.0
+                + (sh.offset.x.abs().max(sh.offset.y.abs()) as f64)
+                + (sh.spread.abs() as f64)
+        })
+        .fold(0.0_f64, f64::max);
+    let mut text_margin = 0.0_f64;
+    if let ResolvedContent::Text(doc) = &item.content {
+        let max_span_scale = doc
+            .spans
+            .iter()
+            .map(|sp| sp.scale as f64)
+            .fold(1.0_f64, f64::max);
+        for sp in &doc.spans {
+            if let Some(sh) = &sp.drop_shadow {
+                let sm = sh.blur as f64 * 3.0
+                    + (sh.offset.x.abs().max(sh.offset.y.abs()) as f64)
+                    + (sh.spread.abs() as f64);
+                max_shadow = max_shadow.max(sm);
+            }
+        }
+        text_margin = (doc.font_size as f64) * (0.65 + (max_span_scale - 1.0).max(0.0) * 1.5) + 16.0;
+    }
+    let margin = max_stroke * 2.0 + max_shadow + text_margin + 4.0;
+    let ix0 = wb.min_x as f64 - margin;
+    let iy0 = wb.min_y as f64 - margin;
+    let ix1 = wb.max_x as f64 + margin;
+    let iy1 = wb.max_y as f64 + margin;
+    ix1 < vx0 || ix0 > vx0 + vdw || iy1 < vy0 || iy0 > vy0 + vdh
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_render_plan<'f>(
     plan: &RenderPlan,
@@ -44,6 +106,7 @@ pub(crate) fn execute_render_plan<'f>(
     doc_h: u32,
     out_w: u32,
     out_h: u32,
+    view_rect: Option<[f64; 4]>,
     bg_hex: Option<&str>,
     assets: &AssetStore<'_>,
     mut frames: Option<&mut (dyn FrameProvider + 'f)>,
@@ -57,32 +120,48 @@ pub(crate) fn execute_render_plan<'f>(
     let dh = doc_h.max(1);
     let w = out_w.max(1);
     let h = out_h.max(1);
-    let sx_scale = w as f32 / dw as f32;
-    let sy_scale = h as f32 / dh as f32;
+    let (vx0, vy0, vdw, vdh, root_tr) = match view_rect {
+        Some([x0, y0, vw, vh]) if vw.is_finite() && vh.is_finite() && vw > 1e-3 && vh > 1e-3 => {
+            let sx = w as f64 / vw;
+            let sy = h as f64 / vh;
+            (
+                x0,
+                y0,
+                vw,
+                vh,
+                Some(vello::kurbo::Affine::scale_non_uniform(sx, sy) * vello::kurbo::Affine::translate((-x0, -y0))),
+            )
+        }
+        _ => (0.0, 0.0, dw as f64, dh as f64, None),
+    };
+    let sx_scale = (w as f64 / vdw) as f32;
+    let sy_scale = (h as f64 / vdh) as f32;
 
     // Fast path 1: single unmodified full-frame video skips Vello completely (NV12 preferred when GPU-resident)
-    if !allow_rgba_shortcut {
-        if let Some((nv12, bt709, tv_range)) =
-            try_plain_single_video_nv12_bypass(plan, dw, dh, w, h, bg_hex, &mut frames)
-        {
-            engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
+    if root_tr.is_none() {
+        if !allow_rgba_shortcut {
+            if let Some((nv12, bt709, tv_range)) =
+                try_plain_single_video_nv12_bypass(plan, dw, dh, w, h, bg_hex, &mut frames)
+            {
+                engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
+                return Ok(BuiltFrame::GpuAccumulated {
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
+            if allow_rgba_shortcut {
+                return Ok(BuiltFrame::PreRenderedRgba(
+                    std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|a| (*a).clone()),
+                ));
+            }
+            engine.gpu_accum_upload_rgba(&rgba, w, h)?;
             return Ok(BuiltFrame::GpuAccumulated {
                 width: w,
                 height: h,
             });
         }
-    }
-    if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
-        if allow_rgba_shortcut {
-            return Ok(BuiltFrame::PreRenderedRgba(
-                std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|a| (*a).clone()),
-            ));
-        }
-        engine.gpu_accum_upload_rgba(&rgba, w, h)?;
-        return Ok(BuiltFrame::GpuAccumulated {
-            width: w,
-            height: h,
-        });
     }
 
     let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
@@ -111,8 +190,8 @@ pub(crate) fn execute_render_plan<'f>(
     let mut skipped_base_video_idx: Option<usize> = None;
 
     // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays.
-    // Allows any `bg_hex` when the base video fully covers the canvas.
-    if opaque_tr_idx.is_none() {
+    // Allows any `bg_hex` when the base video fully covers the canvas (full-doc mode only).
+    if opaque_tr_idx.is_none() && root_tr.is_none() {
         let plain_bg = bg_is_plain_black(plan, bg_hex);
         if let Some((first_idx, first_item)) = plan.items.iter().enumerate().find(|(_, it)| {
             it.opacity > 0.004
@@ -277,7 +356,7 @@ pub(crate) fn execute_render_plan<'f>(
                     scene.reset();
                     scene_has_content = false;
                 }
-                let ov_key = compute_overlay_cache_key(&plan.items[ov_start..], dw, dh, w, h);
+                let ov_key = compute_overlay_cache_key(&plan.items[ov_start..], dw, dh, w, h, view_rect);
                 if engine.gpu_accum_composite_cached_overlay(ov_key, w, h)? {
                     return Ok(BuiltFrame::GpuAccumulated {
                         width: w,
@@ -317,7 +396,7 @@ pub(crate) fn execute_render_plan<'f>(
                     });
                 if has_static_prefix {
                     let st_key =
-                        compute_overlay_cache_key(&plan.items[ov_start..dyn_split], dw, dh, w, h);
+                        compute_overlay_cache_key(&plan.items[ov_start..dyn_split], dw, dh, w, h, view_rect);
                     if engine.gpu_overlay_cache_begin_with_static(st_key, w, h)? {
                         skip_static_until = Some(dyn_split);
                     } else {
@@ -421,6 +500,9 @@ pub(crate) fn execute_render_plan<'f>(
                         engine.read_wgsl_file_cached(p)
                     }));
                 }
+                if root_tr.is_some() && item_outside_view_rect(item, vx0, vy0, vdw, vdh) {
+                    continue;
+                }
                 let mut ga = GpuAccumState {
                     active: &mut gpu_accum_active,
                     base_color_rgba: &mut base_color_rgba,
@@ -435,7 +517,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
-                        None,
+                        root_tr,
                         assets,
                         &mut frames,
                         engine,
@@ -458,6 +540,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
+                        root_tr,
                         assets,
                         engine,
                         fonts,
@@ -484,7 +567,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
-                        None,
+                        root_tr,
                         assets,
                         &mut frames,
                         engine,
@@ -513,6 +596,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
+                        root_tr,
                         assets,
                         &mut frames,
                         engine,
@@ -535,6 +619,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
+                        root_tr,
                         assets,
                         &mut frames,
                         engine,
@@ -557,6 +642,7 @@ pub(crate) fn execute_render_plan<'f>(
                         h,
                         sx_scale,
                         sy_scale,
+                        root_tr,
                         assets,
                         &mut frames,
                         engine,
@@ -579,7 +665,7 @@ pub(crate) fn execute_render_plan<'f>(
                     h,
                     sx_scale,
                     sy_scale,
-                    None,
+                    root_tr,
                     assets,
                     &mut frames,
                     engine,
@@ -999,6 +1085,7 @@ fn compute_overlay_cache_key(
     dh: u32,
     w: u32,
     h: u32,
+    view_rect: Option<[f64; 4]>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1006,6 +1093,14 @@ fn compute_overlay_cache_key(
     dh.hash(&mut hasher);
     w.hash(&mut hasher);
     h.hash(&mut hasher);
+    if let Some(vr) = view_rect {
+        1u8.hash(&mut hasher);
+        for v in vr {
+            v.to_bits().hash(&mut hasher);
+        }
+    } else {
+        0u8.hash(&mut hasher);
+    }
     for it in items {
         if it.opacity <= 0.004
             || matches!(it.content, ResolvedContent::Empty)
@@ -1105,7 +1200,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
     if !has_visible {
         return Ok(None);
     }
-    let ov_key = compute_overlay_cache_key(tail, dw, dh, w, h);
+    let ov_key = compute_overlay_cache_key(tail, dw, dh, w, h, None);
     if !engine.has_cached_overlay(ov_key, w, h) {
         return Ok(None);
     }

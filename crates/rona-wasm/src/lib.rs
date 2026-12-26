@@ -295,6 +295,7 @@ impl RonaWasmEngine {
         vh: f32,
         show_canvas: bool,
         force: bool,
+        defer_rerender: Option<bool>,
     ) -> Result<bool, JsValue> {
         let is_reel = self.active_mode == "reel";
         let slot = if is_reel {
@@ -302,55 +303,89 @@ impl RonaWasmEngine {
         } else {
             &mut self.forma
         };
+        let dpr_safe = dpr.max(1.0);
         let overlay = slot.core.session.overlay();
-        let (out_w, out_h) = slot.core.session.compute_scaled_dims(scale);
+        let sr = overlay.scene_rect;
+        let viewport_rect = [
+            vx.max(0.0) * dpr_safe,
+            vy.max(0.0) * dpr_safe,
+            vw.max(0.0) * dpr_safe,
+            vh.max(0.0) * dpr_safe,
+        ];
+        let scene_rect = [
+            viewport_rect[0] + sr.min_x * dpr_safe,
+            viewport_rect[1] + sr.min_y * dpr_safe,
+            (sr.max_x - sr.min_x).max(1.0) * dpr_safe,
+            (sr.max_y - sr.min_y).max(1.0) * dpr_safe,
+        ];
+        let crop = slot
+            .core
+            .session
+            .compute_viewport_crop(viewport_rect, scene_rect, scale);
 
-        if show_canvas && (force || slot.core.session.needs_render()) {
-            let target_view = self.presenter.ensure_canvas_texture(out_w, out_h);
+        let can_defer_blit = defer_rerender.unwrap_or(false)
+            && !force
+            && !slot.core.session.needs_render()
+            && self.presenter.has_rendered_frame();
+        let present_canvas_rect = if show_canvas
+            && crop.visible
+            && !can_defer_blit
+            && (force
+                || slot.core.session.needs_render()
+                || !self.presenter.canvas_matches_key(crop.cache_key))
+        {
+            let target_view = self.presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
             slot.core
                 .session
-                .render_to_texture_scaled(
-                    out_w,
-                    out_h,
+                .render_to_texture_view(
+                    crop.out_w,
+                    crop.out_h,
+                    crop.view_rect,
                     Some(&mut self.gpu_frames),
                     &AssetStore::empty(),
                     target_view,
                 )
                 .map_err(|e| {
-                    JsValue::from_str(&format!("render_to_texture_scaled failed: {e}"))
+                    JsValue::from_str(&format!("render_to_texture_view failed: {e}"))
                 })?;
-        }
+            self.presenter.set_canvas_key(crop.cache_key);
+            self.presenter.set_canvas_view_rect(crop.view_rect);
+            crop.canvas_rect
+        } else if can_defer_blit {
+            self.presenter.project_cached_canvas_rect(
+                scene_rect,
+                slot.core.session.scene.width.max(1) as f32,
+                slot.core.session.scene.height.max(1) as f32,
+            )
+        } else {
+            crop.canvas_rect
+        };
 
         let show_overlay = show_canvas && !slot.core.session.clock.is_playing;
         let (handles, handle_count) = if show_overlay {
-            let ov_w = (vw * dpr).round().max(1.0) as u32;
-            let ov_h = (vh * dpr).round().max(1.0) as u32;
+            let ov_w = viewport_rect[2].round().max(1.0) as u32;
+            let ov_h = viewport_rect[3].round().max(1.0) as u32;
             let _ = self.presenter.ensure_overlay_texture(ov_w, ov_h);
             self.presenter.clear_overlay_texture();
             let ov_view = self.presenter.ensure_overlay_texture(ov_w, ov_h);
             slot.core
                 .session
-                .render_overlay_to_texture_ex(ov_w, ov_h, dpr.max(1.0), ov_view, false)
+                .render_overlay_to_texture_ex(ov_w, ov_h, dpr_safe, ov_view, false)
                 .map_err(|e| JsValue::from_str(&format!("render_overlay_to_texture failed: {e}")))?;
             slot.core
                 .session
-                .extract_sdf_handles([vx * dpr, vy * dpr], dpr.max(1.0))
+                .extract_sdf_handles([viewport_rect[0], viewport_rect[1]], dpr_safe)
         } else {
             ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
         };
 
-        let sr = overlay.scene_rect;
         let params = PresentParams {
-            viewport_rect: [vx * dpr, vy * dpr, vw * dpr, vh * dpr],
-            scene_rect: [
-                (vx + sr.min_x) * dpr,
-                (vy + sr.min_y) * dpr,
-                (sr.max_x - sr.min_x) * dpr,
-                (sr.max_y - sr.min_y) * dpr,
-            ],
+            viewport_rect,
+            scene_rect,
+            canvas_rect: present_canvas_rect,
             scene_bg_rgba: parse_hex_rgba_srgb(&slot.core.bg_hex),
             stage_bg_rgba: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
-            dpr: dpr.max(1.0),
+            dpr: dpr_safe,
             show_canvas,
             show_overlay,
             handles,
@@ -436,6 +471,7 @@ impl RonaWasmEngine {
         let params = PresentParams {
             viewport_rect: [0.0, 0.0, w as f32, h as f32],
             scene_rect: [0.0, 0.0, w as f32, h as f32],
+            canvas_rect: [0.0, 0.0, w as f32, h as f32],
             scene_bg_rgba: bg_rgba,
             stage_bg_rgba: bg_rgba,
             dpr: 1.0,
@@ -469,6 +505,7 @@ impl RonaWasmEngine {
                     } else {
                         self.active_mode = "forma".to_string();
                     }
+                    self.presenter.invalidate_canvas();
                 }
                 Ok(self.serialize_active_state().to_string())
             }

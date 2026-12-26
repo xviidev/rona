@@ -143,11 +143,15 @@ export const ronaBridge = {
     }
     return invoke<boolean>("set_viewport_surface_layout", { x, y, width, height, dpr, visible });
   },
-  presentNativeFrame(scale = 1.0, force = false): Promise<boolean> {
+  presentNativeFrame(scale = 1.0, force = false, deferRerender = false): Promise<boolean> {
     if (!isDesktopTauri()) {
-      return webStudioRuntime.presentNativeFrame(scale, force);
+      return webStudioRuntime.presentNativeFrame(scale, force, deferRerender);
     }
-    return invoke<boolean>("present_native_frame", { scale, force });
+    return invoke<boolean>("present_native_frame", {
+      scale,
+      force,
+      deferRerender,
+    });
   },
 
   // File dialogs: OS native (Tauri) atau browser picker (Web)
