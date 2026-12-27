@@ -1863,7 +1863,7 @@ export default function App() {
         </div>
       )}
 
-      <WasmBootOverlay />
+      <WasmBootOverlay active={mode !== "launcher"} />
 
       <SettingsModal
         open={settingsOpen}

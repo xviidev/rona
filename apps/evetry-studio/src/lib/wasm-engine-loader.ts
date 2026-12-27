@@ -888,16 +888,21 @@ async function exportZeroCpuWebGpuImage(
  * Returns `ViewportBackendInfo` if `rona-wasm` is compiled and WebGPU initialized,
  * or `null` if `wasm-pkg` has not been built yet.
  */
-export async function mountWebGpuRonaEngine(
-  canvas: HTMLCanvasElement
-): Promise<ViewportBackendInfo | null> {
+let preloadedWasmModulePromise: Promise<RawRonaWasmModule | null> | null = null;
+
+/**
+ * Downloads and compiles the bundled `rona-wasm` binary once in the background.
+ * Safe to call early (e.g. while on LauncherView) and awaited again when ViewportStage mounts.
+ */
+export function preloadWasmEngine(): Promise<RawRonaWasmModule | null> {
+  if (preloadedWasmModulePromise) return preloadedWasmModulePromise;
   const loader = wasmModules["../wasm-pkg/rona_wasm.js"];
   if (!loader) {
     emitWasmBootProgress({ stage: "Ready", percent: 100, done: true });
-    return null;
+    return Promise.resolve(null);
   }
 
-  try {
+  preloadedWasmModulePromise = (async () => {
     emitWasmBootProgress({ stage: "Loading engine module...", percent: 10, done: false });
     const mod = await loader();
 
@@ -914,6 +919,30 @@ export async function mountWebGpuRonaEngine(
       await mod.default(wasmBytes);
     } else {
       await mod.default();
+    }
+    emitWasmBootProgress({ stage: "Initializing WebGPU...", percent: 78, done: false });
+    return mod;
+  })().catch((err) => {
+    preloadedWasmModulePromise = null;
+    throw err;
+  });
+
+  return preloadedWasmModulePromise;
+}
+
+export async function mountWebGpuRonaEngine(
+  canvas: HTMLCanvasElement
+): Promise<ViewportBackendInfo | null> {
+  if (!wasmModules["../wasm-pkg/rona_wasm.js"]) {
+    emitWasmBootProgress({ stage: "Ready", percent: 100, done: true });
+    return null;
+  }
+
+  try {
+    const mod = await preloadWasmEngine();
+    if (!mod) {
+      emitWasmBootProgress({ stage: "Ready", percent: 100, done: true });
+      return null;
     }
 
     const dpr = Math.max(1, window.devicePixelRatio || 1);

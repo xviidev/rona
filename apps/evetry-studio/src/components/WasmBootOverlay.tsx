@@ -4,19 +4,36 @@ import {
   getWasmBootProgress,
   hasBundledWasmEngine,
   onWasmBootProgress,
+  preloadWasmEngine,
 } from "../lib/wasm-engine-loader";
 import type { WasmBootProgress } from "../lib/rona-types";
 
+interface WasmBootOverlayProps {
+  /** Only cover the viewport once the user enters an editor mode (never block LauncherView). */
+  active: boolean;
+}
+
 /**
  * Figma-style minimal loading screen for the Web/WASM build.
- * Tracks real streaming `.wasm` download bytes, compilation, WebGPU init, and workspace setup,
- * then fades out smoothly once the GPU engine is ready. Never renders on Desktop Tauri.
+ * Preloads & compiles `.wasm` in the background while on LauncherView, and shows the
+ * progress overlay only when entering the editor before WebGPU boot finishes.
+ * Never renders on Desktop Tauri.
  */
-export function WasmBootOverlay() {
+export function WasmBootOverlay({ active }: WasmBootOverlayProps) {
   const isWebWithWasm = !ronaBridge.isNativeDesktop() && hasBundledWasmEngine();
   const [progress, setProgress] = useState<WasmBootProgress>(() => getWasmBootProgress());
-  const [visible, setVisible] = useState<boolean>(() => isWebWithWasm && !getWasmBootProgress().done);
+  const [visible, setVisible] = useState<boolean>(
+    () => isWebWithWasm && active && !getWasmBootProgress().done
+  );
   const [fading, setFading] = useState(false);
+
+  // Warm-start `.wasm` download & compilation immediately on Web without blocking LauncherView.
+  useEffect(() => {
+    if (!isWebWithWasm) return;
+    void preloadWasmEngine().catch(() => {
+      // Handled when ViewportStage mounts or falls back
+    });
+  }, [isWebWithWasm]);
 
   useEffect(() => {
     if (!isWebWithWasm) return;
@@ -28,23 +45,28 @@ export function WasmBootOverlay() {
         fadeTimer = window.setTimeout(() => {
           setVisible(false);
         }, 320);
-      } else {
+      } else if (active) {
         setVisible(true);
         setFading(false);
       }
     };
     const current = getWasmBootProgress();
-    if (current.done) {
+    setProgress(current);
+    if (!active || current.done) {
       setVisible(false);
+      setFading(false);
+    } else {
+      setVisible(true);
+      setFading(false);
     }
     const unsub = onWasmBootProgress(handleUpdate);
     return () => {
       unsub();
       if (fadeTimer !== null) window.clearTimeout(fadeTimer);
     };
-  }, [isWebWithWasm]);
+  }, [isWebWithWasm, active]);
 
-  if (!isWebWithWasm || !visible) return null;
+  if (!isWebWithWasm || !active || !visible) return null;
 
   const pct = Math.max(0, Math.min(100, Math.round(progress.percent)));
 
