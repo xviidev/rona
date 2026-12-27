@@ -793,6 +793,9 @@ export interface PlaybackTickResult {
   is_playing: boolean;
   duration: number;
   needs_render: boolean;
+  is_buffering?: boolean;
+  cached_ranges?: [number, number][];
+  disk_cached_ranges?: [number, number][];
 }
 
 export interface StudioState {

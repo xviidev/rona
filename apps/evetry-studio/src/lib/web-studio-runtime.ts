@@ -467,7 +467,16 @@ export const webStudioRuntime = {
       is_playing: st.clock.is_playing,
       duration: dur,
       needs_render: st.needs_render,
+      is_buffering: false,
+      cached_ranges: [],
     };
+  },
+
+  async tickAndPresent(scale = 1): Promise<PlaybackTickResult> {
+    if (registeredWasmEngine) {
+      return registeredWasmEngine.invoke<PlaybackTickResult>("tick_and_present", { scale });
+    }
+    return this.tickPlayback(1 / 60);
   },
 
   async renderPackagePreview(

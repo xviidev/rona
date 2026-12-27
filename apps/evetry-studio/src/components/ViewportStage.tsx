@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isEditableEvent } from "@/lib/editable-target";
 import { ronaBridge } from "@/lib/rona-bridge";
+import { playbackClockStore } from "@/lib/playback-clock";
 import { mountWebGpuRonaEngine } from "@/lib/wasm-engine-loader";
 import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
 import { CURSOR_MAP, drawOverlayCanvas } from "@/lib/viewport-overlay";
@@ -150,6 +151,12 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const renderWaitersRef = useRef<Array<() => void>>([]);
   const webGpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [webGpuActive, setWebGpuActive] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  useEffect(() => {
+    return playbackClockStore.subscribe((live) => {
+      setIsBuffering((prev) => (prev === live.isBuffering ? prev : live.isBuffering));
+    });
+  }, []);
   const effectiveGpu = nativeGpu || webGpuActive;
   const nativeGpuRef = useRef(effectiveGpu);
   nativeGpuRef.current = effectiveGpu;
@@ -378,6 +385,11 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       return;
     }
     if (effectiveGpu) {
+      // Selama playback GPU aktif, loop atomik tick_and_present sudah merender & mempresentasikan frame.
+      if (state.clock.is_playing && hasPresentedNativeRef.current) {
+        drawOverlay();
+        return;
+      }
       const mustRerender = state.needs_render || !hasPresentedNativeRef.current;
       if (mustRerender) {
         pendingOverlayRef.current = state.overlay;
@@ -1048,6 +1060,17 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
         data-snapped="0"
         className="mono pointer-events-none absolute left-0 top-0 rounded-md border border-white/25 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-100 shadow-md backdrop-blur-sm data-[snapped=1]:border-zinc-200 data-[snapped=1]:bg-zinc-100 data-[snapped=1]:text-zinc-950"
       />
+
+      {isBuffering && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none absolute top-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-950/90 px-3 py-1 text-[11px] font-medium text-zinc-200 shadow-lg backdrop-blur-md"
+        >
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-100" />
+          <span>Buffering frame...</span>
+        </div>
+      )}
 
     </section>
   );

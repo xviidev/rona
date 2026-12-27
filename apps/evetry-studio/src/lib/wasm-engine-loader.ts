@@ -43,6 +43,8 @@ import {
   webAudioPreview,
 } from "./web-audio-preview";
 import { getPreferredWebEditorMode, registerWasmStudioEngine, type WasmStudioEngineAdapter } from "./web-studio-runtime";
+import { playbackClockStore } from "./playback-clock";
+import { mergeCacheTimeRanges, webHybridFrameCache } from "./web-frame-cache";
 import { collectOfflineBuiltinPackages } from "../packages/loader";
 
 /** Raw wasm-bindgen handle exported by `crates/rona-wasm`. */
@@ -73,6 +75,10 @@ interface RawRonaWasmEngine {
   attach_export_canvas?(canvas: HTMLCanvasElement, width: number, height: number): void;
   detach_export_canvas?(): void;
   render_export_frame(time_secs: number, out_w: number, out_h: number): void;
+  ram_cache_ranges_json?(): string;
+  is_frame_cached?(): boolean;
+  playback_cache_meta_json?(): string;
+  upload_cached_frame_rgba?(frame_idx: number, revision: number, width: number, height: number, rgba: Uint8Array): boolean;
   invoke_json(cmd: string, args_json: string): string;
   free?(): void;
 }
@@ -178,6 +184,7 @@ async function fetchWasmBytesWithProgress(url: string): Promise<Uint8Array | nul
 let activeEngine: RawRonaWasmEngine | null = null;
 let activeCanvas: HTMLCanvasElement | null = null;
 let lastKnownState: StudioState | null = null;
+let lastWebTickMs = 0;
 let layoutRect = { x: 0, y: 0, width: 960, height: 600, dpr: 1, visible: true };
 const webVideoSinks = new Map<string, WebVideoSinkEntry>();
 
@@ -994,7 +1001,129 @@ export async function mountWebGpuRonaEngine(
           const inp = args.input as ViewportInput;
           if (inp.type === "set_playing" && inp.playing) {
             webAudioPreview.unlockFromUserGesture();
+            lastWebTickMs = performance.now();
+          } else if (inp.type === "set_playing" || inp.type === "seek") {
+            lastWebTickMs = 0;
           }
+        }
+
+        if (cmd === "tick_and_present") {
+          const nowMs = performance.now();
+          const dtSecs =
+            lastWebTickMs > 0
+              ? Math.min(0.05, Math.max(0.001, (nowMs - lastWebTickMs) / 1000))
+              : 1 / 60;
+          lastWebTickMs = nowMs;
+
+          const tickJson = engine.invoke_json("tick_playback", JSON.stringify({ dtSecs }));
+          const tickRes = JSON.parse(tickJson) as PlaybackTickResult;
+          if (!lastKnownState) {
+            try {
+              lastKnownState = JSON.parse(engine.invoke_json("get_state", "{}")) as StudioState;
+            } catch {
+              lastKnownState = null;
+            }
+          }
+          let meta: {
+            frame_idx: number;
+            revision: number;
+            fps: number;
+            width: number;
+            height: number;
+            ram_ranges: [number, number][];
+          } | null = null;
+          try {
+            if (engine.playback_cache_meta_json) {
+              meta = JSON.parse(engine.playback_cache_meta_json()) as typeof meta;
+            }
+          } catch {
+            meta = null;
+          }
+          if (meta) {
+            webHybridFrameCache.syncKey(meta.revision, meta.width, meta.height);
+          }
+
+          let cacheHit = Boolean(engine.is_frame_cached?.());
+          if (!cacheHit && meta && engine.upload_cached_frame_rgba) {
+            if (webHybridFrameCache.hasFrame(meta.frame_idx, meta.revision, meta.width, meta.height)) {
+              const rgba = await webHybridFrameCache.tryHydrateRgba(
+                meta.frame_idx,
+                meta.revision,
+                meta.width,
+                meta.height
+              );
+              if (rgba) {
+                cacheHit = engine.upload_cached_frame_rgba(
+                  meta.frame_idx,
+                  meta.revision,
+                  meta.width,
+                  meta.height,
+                  rgba
+                );
+              }
+            }
+          }
+
+          let wasBuffering = false;
+          if (lastKnownState) {
+            lastKnownState.clock.time = tickRes.time;
+            lastKnownState.clock.is_playing = tickRes.is_playing;
+            if (!cacheHit) {
+              let bufferTimer: number | null = window.setTimeout(() => {
+                wasBuffering = true;
+                playbackClockStore.update({ isBuffering: true });
+              }, 110);
+              try {
+                const uploaded = await syncVideoFramesForState(engine, lastKnownState, tickRes.time);
+                if (uploaded) {
+                  tickRes.needs_render = true;
+                }
+              } finally {
+                if (bufferTimer !== null) {
+                  window.clearTimeout(bufferTimer);
+                  bufferTimer = null;
+                }
+                if (wasBuffering) {
+                  playbackClockStore.update({ isBuffering: false });
+                }
+              }
+            }
+            webAudioPreview.sync(lastKnownState, { explicitSeek: false, isTick: true });
+          }
+
+          const scale = typeof args?.scale === "number" ? args.scale : 1;
+          engine.present_frame(
+            scale,
+            layoutRect.dpr,
+            0,
+            0,
+            layoutRect.width,
+            layoutRect.height,
+            layoutRect.visible,
+            false,
+            false
+          );
+
+          // Keep WebGPU playback strictly GPU-resident (avoid synchronous drawImage(webgpuCanvas) flush stalls).
+
+          let vramRanges: [number, number][] = [];
+          try {
+            if (engine.ram_cache_ranges_json) {
+              vramRanges = JSON.parse(engine.ram_cache_ranges_json()) as [number, number][];
+            }
+          } catch {
+            vramRanges = [];
+          }
+          const ramRanges = meta
+            ? webHybridFrameCache.getRamRanges(meta.fps, meta.revision)
+            : [];
+          const diskRanges = meta
+            ? webHybridFrameCache.getDiskRanges(meta.fps, meta.revision)
+            : [];
+          tickRes.is_buffering = false;
+          tickRes.cached_ranges = mergeCacheTimeRanges(vramRanges, ramRanges);
+          tickRes.disk_cached_ranges = diskRanges;
+          return tickRes as unknown as T;
         }
 
         const resJson = engine.invoke_json(cmd, JSON.stringify(args ?? {}));

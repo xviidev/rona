@@ -102,6 +102,7 @@ pub struct ViewportSession {
     drag_origin_nodes: Vec<NodeDragSnapshot>,
     dirty_eval: bool,
     dirty_render: bool,
+    content_revision: u64,
     vector_edit_dirty: bool,
     /// `true` saat Pen Tool aktif menunggu klik pertama di kanvas untuk membuat node Path baru.
     pub pen_drawing_armed: bool,
@@ -141,6 +142,7 @@ impl ViewportSession {
             drag_origin_nodes: Vec::new(),
             dirty_eval: true,
             dirty_render: true,
+            content_revision: 1,
             vector_edit_dirty: false,
             pen_drawing_armed: false,
             direct_selection_armed: false,
@@ -294,10 +296,22 @@ impl ViewportSession {
             .visible_scene_crop(self.scene.width, self.scene.height)
     }
 
-    /// Menandai `Scene` berubah agar evaluasi & render dijalankan pada frame berikutnya.
+    /// Menandai `Scene` berubah (edit konten/struktur) agar evaluasi, render, dan RAM Preview Cache diinvalidasi.
     pub fn mark_dirty(&mut self) {
         self.dirty_eval = true;
         self.dirty_render = true;
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// Menandai waktu/playhead berubah tanpa menginvalidasi RAM Preview Cache.
+    pub fn mark_time_dirty(&mut self) {
+        self.dirty_eval = true;
+        self.dirty_render = true;
+    }
+
+    /// Revisi konten scene saat ini (bertambah hanya saat isi scene/aset diedit, bukan saat playback/seek).
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
     }
 
     /// Mengembalikan `true` bila viewport perlu merender ulang (0% GPU saat diam di mode desain).
@@ -1449,7 +1463,7 @@ impl ViewportSession {
             }
             ViewportInput::Seek { time } => {
                 self.clock.seek(time);
-                self.mark_dirty();
+                self.mark_time_dirty();
                 events.push(ViewportEvent::TimeChanged {
                     time: self.clock.time,
                 });
@@ -1470,7 +1484,7 @@ impl ViewportSession {
             }
             ViewportInput::Tick { dt_secs } => {
                 if self.clock.tick(dt_secs) {
-                    self.mark_dirty();
+                    self.mark_time_dirty();
                     events.push(ViewportEvent::TimeChanged {
                         time: self.clock.time,
                     });
@@ -1478,7 +1492,7 @@ impl ViewportSession {
             }
             ViewportInput::SyncAudioClock { audio_time_secs } => {
                 if self.clock.sync_audio_time(audio_time_secs) {
-                    self.mark_dirty();
+                    self.mark_time_dirty();
                     events.push(ViewportEvent::TimeChanged {
                         time: self.clock.time,
                     });
@@ -2007,6 +2021,34 @@ impl ViewportSession {
                 canvas_rect: [0.0; 4],
                 view_rect: None,
                 cache_key: (0, 0, None),
+            };
+        }
+
+        // Phase 1 (After Effects-style Composition Cache):
+        // During playback, always render/cache at stable composition resolution * preview_quality
+        // with `view_rect = None` so zooming, panning, or entering/leaving transitions NEVER
+        // invalidate the VRAM/RAM/Disk playback cache. Pausing immediately switches back to
+        // zoomed pure-vector 2x SSAA below.
+        if self.clock.is_playing {
+            let doc_w = self.scene.width.max(1) as f32;
+            let doc_h = self.scene.height.max(1) as f32;
+            let q = self.preview_quality.factor().clamp(0.25, 1.0);
+            let max_edge = 1280.0_f32;
+            let scaled_max = doc_w.max(doc_h) * q;
+            let fit = if scaled_max > max_edge {
+                max_edge / scaled_max
+            } else {
+                1.0
+            };
+            let out_w = (doc_w * q * fit).round().clamp(1.0, 1920.0) as u32;
+            let out_h = (doc_h * q * fit).round().clamp(1.0, 1920.0) as u32;
+            return ViewportCropPlan {
+                visible: true,
+                out_w,
+                out_h,
+                canvas_rect: scene_rect,
+                view_rect: None,
+                cache_key: (out_w, out_h, None),
             };
         }
 

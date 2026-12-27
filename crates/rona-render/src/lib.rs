@@ -1,4 +1,6 @@
 pub mod context;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod frame_cache;
 pub mod gpu_frame_store;
 pub mod provider;
 pub mod registry;
@@ -22,6 +24,8 @@ pub use registry::EffectRegistry;
 pub use svg::{
     render_items_to_svg, render_items_to_svg_with_fonts, render_plan_to_svg, scene_to_svg,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use frame_cache::{merge_time_ranges, HybridFrameCache};
 pub use surface::{GizmoHandleGpu, PresentParams, SurfacePresenter, MAX_SDF_GIZMO_HANDLES};
 pub use target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 pub use text::{

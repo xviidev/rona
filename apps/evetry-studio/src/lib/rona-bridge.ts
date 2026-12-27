@@ -260,6 +260,10 @@ export const ronaBridge = {
     isDesktopTauri()
       ? invoke<PlaybackTickResult>("tick_playback", { dtSecs })
       : webStudioRuntime.tickPlayback(dtSecs),
+  tickAndPresent: (scale = 1): Promise<PlaybackTickResult> =>
+    isDesktopTauri()
+      ? invoke<PlaybackTickResult>("tick_and_present", { scale })
+      : webStudioRuntime.tickAndPresent(scale),
   renderFrame: (scale = 1) =>
     isDesktopTauri()
       ? invoke<ArrayBuffer>("render_frame", { scale })

@@ -1,4 +1,5 @@
 import { REEL_Z_OVERLAY_BASE, laneFromNodeZ, partitionReelLayers } from "../lib/reel-tracks";
+import { playbackClockStore } from "../lib/playback-clock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -34,10 +35,10 @@ import {
 } from "@/lib/rona-types";
 
 const MIN_ZOOM = 24; // px per second
-const MAX_ZOOM = 420;
+const MAX_ZOOM = 1400;
 const DEFAULT_ZOOM = 96;
 const TRACK_HEADER_W = 152;
-const RULER_H = 24;
+const RULER_H = 32;
 const SNAP_PX = 8;
 const MIN_DOCK_H = 132;
 const MAX_DOCK_H = 420;
@@ -141,15 +142,28 @@ function fmtTime(t: number): string {
   return `${String(mins).padStart(2, "0")}:${secs.toFixed(2).padStart(5, "0")}`;
 }
 
-function rulerStepSpec(zoom: number): [number, number] {
-  if (zoom >= 240) return [0.5, 5];
-  if (zoom >= 110) return [1, 5];
-  if (zoom >= 45) return [2, 4];
-  if (zoom >= 24) return [5, 5];
-  return [10, 5];
+function rulerStepSpec(zoom: number, fps: number): [number, number] {
+  const f = Math.max(1, Math.round(fps || 30));
+  if (zoom >= 900) return [5 / f, 5];   // 1-frame minor ticks, 5-frame major labels
+  if (zoom >= 520) return [10 / f, 5];  // 2-frame minor ticks, 10-frame major labels
+  if (zoom >= 280) return [0.5, 5];     // 0.1s minor ticks
+  if (zoom >= 130) return [1, 5];       // 0.2s minor ticks
+  if (zoom >= 60) return [2, 4];        // 0.5s minor ticks
+  if (zoom >= 28) return [5, 5];        // 1s minor ticks
+  return [10, 5];                       // 2s minor ticks
 }
 
-function fmtRulerTick(t: number, majorStep: number): string {
+function fmtRulerTick(t: number, majorStep: number, fps: number): string {
+  const f = Math.max(1, Math.round(fps || 30));
+  if (majorStep < 0.45) {
+    const totalFrames = Math.round(t * f);
+    const secs = Math.floor(totalFrames / f);
+    const remFrames = totalFrames % f;
+    const mins = Math.floor(secs / 60);
+    const remSecs = secs % 60;
+    const base = mins > 0 ? `${mins}:${String(remSecs).padStart(2, "0")}` : `${remSecs}s`;
+    return remFrames === 0 ? base : `${base}+${remFrames}f`;
+  }
   if (majorStep < 1) return `${t.toFixed(1)}s`;
   const total = Math.round(t);
   const mins = Math.floor(total / 60);
@@ -470,6 +484,47 @@ export function TimelineDock({
 
   const dur = Math.max(0.1, state?.scene.duration ?? 6);
   const cur = scrubTime ?? (state?.clock.time ?? 0);
+  const playheadCapRef = useRef<HTMLDivElement | null>(null);
+  const playheadHairlineRef = useRef<HTMLDivElement | null>(null);
+  const [cachedRanges, setCachedRanges] = useState<[number, number][]>(() =>
+    playbackClockStore.get().cachedRanges
+  );
+  const [diskCachedRanges, setDiskCachedRanges] = useState<[number, number][]>(() =>
+    playbackClockStore.get().diskCachedRanges
+  );
+  const lastCacheKeyRef = useRef("");
+
+  // 60Hz DOM-direct playhead update + AE-style RAM Preview green bar subscription (0× re-render semua klip)
+  useEffect(() => {
+    return playbackClockStore.subscribe((live) => {
+      if (live.isPlaying) {
+        const px = `${live.time * pxPerSec}px`;
+        if (playheadCapRef.current) playheadCapRef.current.style.left = px;
+        if (playheadHairlineRef.current) playheadHairlineRef.current.style.left = px;
+        const sc = scrollRef.current;
+        if (sc) {
+          const playheadX = live.time * pxPerSec;
+          const viewL = sc.scrollLeft;
+          const viewR = viewL + sc.clientWidth;
+          if (playheadX > viewR - 48 || playheadX < viewL + 12) {
+            sc.scrollLeft = Math.max(0, playheadX - sc.clientWidth * 0.18);
+          }
+        }
+      }
+      const ranges = live.cachedRanges;
+      const diskRanges = live.diskCachedRanges;
+      const key =
+        ranges.map((r) => `${r[0].toFixed(2)}-${r[1].toFixed(2)}`).join("|") +
+        "#" +
+        diskRanges.map((r) => `${r[0].toFixed(2)}-${r[1].toFixed(2)}`).join("|");
+      if (key !== lastCacheKeyRef.current) {
+        lastCacheKeyRef.current = key;
+        setCachedRanges(ranges);
+        setDiskCachedRanges(diskRanges);
+      }
+    });
+  }, [pxPerSec]);
+  const fps = Math.max(1, Math.round(state?.scene.fps ?? 30));
   const playing = state?.clock.is_playing ?? false;
   const selectedIds = state?.selected ?? [];
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -744,15 +799,23 @@ export function TimelineDock({
     });
   }, [layers, dur, drag]);
 
-  const [majorStep, subDivs] = useMemo(() => rulerStepSpec(pxPerSec), [pxPerSec]);
+  const [majorStep, subDivs] = useMemo(
+    () => rulerStepSpec(pxPerSec, fps),
+    [pxPerSec, fps]
+  );
 
   const rulerTicks = useMemo(() => {
     const minorStep = majorStep / subDivs;
     const maxSec = Math.ceil(contentW / pxPerSec);
-    const totalSub = Math.ceil(maxSec / minorStep);
-    const out: Array<{ t: number; major: boolean }> = [];
+    const totalSub = Math.min(4000, Math.ceil(maxSec / minorStep));
+    const out: Array<{ t: number; major: boolean; mid: boolean }> = [];
     for (let i = 0; i <= totalSub; i++) {
-      out.push({ t: i * minorStep, major: i % subDivs === 0 });
+      const rem = i % subDivs;
+      out.push({
+        t: i * minorStep,
+        major: rem === 0,
+        mid: subDivs % 2 === 0 && rem === subDivs / 2,
+      });
     }
     return out;
   }, [majorStep, subDivs, contentW, pxPerSec]);
@@ -1897,22 +1960,52 @@ export function TimelineDock({
                 scrubbing ? "cursor-grabbing" : "cursor-ew-resize"
               }`}
             >
+              {/* Monochrome 2-Tier Playback Cache Track (Muted Graphite = Disk/OPFS, Bright White = VRAM/RAM) */}
+              {(cachedRanges.length > 0 || diskCachedRanges.length > 0) && (
+                <div className="pointer-events-none absolute inset-x-0 top-0 h-[2.5px] bg-zinc-800/40">
+                  {diskCachedRanges.map(([startSec, endSec], idx) => (
+                    <div
+                      key={`d-${idx}`}
+                      style={{
+                        left: Math.max(0, startSec * pxPerSec),
+                        width: Math.max(2, (endSec - startSec) * pxPerSec),
+                      }}
+                      className="absolute top-0 h-full bg-zinc-500/75"
+                    />
+                  ))}
+                  {cachedRanges.map(([startSec, endSec], idx) => (
+                    <div
+                      key={`r-${idx}`}
+                      style={{
+                        left: Math.max(0, startSec * pxPerSec),
+                        width: Math.max(2, (endSec - startSec) * pxPerSec),
+                      }}
+                      className="absolute top-0 h-full bg-zinc-100/90 shadow-[0_0_6px_rgba(244,244,245,0.35)]"
+                    />
+                  ))}
+                </div>
+              )}
+              {/* Pro Monochrome 3-Level Hairline Ruler (breathing room between cache bar, labels, and ticks) */}
               {rulerTicks.map((tk, i) => (
                 <div
                   key={i}
                   style={{ left: tk.t * pxPerSec }}
-                  className="pointer-events-none absolute bottom-0"
+                  className="pointer-events-none absolute inset-y-0"
                 >
-                  <div
-                    className={`w-px ${
-                      tk.major ? "h-2.5 bg-zinc-500/80" : "h-1.5 bg-zinc-700/70"
-                    }`}
-                  />
                   {tk.major && (
-                    <span className="mono absolute -top-3.5 left-1.5 whitespace-nowrap text-[10px] text-zinc-400">
-                      {fmtRulerTick(tk.t, majorStep)}
+                    <span className="mono absolute top-[6px] left-1.5 whitespace-nowrap text-[10px] font-medium tracking-tight text-zinc-400/95 tabular-nums">
+                      {fmtRulerTick(tk.t, majorStep, fps)}
                     </span>
                   )}
+                  <div
+                    className={`absolute bottom-0 left-0 w-px ${
+                      tk.major
+                        ? "h-[8px] bg-zinc-400/70"
+                        : tk.mid
+                          ? "h-[5px] bg-zinc-600/80"
+                          : "h-[3px] bg-zinc-700/80"
+                    }`}
+                  />
                 </div>
               ))}
               {/* Batas akhir durasi scene */}
@@ -1922,6 +2015,7 @@ export function TimelineDock({
               />
               {/* Sticky Playhead Cap (tidak pernah hilang saat scroll vertikal) */}
               <div
+                ref={playheadCapRef}
                 style={{ left: cur * pxPerSec }}
                 onPointerDown={startRulerScrub}
                 className="pointer-events-auto absolute bottom-0 z-50 -translate-x-1/2 cursor-ew-resize"
@@ -2590,8 +2684,9 @@ export function TimelineDock({
 
             {/* Playhead Hairline — selalu sejajar dengan sticky playhead cap di ruler */}
             <div
-              style={{ left: cur * pxPerSec }}
-              className="pointer-events-none absolute top-[24px] bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-white/95"
+              ref={playheadHairlineRef}
+              style={{ top: RULER_H, left: cur * pxPerSec }}
+              className="pointer-events-none absolute bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-white/95"
             />
           </div>
         </div>

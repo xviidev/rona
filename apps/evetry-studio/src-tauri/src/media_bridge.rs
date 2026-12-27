@@ -213,6 +213,7 @@ pub struct StudioMediaStore {
     native_nv12_cache: Arc<Mutex<HashMap<(Uuid, i64), NativeNv12Entry>>>,
     stream_pool: Arc<Mutex<rona_media::VideoStreamPool>>,
     is_playing: Arc<AtomicBool>,
+    had_pending_frame: Arc<AtomicBool>,
     last_seen_scrub_gen: Arc<AtomicU64>,
     export_mode: bool,
 }
@@ -229,6 +230,16 @@ impl StudioMediaStore {
                 pool.pause_streams();
             }
         }
+    }
+
+    /// Mereset flag pending video frame sebelum satu pass render dijalankan.
+    pub fn clear_pending_frame_flag(&self) {
+        self.had_pending_frame.store(false, Ordering::Relaxed);
+    }
+
+    /// Mengembalikan `true` jika pass render terakhir menjumpai frame video yang belum selesai didekode (buffering).
+    pub fn had_pending_video_frame(&self) -> bool {
+        self.had_pending_frame.load(Ordering::Relaxed)
     }
 
     /// Mengembalikan `true` jika background scrub worker baru saja selesai mendecode frame exact.
@@ -439,6 +450,7 @@ impl StudioMediaStore {
             native_nv12_cache: Arc::clone(&self.native_nv12_cache),
             stream_pool: Arc::clone(&self.stream_pool),
             is_playing: Arc::clone(&self.is_playing),
+            had_pending_frame: Arc::clone(&self.had_pending_frame),
             last_seen_scrub_gen: Arc::clone(&self.last_seen_scrub_gen),
             export_mode: self.export_mode,
         }
@@ -455,6 +467,7 @@ impl StudioMediaStore {
             native_nv12_cache: Arc::new(Mutex::new(HashMap::new())),
             stream_pool: Arc::new(Mutex::new(rona_media::VideoStreamPool::default())),
             is_playing: Arc::new(AtomicBool::new(false)),
+            had_pending_frame: Arc::new(AtomicBool::new(false)),
             last_seen_scrub_gen: Arc::new(AtomicU64::new(0)),
             export_mode: true,
         }
@@ -604,6 +617,8 @@ impl FrameProvider for StudioMediaStore {
                     }
                     return Some((fw, fh, arc));
                 }
+            } else if !self.export_mode && playing {
+                self.had_pending_frame.store(true, Ordering::Relaxed);
             }
         }
 
@@ -734,6 +749,8 @@ impl FrameProvider for StudioMediaStore {
                     }
                     return Some((w, h, arc, bt709, tv_range));
                 }
+            } else if !self.export_mode && playing {
+                self.had_pending_frame.store(true, Ordering::Relaxed);
             }
         }
 

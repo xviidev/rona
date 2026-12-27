@@ -29,6 +29,7 @@ import { SceneSettingsDialog } from "@/components/SceneSettingsDialog";
 import { SettingsModal, type SettingsPanelTab } from "@/components/SettingsModal";
 import { AiCopilotDrawer } from "@/features/ai/AiCopilotDrawer";
 import { WasmBootOverlay } from "@/components/WasmBootOverlay";
+import { playbackClockStore } from "@/lib/playback-clock";
 import { TimelineDock } from "@/components/TimelineDock";
 import { Button } from "@/components/ui/button";
 import { ViewportStage } from "@/components/ViewportStage";
@@ -115,6 +116,33 @@ const DEFAULT_SETTINGS: AppSettings = {
     pan_button: "middle",
   },
 };
+
+function LiveTimecode({
+  fallbackTime,
+  format,
+}: {
+  fallbackTime: number;
+  format: (t: number) => string;
+}) {
+  const spanRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    if (spanRef.current && !playbackClockStore.get().isPlaying) {
+      spanRef.current.textContent = format(fallbackTime);
+    }
+  }, [fallbackTime, format]);
+  useEffect(() => {
+    return playbackClockStore.subscribe((live) => {
+      if (spanRef.current) {
+        spanRef.current.textContent = format(live.time);
+      }
+    });
+  }, [format]);
+  return (
+    <span ref={spanRef} className="font-semibold text-zinc-100">
+      {format(fallbackTime)}
+    </span>
+  );
+}
 
 export default function App() {
   const [state, setState] = useState<StudioState | null>(null);
@@ -831,44 +859,44 @@ export default function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [applyState, mode, state?.layers]);
 
-  // Playback tick loop ringan (tanpa serialisasi penuh StudioState di 60Hz;
-  // audio real-time dipompa mandiri oleh thread background rona-audio-feeder di backend Rust)
+  // Sinkronkan playbackClockStore setiap kali state clock berubah dari luar loop playback (seek/pause/load)
+  useEffect(() => {
+    if (!state) return;
+    playbackClockStore.update({
+      time: state.clock.time,
+      isPlaying: state.clock.is_playing,
+      isBuffering: false,
+    });
+  }, [state?.clock.time, state?.clock.is_playing]);
+
+  // Frame-locked atomic playback loop (1× IPC tick_and_present per frame, 0× full-App React setState di 60Hz).
+  // Monotonic clock, After Effects-style frame buffering, dan GPU RAM Preview Cache dijalankan di backend.
   useEffect(() => {
     if (!state?.clock.is_playing || !ronaBridge.isAvailable()) return;
     let cancelled = false;
     let tickInFlight = false;
-    let lastSent = performance.now();
     let raf = 0;
-    const step = (now: number) => {
+    const step = () => {
       if (cancelled) return;
       if (!tickInFlight) {
-        const dt = Math.min(0.5, Math.max(0.001, (now - lastSent) / 1000));
-        lastSent = now;
         tickInFlight = true;
         const seq = stateSeqRef.current;
         void ronaBridge
-          .tickPlayback(dt)
+          .tickAndPresent(1)
           .then(async (tickRes) => {
             if (cancelled || seq < lastAppliedSeqRef.current) return;
+            playbackClockStore.update({
+              time: tickRes.time,
+              isPlaying: tickRes.is_playing,
+              isBuffering: Boolean(tickRes.is_buffering),
+              cachedRanges: tickRes.cached_ranges,
+              diskCachedRanges: tickRes.disk_cached_ranges,
+            });
             if (!tickRes.is_playing) {
               const refreshSeq = ++stateSeqRef.current;
               const fresh = await ronaBridge.getState();
               if (!cancelled) applyState(refreshSeq, fresh);
-              return;
             }
-            setState((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    needs_render: prev.needs_render || tickRes.needs_render,
-                    clock: {
-                      ...prev.clock,
-                      time: tickRes.time,
-                      is_playing: tickRes.is_playing,
-                    },
-                  }
-                : prev
-            );
           })
           .catch(() => {})
           .finally(() => {
@@ -881,6 +909,7 @@ export default function App() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
+      playbackClockStore.update({ isBuffering: false });
     };
   }, [state?.clock.is_playing, applyState]);
 
@@ -1344,7 +1373,7 @@ export default function App() {
                         }`}
                       />
                       <div className="mono flex items-center gap-1 text-[11px] tracking-tight tabular-nums">
-                        <span className="font-semibold text-zinc-100">{fmtTimecode(curTime)}</span>
+                        <LiveTimecode fallbackTime={curTime} format={fmtTimecode} />
                         <span className="text-zinc-600">/</span>
                         <span className="text-zinc-500">{fmtTimecode(totalDur)}</span>
                       </div>

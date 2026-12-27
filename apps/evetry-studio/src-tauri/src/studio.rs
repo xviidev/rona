@@ -55,6 +55,9 @@ pub struct StudioController {
     pub media: StudioMediaStore,
     pub current_path: Option<PathBuf>,
     audio_engine: crate::audio_engine::AudioPreviewEngine,
+    hybrid_cache: rona_render::HybridFrameCache,
+    last_tick_instant: Option<std::time::Instant>,
+    buffering_since: Option<std::time::Instant>,
 }
 
 impl Deref for StudioController {
@@ -100,6 +103,9 @@ impl StudioController {
             media: StudioMediaStore::new(),
             current_path: None,
             audio_engine: crate::audio_engine::AudioPreviewEngine::new(),
+            hybrid_cache: rona_render::HybridFrameCache::new(),
+            last_tick_instant: None,
+            buffering_since: None,
         }
     }
 
@@ -152,6 +158,10 @@ impl StudioController {
         let was_playing = self.core.session.clock.is_playing;
         let (events, is_explicit_seek) = self.core.handle_input(input);
         let now_playing = self.core.session.clock.is_playing;
+        if was_playing != now_playing || is_explicit_seek {
+            self.last_tick_instant = None;
+            self.buffering_since = None;
+        }
         self.media.set_playing(now_playing);
         if is_tick && was_playing == now_playing {
             self.sync_audio_time(false);
@@ -188,7 +198,91 @@ impl StudioController {
             "is_playing": now_playing,
             "duration": self.core.session.scene.effective_duration().unwrap_or(6.0),
             "needs_render": self.core.session.needs_render(),
+            "is_buffering": false,
+            "cached_ranges": Vec::<[f64; 2]>::new(),
         })
+    }
+
+    /// Satu siklus playback atomik (1× IPC/frame):
+    /// 1. Menghitung `dt` dari monotonic clock Rust (`Instant`, clamp <= 50ms).
+    /// 2. Menahan clock & audio saat frame video belum siap (After Effects-style buffering).
+    /// 3. Memakai GPU RAM Preview Cache (`SurfacePresenter`) agar frame cached diputar locked 60 FPS.
+    pub fn tick_and_present(
+        &mut self,
+        presenter: &mut rona_render::SurfacePresenter,
+        viewport_rect: [f32; 4],
+        dpr: f32,
+        scale: f32,
+        show_canvas: bool,
+    ) -> Result<Value, String> {
+        let now = std::time::Instant::now();
+        let was_playing = self.core.session.clock.is_playing;
+        let mut is_buffering = false;
+
+        if was_playing {
+            let still_waiting = self.buffering_since.is_some();
+            if still_waiting {
+                // Jangan majukan clock dulu: tunggu frame video pada timestamp saat ini selesai didekode
+                self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, true, false)?;
+                let pending = self.media.had_pending_video_frame();
+                let timed_out = self
+                    .buffering_since
+                    .is_some_and(|t0| now.saturating_duration_since(t0).as_secs_f64() >= 0.4);
+                if !pending || timed_out {
+                    self.buffering_since = None;
+                    self.last_tick_instant = Some(now);
+                    self.sync_audio_time(false);
+                } else {
+                    is_buffering = true;
+                    self.audio_engine
+                        .sync_time(false, self.core.session.clock.time, false);
+                }
+            } else {
+                let dt_secs = match self.last_tick_instant {
+                    Some(prev) => now.saturating_duration_since(prev).as_secs_f64().clamp(0.001, 0.05),
+                    None => 1.0 / (self.core.session.clock.fps.max(1) as f64),
+                };
+                self.last_tick_instant = Some(now);
+
+                let _ = self.core.handle_input(ViewportInput::Tick { dt_secs });
+                let now_playing = self.core.session.clock.is_playing;
+                self.media.set_playing(now_playing);
+
+                self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, false, false)?;
+
+                if now_playing && self.media.had_pending_video_frame() {
+                    self.buffering_since = Some(now);
+                    is_buffering = true;
+                    self.audio_engine
+                        .sync_time(false, self.core.session.clock.time, false);
+                } else if was_playing == now_playing {
+                    self.sync_audio_time(false);
+                } else {
+                    self.sync_audio(false);
+                }
+            }
+        } else {
+            self.last_tick_instant = None;
+            self.buffering_since = None;
+            self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, false, false)?;
+        }
+
+        let fps = self.core.session.clock.fps.max(1);
+        let rev = self.core.session.content_revision();
+        let vram_ranges = presenter.ram_cache_ranges(fps, rev);
+        let ram_ranges = self.hybrid_cache.ram_ranges(fps, rev);
+        let cached_ranges = rona_render::merge_time_ranges(vram_ranges, ram_ranges);
+        let disk_cached_ranges = self.hybrid_cache.disk_ranges(fps, rev);
+
+        Ok(json!({
+            "time": self.core.session.clock.time,
+            "is_playing": self.core.session.clock.is_playing,
+            "duration": self.core.session.scene.effective_duration().unwrap_or(6.0),
+            "needs_render": self.core.session.needs_render(),
+            "is_buffering": is_buffering,
+            "cached_ranges": cached_ranges,
+            "disk_cached_ranges": disk_cached_ranges,
+        }))
     }
 
     pub fn add_node(
@@ -876,6 +970,13 @@ impl StudioController {
             && !scrub_updated
             && !self.core.session.needs_render()
             && presenter.cached_covers_view(crop.view_rect);
+        if let Some((rb_frame, rb_rev, rb_w, rb_h, rb_rgba)) = presenter.poll_completed_readback() {
+            self.hybrid_cache
+                .enqueue_frame(rb_frame, rb_rev, rb_w, rb_h, rb_rgba);
+        }
+
+        let frame_idx = self.core.session.clock.current_frame_index();
+        let content_rev = self.core.session.content_revision();
         let present_canvas_rect = if crop.visible
             && !can_defer_blit
             && (force_rerender
@@ -883,21 +984,70 @@ impl StudioController {
                 || self.core.session.needs_render()
                 || !presenter.canvas_matches_key(crop.cache_key))
         {
-            self.media.set_playing(self.core.session.clock.is_playing);
-            let assets = self.media.as_asset_store();
-            let mut video_provider = self.media.clone_provider();
-            let target_view = presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
-            self.core
-                .session
-                .render_to_texture_view(
+            self.media.clear_pending_frame_flag();
+            let mut cache_hit = !force_rerender
+                && !scrub_updated
+                && !defer_rerender
+                && presenter.try_blit_ram_cache(
+                    frame_idx,
+                    content_rev,
                     crop.out_w,
                     crop.out_h,
                     crop.view_rect,
-                    Some(&mut video_provider),
-                    &assets,
-                    target_view,
-                )
-                .map_err(|e| e.to_string())?;
+                );
+            if !cache_hit
+                && self.core.session.clock.is_playing
+                && !force_rerender
+                && !defer_rerender
+                && crop.view_rect.is_none()
+            {
+                if let Some(rgba) = self.hybrid_cache.try_decode_frame(
+                    frame_idx,
+                    content_rev,
+                    crop.out_w,
+                    crop.out_h,
+                ) {
+                    cache_hit = presenter.upload_rgba_to_canvas_and_ram_cache(
+                        frame_idx,
+                        content_rev,
+                        crop.out_w,
+                        crop.out_h,
+                        &rgba,
+                    );
+                }
+            }
+            if !cache_hit {
+                self.media.set_playing(self.core.session.clock.is_playing);
+                let assets = self.media.as_asset_store();
+                let mut video_provider = self.media.clone_provider();
+                let target_view = presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
+                self.core
+                    .session
+                    .render_to_texture_view(
+                        crop.out_w,
+                        crop.out_h,
+                        crop.view_rect,
+                        Some(&mut video_provider),
+                        &assets,
+                        target_view,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if self.core.session.clock.is_playing
+                    && !self.media.had_pending_video_frame()
+                    && !defer_rerender
+                {
+                    self.hybrid_cache
+                        .sync_key(content_rev, crop.out_w, crop.out_h);
+                    presenter.store_canvas_in_ram_cache(
+                        frame_idx,
+                        content_rev,
+                        crop.out_w,
+                        crop.out_h,
+                        crop.view_rect,
+                    );
+                    // Keep hot 60 FPS playback strictly GPU-only (no per-frame GPU->CPU readback stalls).
+                }
+            }
             presenter.set_canvas_key(crop.cache_key);
             presenter.set_canvas_view_rect(crop.view_rect);
             crop.canvas_rect

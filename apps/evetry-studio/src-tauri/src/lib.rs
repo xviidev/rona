@@ -219,6 +219,30 @@ fn tick_playback(dt_secs: f64, state: State<'_, AppState>) -> Result<Value, Stri
     Ok(ctrl.tick_playback(dt_secs))
 }
 
+#[tauri::command]
+fn tick_and_present(
+    scale: Option<f32>,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let mut rt = native.0.lock().map_err(|e| e.to_string())?;
+    let viewport_rect = rt.viewport_rect;
+    let dpr = rt.dpr;
+    let show_canvas = rt.show_canvas;
+    let ctrl = editors.active_mut();
+    let Some(presenter) = rt.presenter.as_mut() else {
+        return Ok(ctrl.tick_playback(1.0 / (ctrl.core.session.clock.fps.max(1) as f64)));
+    };
+    ctrl.tick_and_present(
+        presenter,
+        viewport_rect,
+        dpr,
+        scale.unwrap_or(1.0),
+        show_canvas,
+    )
+}
+
 /// Merender frame GPU aktif dari `ViewportSession` dan mengirimkannya sebagai biner mentah
 /// `[rgba8_bytes..., width_u32_le, height_u32_le]` (`ArrayBuffer` di JS, nol double-copy & nol Base64/PNG).
 #[tauri::command]
@@ -898,7 +922,15 @@ async fn export_video(
     options: studio::VideoExportParams,
     app: AppHandle,
     state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
 ) -> Result<String, String> {
+    // Bebaskan VRAM RAM-preview cache sebelum GPU export + hardware encoder berjalan
+    // agar tidak memicu VRAM paging / kontensi bandwidth GPU.
+    if let Ok(mut rt) = native.0.lock() {
+        if let Some(presenter) = rt.presenter.as_mut() {
+            presenter.clear_ram_cache();
+        }
+    }
     let snap = {
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         editors.active().export_snapshot()
@@ -1304,6 +1336,7 @@ pub fn run() {
             get_state,
             send_input,
             tick_playback,
+            tick_and_present,
             render_frame,
             add_node,
             compact_children,

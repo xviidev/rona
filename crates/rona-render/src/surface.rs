@@ -339,8 +339,101 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 struct TexSlot {
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct CachedRamFrame {
+    texture: wgpu::Texture,
+    last_used: u64,
+    byte_size: usize,
+}
+
+/// After Effects-style GPU RAM Preview Cache: stores rendered canvas frames keyed by
+/// `(revision, width, height, view_rect)` and frame index with LRU memory eviction.
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingReadback {
+    frame_idx: u64,
+    revision: u64,
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    buffer: wgpu::Buffer,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct RamPreviewCache {
+    revision: u64,
+    width: u32,
+    height: u32,
+    view_rect_bits: Option<[u64; 4]>,
+    entries: std::collections::BTreeMap<u64, CachedRamFrame>,
+    total_bytes: usize,
+    max_bytes: usize,
+    use_counter: u64,
+}
+
+impl RamPreviewCache {
+    fn new() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let max_bytes = 192 * 1024 * 1024;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_bytes = 512 * 1024 * 1024;
+        Self {
+            revision: 0,
+            width: 0,
+            height: 0,
+            view_rect_bits: None,
+            entries: std::collections::BTreeMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            use_counter: 0,
+        }
+    }
+
+    fn encode_view_rect(rect: Option<[f64; 4]>) -> Option<[u64; 4]> {
+        rect.map(|r| [r[0].to_bits(), r[1].to_bits(), r[2].to_bits(), r[3].to_bits()])
+    }
+
+    fn matches(&self, revision: u64, width: u32, height: u32, view_rect: Option<[f64; 4]>) -> bool {
+        self.revision == revision
+            && self.width == width
+            && self.height == height
+            && self.view_rect_bits == Self::encode_view_rect(view_rect)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.revision = 0;
+        self.width = 0;
+        self.height = 0;
+        self.view_rect_bits = None;
+    }
+
+    fn reset_for(&mut self, revision: u64, width: u32, height: u32, view_rect: Option<[f64; 4]>) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.revision = revision;
+        self.width = width;
+        self.height = height;
+        self.view_rect_bits = Self::encode_view_rect(view_rect);
+    }
+
+    fn evict_if_needed(&mut self, keep_frame: u64) {
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let oldest_key = self
+                .entries
+                .iter()
+                .filter(|(&k, _)| k != keep_frame)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k);
+            let Some(k) = oldest_key else { break };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+    }
 }
 
 /// Zero-readback native `wgpu::Surface` presenter that shares its `wgpu::Device` & `wgpu::Queue`
@@ -365,6 +458,9 @@ pub struct SurfacePresenter {
     has_overlay_frame: bool,
     last_canvas_key: Option<(u32, u32, Option<[u64; 4]>)>,
     last_canvas_view_rect: Option<[f64; 4]>,
+    ram_cache: RamPreviewCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_readback: Option<PendingReadback>,
     #[cfg(target_arch = "wasm32")]
     export_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
 }
@@ -631,6 +727,9 @@ impl SurfacePresenter {
             has_overlay_frame: false,
             last_canvas_key: None,
             last_canvas_view_rect: None,
+            ram_cache: RamPreviewCache::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_readback: None,
             #[cfg(target_arch = "wasm32")]
             export_surface: None,
         })
@@ -661,7 +760,7 @@ impl SurfacePresenter {
         TexSlot {
             width: w,
             height: h,
-            _texture: texture,
+            texture,
             view,
         }
     }
@@ -810,6 +909,357 @@ impl SurfacePresenter {
         self.has_rendered_frame = false;
         self.last_canvas_key = None;
         self.last_canvas_view_rect = None;
+        self.ram_cache.clear();
+    }
+
+    pub fn clear_ram_cache(&mut self) {
+        self.ram_cache.clear();
+    }
+
+    /// Blits a cached GPU RAM Preview frame directly into `canvas_slot` (zero CPU readback).
+    /// Returns `true` on cache hit.
+    pub fn try_blit_ram_cache(
+        &mut self,
+        frame_idx: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        view_rect: Option<[f64; 4]>,
+    ) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        if !self.ram_cache.matches(revision, w, h, view_rect) {
+            return false;
+        }
+        if !self.ram_cache.entries.contains_key(&frame_idx) {
+            return false;
+        }
+        let _ = self.ensure_canvas_texture(w, h);
+        self.ram_cache.use_counter = self.ram_cache.use_counter.wrapping_add(1);
+        let touch = self.ram_cache.use_counter;
+        let Some(entry) = self.ram_cache.entries.get_mut(&frame_idx) else {
+            return false;
+        };
+        entry.last_used = touch;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_ram_cache_blit_encoder"),
+            });
+        encoder.copy_texture_to_texture(
+            entry.texture.as_image_copy(),
+            self.canvas_slot.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.has_rendered_frame = true;
+        true
+    }
+
+    /// Stores the current `canvas_slot` GPU texture into the RAM Preview Cache for `frame_idx`.
+    pub fn store_canvas_in_ram_cache(
+        &mut self,
+        frame_idx: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        view_rect: Option<[f64; 4]>,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.canvas_slot.width != w || self.canvas_slot.height != h {
+            return;
+        }
+        let byte_size = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if byte_size == 0 || byte_size > self.ram_cache.max_bytes / 2 {
+            return;
+        }
+        if !self.ram_cache.matches(revision, w, h, view_rect) {
+            self.ram_cache.reset_for(revision, w, h, view_rect);
+        }
+        self.ram_cache.use_counter = self.ram_cache.use_counter.wrapping_add(1);
+        let touch = self.ram_cache.use_counter;
+
+        // Reuse an existing or evicted GPU texture of the same dimensions when possible
+        // to avoid per-frame driver VRAM allocation stalls during 60 FPS playback.
+        let tex = if let Some(prev) = self.ram_cache.entries.remove(&frame_idx) {
+            self.ram_cache.total_bytes = self.ram_cache.total_bytes.saturating_sub(prev.byte_size);
+            prev.texture
+        } else if self.ram_cache.total_bytes.saturating_add(byte_size) > self.ram_cache.max_bytes
+            && !self.ram_cache.entries.is_empty()
+        {
+            let oldest_key = self
+                .ram_cache
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k);
+            if let Some(k) = oldest_key {
+                if let Some(recycled) = self.ram_cache.entries.remove(&k) {
+                    self.ram_cache.total_bytes =
+                        self.ram_cache.total_bytes.saturating_sub(recycled.byte_size);
+                    recycled.texture
+                } else {
+                    self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("rona_ram_preview_frame"),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    })
+                }
+            } else {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rona_ram_preview_frame"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            }
+        } else {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rona_ram_preview_frame"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_ram_cache_store_encoder"),
+            });
+        encoder.copy_texture_to_texture(
+            self.canvas_slot.texture.as_image_copy(),
+            tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        self.ram_cache.entries.insert(
+            frame_idx,
+            CachedRamFrame {
+                texture: tex,
+                last_used: touch,
+                byte_size,
+            },
+        );
+        self.ram_cache.total_bytes = self.ram_cache.total_bytes.saturating_add(byte_size);
+        self.ram_cache.evict_if_needed(frame_idx);
+    }
+
+    /// Returns sorted, coalesced `[start_sec, end_sec]` time intervals cached for `revision`
+    /// to power the After Effects-style timeline green bar.
+    pub fn ram_cache_ranges(&self, fps: u32, revision: u64) -> Vec<[f64; 2]> {
+        if self.ram_cache.revision != revision || self.ram_cache.entries.is_empty() {
+            return Vec::new();
+        }
+        let fps_f = fps.max(1) as f64;
+        let mut ranges: Vec<[f64; 2]> = Vec::new();
+        let mut run_start: Option<u64> = None;
+        let mut run_end: u64 = 0;
+        for &idx in self.ram_cache.entries.keys() {
+            match run_start {
+                None => {
+                    run_start = Some(idx);
+                    run_end = idx;
+                }
+                Some(_) if idx <= run_end + 1 => {
+                    run_end = idx;
+                }
+                Some(start) => {
+                    ranges.push([start as f64 / fps_f, (run_end + 1) as f64 / fps_f]);
+                    run_start = Some(idx);
+                    run_end = idx;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            ranges.push([start as f64 / fps_f, (run_end + 1) as f64 / fps_f]);
+        }
+        ranges
+    }
+
+    /// Returns `true` if `frame_idx` is already resident in Tier-1 VRAM cache for `(revision, width, height, view_rect)`.
+    pub fn has_ram_cache_frame(
+        &self,
+        frame_idx: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        view_rect: Option<[f64; 4]>,
+    ) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.ram_cache.matches(revision, w, h, view_rect)
+            && self.ram_cache.entries.contains_key(&frame_idx)
+    }
+
+    /// Uploads decompressed RGBA8 bytes (from Tier-2 Compressed RAM or Tier-3 Disk/OPFS cache)
+    /// directly into `canvas_slot` and promotes it back into Tier-1 VRAM cache.
+    pub fn upload_rgba_to_canvas_and_ram_cache(
+        &mut self,
+        frame_idx: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if rgba.len() < expected {
+            return false;
+        }
+        let _ = self.ensure_canvas_texture(w, h);
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.canvas_slot.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[..expected],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.has_rendered_frame = true;
+        self.store_canvas_in_ram_cache(frame_idx, revision, w, h, None);
+        true
+    }
+
+    /// Schedules a non-blocking GPU -> staging buffer copy of the current `canvas_slot`
+    /// so completed frames can be asynchronously compressed into Tier-2 RAM / Tier-3 Disk Cache
+    /// without stalling playback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn schedule_canvas_readback(&mut self, frame_idx: u64, revision: u64) {
+        if self.pending_readback.is_some() || !self.has_rendered_frame {
+            return;
+        }
+        let w = self.canvas_slot.width;
+        let h = self.canvas_slot.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = (padded_bpr as u64) * (h as u64);
+
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rona_async_cache_readback_buf"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_async_cache_readback_encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            self.canvas_slot.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_cb = std::sync::Arc::clone(&ready);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if res.is_ok() {
+                ready_cb.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        self.pending_readback = Some(PendingReadback {
+            frame_idx,
+            revision,
+            width: w,
+            height: h,
+            padded_bytes_per_row: padded_bpr,
+            buffer,
+            ready,
+        });
+    }
+
+    /// Polls any in-flight async staging readback without blocking the GPU.
+    /// Returns `(frame_idx, revision, width, height, rgba8)` when ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_completed_readback(&mut self) -> Option<(u64, u64, u32, u32, Vec<u8>)> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let is_ready = self
+            .pending_readback
+            .as_ref()
+            .is_some_and(|p| p.ready.load(std::sync::atomic::Ordering::Acquire));
+        if !is_ready {
+            return None;
+        }
+        let job = self.pending_readback.take()?;
+        let Ok(mapped) = job.buffer.slice(..).get_mapped_range() else {
+            job.buffer.unmap();
+            return None;
+        };
+        let unpadded_bpr = (job.width * 4) as usize;
+        let padded_bpr = job.padded_bytes_per_row as usize;
+        let mut rgba = Vec::with_capacity(unpadded_bpr * (job.height as usize));
+        for row in 0..(job.height as usize) {
+            let start = row * padded_bpr;
+            rgba.extend_from_slice(&mapped[start..start + unpadded_bpr]);
+        }
+        drop(mapped);
+        job.buffer.unmap();
+        Some((job.frame_idx, job.revision, job.width, job.height, rgba))
     }
 
     pub fn has_rendered_frame(&self) -> bool {

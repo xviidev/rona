@@ -330,6 +330,8 @@ impl RonaWasmEngine {
             && !force
             && !slot.core.session.needs_render()
             && self.presenter.cached_covers_view(crop.view_rect);
+        let frame_idx = slot.core.session.clock.current_frame_index();
+        let content_rev = slot.core.session.content_revision();
         let present_canvas_rect = if show_canvas
             && crop.visible
             && !can_defer_blit
@@ -337,20 +339,40 @@ impl RonaWasmEngine {
                 || slot.core.session.needs_render()
                 || !self.presenter.canvas_matches_key(crop.cache_key))
         {
-            let target_view = self.presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
-            slot.core
-                .session
-                .render_to_texture_view(
+            let cache_hit = !force
+                && !defer
+                && self.presenter.try_blit_ram_cache(
+                    frame_idx,
+                    content_rev,
                     crop.out_w,
                     crop.out_h,
                     crop.view_rect,
-                    Some(&mut self.gpu_frames),
-                    &AssetStore::empty(),
-                    target_view,
-                )
-                .map_err(|e| {
-                    JsValue::from_str(&format!("render_to_texture_view failed: {e}"))
-                })?;
+                );
+            if !cache_hit {
+                let target_view = self.presenter.ensure_canvas_texture(crop.out_w, crop.out_h);
+                slot.core
+                    .session
+                    .render_to_texture_view(
+                        crop.out_w,
+                        crop.out_h,
+                        crop.view_rect,
+                        Some(&mut self.gpu_frames),
+                        &AssetStore::empty(),
+                        target_view,
+                    )
+                    .map_err(|e| {
+                        JsValue::from_str(&format!("render_to_texture_view failed: {e}"))
+                    })?;
+                if slot.core.session.clock.is_playing && !defer {
+                    self.presenter.store_canvas_in_ram_cache(
+                        frame_idx,
+                        content_rev,
+                        crop.out_w,
+                        crop.out_h,
+                        crop.view_rect,
+                    );
+                }
+            }
             self.presenter.set_canvas_key(crop.cache_key);
             self.presenter.set_canvas_view_rect(crop.view_rect);
             crop.canvas_rect
@@ -400,6 +422,87 @@ impl RonaWasmEngine {
         Ok(true)
     }
 
+    /// Returns JSON array of coalesced `[start_sec, end_sec]` cached RAM Preview intervals
+    /// for the active editor slot.
+    pub fn ram_cache_ranges_json(&self) -> String {
+        let slot = if self.active_mode == "reel" {
+            self.reel.as_ref().unwrap_or(&self.forma)
+        } else {
+            &self.forma
+        };
+        let fps = slot.core.session.clock.fps.max(1);
+        let rev = slot.core.session.content_revision();
+        let ranges = self.presenter.ram_cache_ranges(fps, rev);
+        serde_json::to_string(&ranges).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Computes the stable composition playback cache dimensions for the active slot.
+    fn active_playback_cache_dims(&self) -> (u64, u64, u32, u32, u32) {
+        let slot = if self.active_mode == "reel" {
+            self.reel.as_ref().unwrap_or(&self.forma)
+        } else {
+            &self.forma
+        };
+        let frame_idx = slot.core.session.clock.current_frame_index();
+        let rev = slot.core.session.content_revision();
+        let fps = slot.core.session.clock.fps.max(1);
+        let doc_w = slot.core.session.scene.width.max(1) as f32;
+        let doc_h = slot.core.session.scene.height.max(1) as f32;
+        let q = slot.core.session.preview_quality.factor().clamp(0.25, 1.0);
+        let max_edge = 1280.0_f32;
+        let scaled_max = doc_w.max(doc_h) * q;
+        let fit = if scaled_max > max_edge {
+            max_edge / scaled_max
+        } else {
+            1.0
+        };
+        let out_w = (doc_w * q * fit).round().clamp(1.0, 1920.0) as u32;
+        let out_h = (doc_h * q * fit).round().clamp(1.0, 1920.0) as u32;
+        (frame_idx, rev, fps, out_w, out_h)
+    }
+
+    /// Returns `true` if the current playback frame is already resident in WebGPU VRAM cache
+    /// so JS can skip Mediabunny video decoding completely on cache hits.
+    pub fn is_frame_cached(&self) -> bool {
+        let (frame_idx, rev, _fps, out_w, out_h) = self.active_playback_cache_dims();
+        self.presenter
+            .has_ram_cache_frame(frame_idx, rev, out_w, out_h, None)
+    }
+
+    /// Returns playback cache metadata JSON (`frame_idx`, `revision`, `fps`, `width`, `height`, `ram_ranges`)
+    /// so the Web Tier-2/Tier-3 (Compressed RAM + OPFS) cache stays strictly keyed to scene content.
+    pub fn playback_cache_meta_json(&self) -> String {
+        let (frame_idx, rev, fps, out_w, out_h) = self.active_playback_cache_dims();
+        let ram_ranges = self.presenter.ram_cache_ranges(fps, rev);
+        serde_json::json!({
+            "frame_idx": frame_idx,
+            "revision": rev,
+            "fps": fps,
+            "width": out_w,
+            "height": out_h,
+            "ram_ranges": ram_ranges,
+        })
+        .to_string()
+    }
+
+    /// Uploads a decompressed RGBA8 frame from Web Tier-2 RAM or Tier-3 OPFS directly into WebGPU VRAM.
+    pub fn upload_cached_frame_rgba(
+        &mut self,
+        frame_idx: u32,
+        revision: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        self.presenter.upload_rgba_to_canvas_and_ram_cache(
+            frame_idx as u64,
+            revision as u64,
+            width,
+            height,
+            rgba,
+        )
+    }
+
     /// Renders a single export frame at `time_secs` directly onto the WebGPU `<canvas>`
     /// at `(out_w, out_h)` so Mediabunny `CanvasSource(webgpuCanvas)` encodes zero-CPU from VRAM.
     /// Attaches a detached offscreen `<canvas>` as a dedicated zero-CPU WebGPU export surface
@@ -410,6 +513,8 @@ impl RonaWasmEngine {
         width: u32,
         height: u32,
     ) -> Result<(), JsValue> {
+        // Bebaskan VRAM RAM-preview cache sebelum export WebGPU + WebCodecs berjalan.
+        self.presenter.clear_ram_cache();
         self.presenter
             .set_export_target(
                 wgpu::SurfaceTarget::Canvas(canvas),
