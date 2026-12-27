@@ -28,6 +28,7 @@ import { LeftSidebar } from "@/features/sidebar/LeftSidebar";
 import { SceneSettingsDialog } from "@/components/SceneSettingsDialog";
 import { SettingsModal, type SettingsPanelTab } from "@/components/SettingsModal";
 import { AiCopilotDrawer } from "@/features/ai/AiCopilotDrawer";
+import { WasmBootOverlay } from "@/components/WasmBootOverlay";
 import { TimelineDock } from "@/components/TimelineDock";
 import { Button } from "@/components/ui/button";
 import { ViewportStage } from "@/components/ViewportStage";
@@ -58,6 +59,7 @@ import {
   type ExportProgress,
   type ImageExportOptions,
   type MediaImportProgress,
+  type ProjectIoProgress,
   type VideoExportOptions,
   type StudioState,
   type ViewportInput,
@@ -126,6 +128,7 @@ export default function App() {
   const [exportPanelOpen, setExportPanelOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [projectIoProgress, setProjectIoProgress] = useState<ProjectIoProgress | null>(null);
   const [pendingImports, setPendingImports] = useState<MediaImportProgress[]>([]);
   const [exportMessage, setExportMessage] = useState("");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -141,12 +144,24 @@ export default function App() {
   // Sequence counter global: hanya buang response yang benar-benar lebih lama dari yang sudah diterapkan
   const stateSeqRef = useRef(0);
   const lastAppliedSeqRef = useRef(0);
+  const latestStateRef = useRef<StudioState | null>(null);
+  latestStateRef.current = state;
+  const mergeHotState = useCallback((incoming: StudioState): StudioState => {
+    const raw = incoming as StudioState & { partial?: boolean };
+    if (!raw.partial) return incoming;
+    const prev = latestStateRef.current;
+    if (!prev) return incoming;
+    const { partial: _partial, ...delta } = raw;
+    return { ...prev, ...delta } as StudioState;
+  }, []);
   const applyState = useCallback((seq: number, next: StudioState) => {
     if (seq >= lastAppliedSeqRef.current) {
       lastAppliedSeqRef.current = seq;
-      setState(next);
+      const resolved = mergeHotState(next);
+      latestStateRef.current = resolved;
+      setState(resolved);
     }
-  }, []);
+  }, [mergeHotState]);
 
   const runAction = useCallback(async (label: string, fn: () => Promise<StudioState>) => {
     const seq = ++stateSeqRef.current;
@@ -465,21 +480,27 @@ export default function App() {
     [exporting, state?.scene.name]
   );
 
-  const handleInput = useCallback(async (input: ViewportInput): Promise<StudioState | null> => {
+  const handleInput = useCallback(async (
+    input: ViewportInput,
+    opts?: { skipReactState?: boolean }
+  ): Promise<StudioState | null> => {
     if (!ronaBridge.isAvailable()) return null;
     const seq = ++stateSeqRef.current;
     try {
       const res = await ronaBridge.sendInput(input);
-      // Hot-path pointer_move digambar langsung ke Canvas overlay di ViewportStage tanpa memicu re-render penuh React
-      if (input.type !== "pointer_move") {
-        applyState(seq, res.state);
+      const merged = mergeHotState(res.state);
+      latestStateRef.current = merged;
+      // Hot-path dari ViewportStage (pointer_move, zoom_at, pan) dirender frame-locked langsung
+      // tanpa memicu re-render penuh React tree; pemanggil luar (mis. tombol zoom toolbar) tetap sinkron.
+      if (!opts?.skipReactState && input.type !== "pointer_move") {
+        applyState(seq, merged);
       }
-      return res.state;
+      return merged;
     } catch (err) {
       setStatus(String(err));
       return null;
     }
-  }, [applyState]);
+  }, [applyState, mergeHotState]);
 
   // Coalescing single-flight untuk updateNode cepat (slider opacity, color picker, efek, volume)
   const nodePatchInFlightRef = useRef(false);
@@ -612,10 +633,20 @@ export default function App() {
       const frameLabel = p.total > 0 ? ` ${p.current}/${p.total} frame` : "";
       setStatus(`${p.stage}${frameLabel} (${p.percent}%)${fpsLabel}`);
     });
+    const unsubProjectIo = ronaBridge.onProjectIoProgress((p) => {
+      setProjectIoProgress(p);
+      setStatus(`${p.stage} (${p.percent}%)`);
+      if (p.done) {
+        window.setTimeout(() => {
+          setProjectIoProgress((cur) => (cur === p ? null : cur));
+        }, p.error ? 3500 : 700);
+      }
+    });
     return () => {
       unsubDrop();
       unsubMediaProgress();
       unsubProgress();
+      unsubProjectIo();
     };
   }, [runAction]);
 
@@ -1806,6 +1837,33 @@ export default function App() {
         state={state}
         onApply={(patch) => void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))}
       />
+
+      {projectIoProgress && (
+        <div
+          className="pointer-events-none fixed bottom-4 left-1/2 z-[110] -translate-x-1/2"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="flex w-72 flex-col gap-1.5 rounded-xl border border-zinc-800/90 bg-zinc-950/92 px-3.5 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md">
+            <div className="flex items-center justify-between text-[11px] text-zinc-200">
+              <span className="truncate pr-2 font-medium">{projectIoProgress.stage}</span>
+              <span className="font-mono tabular-nums text-zinc-400">
+                {Math.max(0, Math.min(100, Math.round(projectIoProgress.percent)))}%
+              </span>
+            </div>
+            <div className="h-[3px] w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className={`h-full rounded-full transition-[width] duration-200 ease-out ${
+                  projectIoProgress.error ? "bg-rose-500" : "bg-blue-500"
+                }`}
+                style={{ width: `${Math.max(4, Math.min(100, projectIoProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <WasmBootOverlay />
 
       <SettingsModal
         open={settingsOpen}

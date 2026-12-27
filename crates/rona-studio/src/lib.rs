@@ -572,6 +572,80 @@ impl StudioCore {
         })
     }
 
+    /// Mengidentifikasi input interaksi viewport berfrekuensi tinggi (pointer, pan, zoom, resize)
+    /// yang tidak pernah mengubah katalog statis (efek, shape, template, font, media, brand kit).
+    pub fn is_hot_viewport_input(input: &ViewportInput) -> bool {
+        matches!(
+            input,
+            ViewportInput::PointerMove { .. }
+                | ViewportInput::PointerDown { .. }
+                | ViewportInput::PointerUp { .. }
+                | ViewportInput::ZoomAt { .. }
+                | ViewportInput::Pan { .. }
+                | ViewportInput::Resize { .. }
+        )
+    }
+
+    /// Snapshot ringan untuk hot-path interaksi gizmo/viewport (tanpa serialisasi ulang katalog statis).
+    /// Frontend melakukan shallow-merge terhadap `StudioState` penuh terakhir saat `"partial": true`.
+    pub fn hot_snapshot(&mut self, include_layers: bool) -> Value {
+        let overlay = self.session.overlay();
+        let needs_render = self.session.needs_render();
+        let mut map = serde_json::Map::with_capacity(14);
+        map.insert("partial".into(), json!(true));
+        map.insert(
+            "clock".into(),
+            json!({
+                "time": self.session.clock.time,
+                "duration": self.session.clock.duration,
+                "fps": self.session.clock.fps,
+                "is_playing": self.session.clock.is_playing,
+            }),
+        );
+        map.insert(
+            "camera".into(),
+            json!({
+                "pan": self.session.camera.pan,
+                "zoom": self.session.camera.zoom,
+                "viewport_w": self.session.camera.viewport_size.0,
+                "viewport_h": self.session.camera.viewport_size.1,
+            }),
+        );
+        map.insert("needs_render".into(), json!(needs_render));
+        map.insert("selected".into(), json!(self.session.gizmo.selected));
+        map.insert("overlay".into(), json!(overlay));
+        if include_layers {
+            let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
+            let (eval_sizes, script_controlled_nodes) = {
+                let plan = self.session.evaluate();
+                let sizes: std::collections::HashMap<Uuid, (f32, f32)> = plan
+                    .items
+                    .iter()
+                    .map(|it| (it.node_id, (it.local_bounds.width(), it.local_bounds.height())))
+                    .collect();
+                (sizes, plan.script_controlled_nodes.clone())
+            };
+            let layers: Vec<Value> = self
+                .session
+                .scene
+                .root
+                .children
+                .iter()
+                .map(|n| serialize_layer_summary(n, scene_dur, &eval_sizes))
+                .collect();
+            map.insert("layers".into(), json!(layers));
+            map.insert(
+                "script_controlled_nodes".into(),
+                json!(script_controlled_nodes),
+            );
+            map.insert("can_undo".into(), json!(!self.undo_stack.is_empty()));
+            map.insert("can_redo".into(), json!(!self.redo_stack.is_empty()));
+            map.insert("undo_count".into(), json!(self.undo_stack.len()));
+            map.insert("redo_count".into(), json!(self.redo_stack.len()));
+        }
+        Value::Object(map)
+    }
+
     /// Memajukan playback satu tick tanpa menserialisasi seluruh `StudioState`.
     pub fn tick_playback(&mut self, dt_secs: f64) -> Value {
         let _ = self.handle_input(ViewportInput::Tick { dt_secs });
@@ -607,8 +681,20 @@ impl StudioCore {
                     Ok(v) => v,
                     Err(e) => return Some(Err(format!("Invalid ViewportInput: {e}"))),
                 };
+                let is_hot = Self::is_hot_viewport_input(&input);
+                let is_click_edge = matches!(
+                    input,
+                    ViewportInput::PointerDown { .. } | ViewportInput::PointerUp { .. }
+                );
                 let (events, _) = self.handle_input(input);
-                let state = self.snapshot_with_meta(meta);
+                let state = if is_hot {
+                    let include_layers = is_click_edge
+                        || self.session.needs_render()
+                        || self.session.is_interactive_dragging();
+                    self.hot_snapshot(include_layers)
+                } else {
+                    self.snapshot_with_meta(meta)
+                };
                 Some(Ok(json!({ "events": events, "state": state })))
             }
             "add_node" => {

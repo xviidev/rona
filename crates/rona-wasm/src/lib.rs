@@ -318,15 +318,18 @@ impl RonaWasmEngine {
             (sr.max_x - sr.min_x).max(1.0) * dpr_safe,
             (sr.max_y - sr.min_y).max(1.0) * dpr_safe,
         ];
+        let defer = defer_rerender.unwrap_or(false);
         let crop = slot
             .core
             .session
-            .compute_viewport_crop(viewport_rect, scene_rect, scale);
+            .compute_viewport_crop(viewport_rect, scene_rect, scale, defer);
 
-        let can_defer_blit = defer_rerender.unwrap_or(false)
+        let is_heavy_scene = slot.core.session.has_heavy_media_or_effects();
+        let can_defer_blit = defer
+            && is_heavy_scene
             && !force
             && !slot.core.session.needs_render()
-            && self.presenter.has_rendered_frame();
+            && self.presenter.cached_covers_view(crop.view_rect);
         let present_canvas_rect = if show_canvas
             && crop.visible
             && !can_defer_blit
@@ -370,11 +373,11 @@ impl RonaWasmEngine {
             let ov_view = self.presenter.ensure_overlay_texture(ov_w, ov_h);
             slot.core
                 .session
-                .render_overlay_to_texture_ex(ov_w, ov_h, dpr_safe, ov_view, false)
+                .render_overlay_from_frame(&overlay, ov_w, ov_h, dpr_safe, ov_view, false)
                 .map_err(|e| JsValue::from_str(&format!("render_overlay_to_texture failed: {e}")))?;
             slot.core
                 .session
-                .extract_sdf_handles([viewport_rect[0], viewport_rect[1]], dpr_safe)
+                .extract_sdf_handles_from_frame(&overlay, [viewport_rect[0], viewport_rect[1]], dpr_safe)
         } else {
             ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
         };

@@ -35,7 +35,7 @@ interface ViewportStageProps {
   onSelectTool?: (next: "select" | "scale" | "hand") => void;
   keymap?: KeymapConfig;
   onState: (next: StudioState) => void;
-  onInput: (input: ViewportInput) => Promise<StudioState | null>;
+  onInput: (input: ViewportInput, opts?: { skipReactState?: boolean }) => Promise<StudioState | null>;
 }
 
 function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }, choice: string): boolean {
@@ -58,6 +58,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const lastPointerRef = useRef<{ x: number; y: number; modifiers: Modifiers } | null>(null);
   const autoPanRafRef = useRef<number | null>(null);
   const autoPanLastTsRef = useRef(0);
+  const autoPanEdgeStartTsRef = useRef(0);
   const pendingOverlayRef = useRef<OverlayFrame | null>(null);
   const renderInFlightRef = useRef(false);
   const renderQueuedRef = useRef(false);
@@ -69,7 +70,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   onInputRef.current = onInput;
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
-  const liveMoveHandlerRef = useRef<(nextState: StudioState) => Promise<void>>(async () => {});
+  const liveMoveHandlerRef = useRef<(nextState: StudioState, isZoomStep?: boolean) => Promise<void>>(async () => {});
   const zoomSettleRenderRef = useRef<() => void>(() => {});
 
   const flushQueue = async () => {
@@ -81,9 +82,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
         if (next.type === "zoom_at") {
           next.factor = Math.max(0.35, Math.min(2.85, next.factor));
         }
-        const liveState = await onInputRef.current(next);
-        if (next.type === "pointer_move" && liveState) {
-          await liveMoveHandlerRef.current(liveState);
+        const isHotPath =
+          next.type === "pointer_move" || next.type === "zoom_at" || next.type === "pan";
+        const liveState = await onInputRef.current(
+          next,
+          isHotPath ? { skipReactState: true } : undefined
+        );
+        // Auto-pan mengirim pasangan [pan, pointer_move] berurutan: tunda present pada `pan`
+        // agar kamera & posisi objek yang di-drag dirender atomik dalam 1 frame (0 kedip/getar).
+        const hasImmediateDragFollowup =
+          next.type === "pan" &&
+          queueRef.current.length > 0 &&
+          queueRef.current[0].type === "pointer_move";
+        if (liveState && isHotPath && !hasImmediateDragFollowup) {
+          await liveMoveHandlerRef.current(liveState, next.type === "zoom_at");
         }
       }
     } finally {
@@ -109,18 +121,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
     } else {
       q.push(input);
     }
-    if (input.type === "zoom_at" && nativeGpuRef.current) {
-      isZoomingRef.current = true;
-      if (gpuZoomSettleTimerRef.current !== null) {
-        window.clearTimeout(gpuZoomSettleTimerRef.current);
-      }
-      gpuZoomSettleTimerRef.current = window.setTimeout(() => {
-        gpuZoomSettleTimerRef.current = null;
-        isZoomingRef.current = false;
-        zoomSettleRenderRef.current();
-      }, 95);
-    }
-    if (input.type === "zoom_at" || input.type === "pan") {
+    if (input.type === "pan") {
       if (!queueInFlightRef.current && !wheelRafRef.current) {
         wheelRafRef.current = requestAnimationFrame(() => {
           wheelRafRef.current = 0;
@@ -142,6 +143,10 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   const queuedDeferRef = useRef(false);
   const isZoomingRef = useRef(false);
   const gpuZoomSettleTimerRef = useRef<number | null>(null);
+  const pendingZoomLogRef = useRef(0);
+  const pendingZoomPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomAnimRafRef = useRef<number | null>(null);
+  const zoomAnimLastTsRef = useRef(0);
   const renderWaitersRef = useRef<Array<() => void>>([]);
   const webGpuCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [webGpuActive, setWebGpuActive] = useState(false);
@@ -321,12 +326,16 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   zoomSettleRenderRef.current = () => {
     const latest = stateRef.current;
     if (!latest || latest.clock.is_playing) return;
-    void requestRender(computeTargetScale(latest), true, false).then(() => {
-      drawOverlay();
-    });
+    onStateRef.current(latest);
+    if (nativeGpuRef.current) {
+      // force=false + defer=false: hanya render ulang bila cache_key berubah (bebas kedip redundan)
+      void requestRender(computeTargetScale(latest), false, false).then(() => {
+        drawOverlay();
+      });
+    }
   };
 
-  liveMoveHandlerRef.current = async (liveState: StudioState) => {
+  liveMoveHandlerRef.current = async (liveState: StudioState, isZoomStep = false) => {
     stateRef.current = liveState;
     // Perbarui kursor langsung di DOM tanpa menunggu siklus render React
     const el = containerRef.current;
@@ -337,12 +346,12 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       // Frame-locked sync: tunggu GPU selesai merender state terbaru dulu baru gambar overlay gizmo
       // di tick yang sama agar objek & bounding box 100% menempel (0 frame lag / desync saat drag cepat).
       pendingOverlayRef.current = liveState.overlay;
-      await requestRender(computeTargetScale(liveState), false);
+      await requestRender(computeTargetScale(liveState), false, false);
       drawOverlay();
     } else if (nativeGpuRef.current) {
-      // Pan/kamera berubah pada native GPU surface: present ulang tekstur cached di posisi scene_rect terbaru
-      // sebelum menggambar overlay agar kanvas & gizmo 100% menempel.
-      await requestRender(computeTargetScale(liveState), false);
+      // Zoom/pan pada native GPU surface: present frame-locked di tick yang sama dengan overlay.
+      // Saat zoom aktif, defer_rerender=true hanya dipakai bila tekstur cached menutupi seluruh view baru.
+      await requestRender(computeTargetScale(liveState), false, isZoomStep);
       drawOverlay();
     } else {
       // Pan/kamera berubah pada 2D canvas: gambar ulang bitmap cached di scene_rect terbaru
@@ -350,8 +359,8 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       drawStage();
       drawOverlay();
     }
-    // Saat drag aktif, sinkronkan angka Inspector secara throttled (~8Hz) agar React tree tetap ringan
-    if (isDraggingRef.current) {
+    // Saat drag atau zoom aktif, sinkronkan angka Inspector/badge zoom secara throttled (~8Hz)
+    if (isDraggingRef.current || isZoomStep) {
       const now = performance.now();
       if (now - lastDragStateSyncRef.current >= 120) {
         lastDragStateSyncRef.current = now;
@@ -361,9 +370,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
   };
 
   useEffect(() => {
-    // Saat drag aktif, flushQueue sudah menjalankan render + drawOverlay secara frame-locked;
-    // jangan memicu render paralel kedua dari sinkronisasi Inspector throttled (8Hz).
-    if (isDraggingRef.current) return;
+    // Saat drag atau zoom aktif, flushQueue sudah menjalankan render + drawOverlay secara frame-locked;
+    // jangan memicu render paralel kedua dari sinkronisasi Inspector/zoom badge throttled (8Hz).
+    if (isDraggingRef.current || isZoomingRef.current) return;
     if (!state) {
       drawOverlay();
       return;
@@ -502,14 +511,106 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       if (isZoom) {
         const rect = el.getBoundingClientRect();
         const pos = { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
-        enqueueRef.current({ type: "zoom_at", pos, factor: Math.exp(-dy * 0.0018) });
+        const scheduleZoomSettle = () => {
+          if (gpuZoomSettleTimerRef.current !== null) {
+            window.clearTimeout(gpuZoomSettleTimerRef.current);
+          }
+          gpuZoomSettleTimerRef.current = window.setTimeout(() => {
+            gpuZoomSettleTimerRef.current = null;
+            isZoomingRef.current = false;
+            zoomSettleRenderRef.current();
+          }, 80);
+        };
+        isZoomingRef.current = true;
+        if (gpuZoomSettleTimerRef.current !== null) {
+          window.clearTimeout(gpuZoomSettleTimerRef.current);
+          gpuZoomSettleTimerRef.current = null;
+        }
+        // Trackpad pinch / smooth-scroll (delta kecil atau Ctrl+wheel): terapkan 1:1 langsung tanpa inersia buatan
+        // agar tidak pernah melayang atau "ngezoom sendiri".
+        const isTrackpadOrFine = ev.ctrlKey || Math.abs(dy) < 40;
+        if (isTrackpadOrFine) {
+          if (zoomAnimRafRef.current !== null) {
+            cancelAnimationFrame(zoomAnimRafRef.current);
+            zoomAnimRafRef.current = null;
+          }
+          pendingZoomLogRef.current = 0;
+          zoomAnimLastTsRef.current = 0;
+          const fineLog = Math.max(-0.2, Math.min(0.2, -dy * (ev.ctrlKey ? 0.006 : 0.0012)));
+          enqueueRef.current({
+            type: "zoom_at",
+            pos,
+            factor: Math.exp(fineLog),
+          });
+          scheduleZoomSettle();
+          return;
+        }
+        // Mouse wheel diskrit: micro-glide singkat (~50ms) dengan batas ketat & batal instan saat balik arah.
+        const deltaLog = Math.max(-0.22, Math.min(0.22, -dy * 0.0011));
+        if (
+          pendingZoomLogRef.current !== 0 &&
+          Math.sign(deltaLog) !== Math.sign(pendingZoomLogRef.current)
+        ) {
+          pendingZoomLogRef.current = 0;
+        }
+        pendingZoomLogRef.current = Math.max(
+          -0.35,
+          Math.min(0.35, pendingZoomLogRef.current + deltaLog)
+        );
+        pendingZoomPosRef.current = pos;
+        if (zoomAnimRafRef.current === null) {
+          zoomAnimLastTsRef.current = 0;
+          const stepZoom = (ts: number) => {
+            zoomAnimRafRef.current = null;
+            const rem = pendingZoomLogRef.current;
+            if (Math.abs(rem) < 0.002) {
+              pendingZoomLogRef.current = 0;
+              zoomAnimLastTsRef.current = 0;
+              scheduleZoomSettle();
+              return;
+            }
+            if (queueInFlightRef.current) {
+              zoomAnimRafRef.current = requestAnimationFrame(stepZoom);
+              return;
+            }
+            const dt =
+              zoomAnimLastTsRef.current > 0
+                ? Math.min(0.033, Math.max(0.004, (ts - zoomAnimLastTsRef.current) / 1000))
+                : 1 / 60;
+            zoomAnimLastTsRef.current = ts;
+            // Redaman cepat (~50ms settle) agar halus di 3-4 frame tapi langsung berhenti tepat saat scroll berhenti
+            const alpha = 1 - Math.exp(-dt * 38);
+            const stepLog = Math.abs(rem) < 0.006 ? rem : rem * alpha;
+            pendingZoomLogRef.current = rem - stepLog;
+            enqueueRef.current({
+              type: "zoom_at",
+              pos: pendingZoomPosRef.current,
+              factor: Math.exp(stepLog),
+            });
+            if (Math.abs(pendingZoomLogRef.current) >= 0.002) {
+              zoomAnimRafRef.current = requestAnimationFrame(stepZoom);
+            } else {
+              pendingZoomLogRef.current = 0;
+              zoomAnimLastTsRef.current = 0;
+              scheduleZoomSettle();
+            }
+          };
+          zoomAnimRafRef.current = requestAnimationFrame(stepZoom);
+        }
       } else {
         enqueueRef.current({ type: "pan", delta: { x: -dx, y: -dy } });
       }
     };
 
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (zoomAnimRafRef.current !== null) {
+        cancelAnimationFrame(zoomAnimRafRef.current);
+        zoomAnimRafRef.current = null;
+      }
+      pendingZoomLogRef.current = 0;
+    };
   }, []);
 
   // Mode alat viewport ala Figma: Select (V), Scale (K), Hand (H) + Space+Drag pan
@@ -729,18 +830,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       autoPanRafRef.current = null;
     }
     autoPanLastTsRef.current = 0;
+    autoPanEdgeStartTsRef.current = 0;
   }, []);
 
   const ensureAutoPanLoop = useCallback(() => {
     if (autoPanRafRef.current !== null) return;
-    const EDGE_MARGIN = 64;
+    const EDGE_MARGIN = 44;
     const edgeFactor = (pos: number, size: number) => {
-      if (pos < EDGE_MARGIN) return Math.min(1.6, (EDGE_MARGIN - pos) / EDGE_MARGIN);
-      if (pos > size - EDGE_MARGIN) return -Math.min(1.6, (pos - (size - EDGE_MARGIN)) / EDGE_MARGIN);
+      if (pos < EDGE_MARGIN) return Math.min(1.0, (EDGE_MARGIN - pos) / EDGE_MARGIN);
+      if (pos > size - EDGE_MARGIN) return -Math.min(1.0, (pos - (size - EDGE_MARGIN)) / EDGE_MARGIN);
       return 0;
     };
-    const speedPxPerSec = (f: number) =>
-      Math.sign(f) * (320 + 1280 * Math.pow(Math.min(1.6, Math.abs(f)), 1.35));
+    // Kurva kecepatan tenang & halus (maks ~246 px/s) dengan ramp-in 160ms agar tidak menyentak
+    const speedPxPerSec = (f: number, ramp: number) =>
+      Math.sign(f) * (36 + 210 * f * f) * ramp;
 
     const tick = (ts: number) => {
       autoPanRafRef.current = null;
@@ -748,39 +851,45 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       const ptr = lastPointerRef.current;
       const el = containerRef.current;
       const activeDrag = isDraggingRef.current && !isManualPanRef.current;
-      const activePenPath =
-        Boolean(st?.overlay?.vector_edit?.pen_preview) ||
-        st?.overlay?.vector_edit?.tool === "Pen";
-      if (!st || st.clock.is_playing || !ptr || !el || (!activeDrag && !activePenPath)) {
+      if (!st || st.clock.is_playing || !ptr || !el || !activeDrag) {
         autoPanLastTsRef.current = 0;
+        autoPanEdgeStartTsRef.current = 0;
         return;
       }
       const vw = el.clientWidth;
       const vh = el.clientHeight;
       if (vw <= EDGE_MARGIN * 2 || vh <= EDGE_MARGIN * 2) {
         autoPanLastTsRef.current = 0;
+        autoPanEdgeStartTsRef.current = 0;
         return;
       }
       const fx = edgeFactor(ptr.x, vw);
       const fy = edgeFactor(ptr.y, vh);
       if (fx === 0 && fy === 0) {
         autoPanLastTsRef.current = 0;
+        autoPanEdgeStartTsRef.current = 0;
         return;
       }
+      if (autoPanEdgeStartTsRef.current === 0) {
+        autoPanEdgeStartTsRef.current = ts;
+      }
+      const ramp = Math.min(1.0, Math.max(0.15, (ts - autoPanEdgeStartTsRef.current) / 160));
       if (!queueInFlightRef.current && queueRef.current.length === 0) {
         const dt =
           autoPanLastTsRef.current > 0
-            ? Math.min(0.08, Math.max(0.008, (ts - autoPanLastTsRef.current) / 1000))
+            ? Math.min(0.033, Math.max(0.006, (ts - autoPanLastTsRef.current) / 1000))
             : 1 / 60;
         autoPanLastTsRef.current = ts;
-        const dx = speedPxPerSec(fx) * dt;
-        const dy = speedPxPerSec(fy) * dt;
-        enqueueRef.current({ type: "pan", delta: { x: dx, y: dy } });
-        enqueueRef.current({
+        const dx = speedPxPerSec(fx, ramp) * dt;
+        const dy = speedPxPerSec(fy, ramp) * dt;
+        // Masukkan [pan, pointer_move] berurutan dalam satu batch atomik (1 render per tick)
+        queueRef.current.push({ type: "pan", delta: { x: dx, y: dy } });
+        queueRef.current.push({
           type: "pointer_move",
           pos: { x: ptr.x, y: ptr.y },
           modifiers: ptr.modifiers,
         });
+        void flushQueue();
       } else if (autoPanLastTsRef.current === 0) {
         autoPanLastTsRef.current = ts;
       }
@@ -820,6 +929,12 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       style={{ cursor: spacePanning ? "grabbing" : isPlaying ? "default" : (spaceHeld || toolMode === "hand") ? "grab" : (CURSOR_MAP[activeCursor] ?? "default") }}
       className={`relative h-full w-full overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"}`}
       onPointerDown={(ev) => {
+        if (zoomAnimRafRef.current !== null) {
+          cancelAnimationFrame(zoomAnimRafRef.current);
+          zoomAnimRafRef.current = null;
+        }
+        pendingZoomLogRef.current = 0;
+        zoomAnimLastTsRef.current = 0;
         const playingNow = Boolean(stateRef.current?.clock.is_playing);
         const isSpacePan = (spaceHeldRef.current || toolModeRef.current === "hand") && ev.button === 0;
         const isPanAction = KEYMAP.panPointer(ev) || isSpacePan;
@@ -852,11 +967,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           pos,
           modifiers,
         });
-        if (
-          (isDraggingRef.current && !isManualPanRef.current) ||
-          Boolean(stateRef.current?.overlay?.vector_edit?.pen_preview) ||
-          stateRef.current?.overlay?.vector_edit?.tool === "Pen"
-        ) {
+        if (isDraggingRef.current && !isManualPanRef.current) {
           ensureAutoPanLoop();
         }
       }}
@@ -896,13 +1007,17 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           pos,
           modifiers,
         });
-        // Setelah drag selesai, render ulang di resolusi tajam penuh hanya bila skala berubah atau scene kotor
+        // Setelah drag selesai, perbarui ke 2x SSAA saat idle (force=false otomatis cek cache_key)
         const latest = stateRef.current;
         if (latest && !latest.clock.is_playing) {
           const targetScale = computeTargetScale(latest);
-          if (latest.needs_render || targetScale !== renderedScaleRef.current) {
+          if (nativeGpuRef.current) {
+            void requestRender(targetScale, false, false).then(() => {
+              drawOverlay();
+            });
+          } else if (latest.needs_render || targetScale !== renderedScaleRef.current) {
             void requestRender(targetScale, true);
-          } else if (!nativeGpuRef.current) {
+          } else {
             drawStage();
             drawOverlay();
           }

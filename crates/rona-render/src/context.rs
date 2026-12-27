@@ -304,7 +304,7 @@ impl RenderContext {
             width,
             height,
             base_color,
-            vello::AaConfig::Area,
+            vello::AaConfig::Msaa16,
         )
     }
 

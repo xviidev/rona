@@ -464,10 +464,14 @@ pub(crate) fn try_composite_shape_roi<'f>(
         .fold(0.0_f32, f32::max);
     let pad = (max_stroke * 2.0 + max_shadow + 8.0) as f64;
 
-    // Fast path 1: Transform-Invariant Per-Node VRAM Layer Cache (skip warp & 1D lines)
+    // Fast path 1: Transform-Invariant Per-Node VRAM Layer Cache (skip warp, 1D lines & pure vector Paths
+    // so vector paths always rasterize directly via Vello at exact viewport zoom resolution).
     let is_warped = item.style.warp.as_ref().is_some_and(|w| w.is_valid());
-    let is_line = matches!(geom, rona_core::ResolvedShapeGeometry::Line { .. });
-    if !is_warped && !is_line {
+    let is_line_or_path = matches!(
+        geom,
+        rona_core::ResolvedShapeGeometry::Line { .. } | rona_core::ResolvedShapeGeometry::Path { .. }
+    );
+    if !is_warped && !is_line_or_path {
         let (bw, bh) = item_local_bounds_size(item, doc_w, assets.elements, fonts, cache);
         if bw > 0.5 && bh > 0.5 {
             let tr = if let Some(ptr) = parent_tr {

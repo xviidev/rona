@@ -484,17 +484,121 @@ fn redo(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn save_project(path: Option<String>, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
-    let ctrl = editors.active_mut();
-    ctrl.save_project(path.as_deref())
+async fn save_project(
+    path: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let snap = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        editors.active().prepare_save_project(path.as_deref())?
+    };
+    let app_prog = app.clone();
+    let emit_prog = move |stage: &str, percent: u8, done: bool, error: Option<String>| {
+        let _ = app_prog.emit(
+            "project-io-progress",
+            serde_json::json!({
+                "op": "save",
+                "stage": stage,
+                "percent": percent,
+                "done": done,
+                "error": error,
+            }),
+        );
+    };
+    emit_prog("Preparing project...", 5, false, None);
+    let app_bg = app.clone();
+    let saved_path = tauri::async_runtime::spawn_blocking(move || {
+        studio::StudioController::run_save_project_blocking(snap, |stage, percent| {
+            let _ = app_bg.emit(
+                "project-io-progress",
+                serde_json::json!({
+                    "op": "save",
+                    "stage": stage,
+                    "percent": percent,
+                    "done": false,
+                    "error": Value::Null,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("Task save_project gagal: {e}"))?;
+
+    match saved_path {
+        Ok(target) => {
+            let res = {
+                let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+                editors.active_mut().commit_save_project(target)
+            };
+            emit_prog("Project saved", 100, true, None);
+            Ok(res)
+        }
+        Err(err) => {
+            emit_prog("Save failed", 100, true, Some(err.clone()));
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
-fn open_project(path: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
-    let ctrl = editors.active_mut();
-    ctrl.open_project(&path)
+async fn open_project(
+    path: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let app_prog = app.clone();
+    let emit_prog = move |stage: &str, percent: u8, done: bool, error: Option<String>| {
+        let _ = app_prog.emit(
+            "project-io-progress",
+            serde_json::json!({
+                "op": "open",
+                "stage": stage,
+                "percent": percent,
+                "done": done,
+                "error": error,
+            }),
+        );
+    };
+    emit_prog("Opening project...", 5, false, None);
+    let app_bg = app.clone();
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        studio::StudioController::run_open_project_blocking(&path, |stage, percent| {
+            let _ = app_bg.emit(
+                "project-io-progress",
+                serde_json::json!({
+                    "op": "open",
+                    "stage": stage,
+                    "percent": percent,
+                    "done": false,
+                    "error": Value::Null,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("Task open_project gagal: {e}"))?;
+
+    match loaded {
+        Ok(prepared) => {
+            let res = {
+                let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+                editors.active_mut().commit_opened_project(prepared)
+            };
+            if let Ok(mut rt) = native.0.lock() {
+                if let Some(presenter) = rt.presenter.as_mut() {
+                    presenter.invalidate_canvas();
+                }
+            }
+            emit_prog("Project loaded", 100, true, None);
+            Ok(res)
+        }
+        Err(err) => {
+            emit_prog("Open failed", 100, true, Some(err.clone()));
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]

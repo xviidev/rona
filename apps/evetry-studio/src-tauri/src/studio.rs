@@ -36,6 +36,20 @@ pub struct ExportSnapshot {
     pub audio_clips: Vec<AudioTrackClip>,
 }
 
+/// Snapshot ringan untuk penyimpanan proyek `.rona` di thread latar tanpa menahan `Mutex<StudioController>`.
+pub struct SaveProjectSnapshot {
+    pub target: PathBuf,
+    pub scene: Scene,
+    pub assets: Vec<(Uuid, String, PathBuf)>,
+}
+
+/// Hasil pemuatan paket `.rona` beserta aset media dari thread latar, siap dipasang ke `StudioController`.
+pub struct PreparedOpenProject {
+    pub target: PathBuf,
+    pub scene: Scene,
+    pub restored_media: StudioMediaStore,
+}
+
 pub struct StudioController {
     pub core: StudioCore,
     pub media: StudioMediaStore,
@@ -130,6 +144,11 @@ impl StudioController {
                 | ViewportInput::ZoomToSelection { .. }
                 | ViewportInput::SetPreviewQuality { .. }
         );
+        let is_hot = StudioCore::is_hot_viewport_input(&input);
+        let is_click_edge = matches!(
+            input,
+            ViewportInput::PointerDown { .. } | ViewportInput::PointerUp { .. }
+        );
         let was_playing = self.core.session.clock.is_playing;
         let (events, is_explicit_seek) = self.core.handle_input(input);
         let now_playing = self.core.session.clock.is_playing;
@@ -139,9 +158,17 @@ impl StudioController {
         } else if !is_non_audio_ui || was_playing != now_playing {
             self.sync_audio(is_explicit_seek);
         }
+        let state_val = if is_hot {
+            let include_layers = is_click_edge
+                || self.core.session.needs_render()
+                || self.core.session.is_interactive_dragging();
+            self.core.hot_snapshot(include_layers)
+        } else {
+            self.snapshot()
+        };
         json!({
             "events": events,
-            "state": self.snapshot(),
+            "state": state_val,
         })
     }
 
@@ -482,8 +509,8 @@ impl StudioController {
         self.core.snapshot_with_meta(meta)
     }
 
-    /// Menyimpan proyek aktif sebagai paket portabel `.rona` (ZIP: manifest + scene + assets).
-    pub fn save_project(&mut self, path_opt: Option<&str>) -> Result<Value, String> {
+    /// Menyiapkan snapshot penyimpanan `.rona` (<1ms di bawah lock) untuk dijalankan secara async.
+    pub fn prepare_save_project(&self, path_opt: Option<&str>) -> Result<SaveProjectSnapshot, String> {
         let target: PathBuf = match path_opt.map(|p| p.trim().trim_matches('"')).filter(|p| !p.is_empty()) {
             Some(p) => studio_extra::validate_output_file_path(
                 p,
@@ -495,45 +522,107 @@ impl StudioController {
                 .clone()
                 .ok_or_else(|| "Belum ada path proyek — tentukan lokasi file .rona".to_string())?,
         };
+        let assets: Vec<(Uuid, String, PathBuf)> = self
+            .media
+            .assets
+            .values()
+            .map(|info| (info.id, info.name.clone(), info.path.clone()))
+            .collect();
+        Ok(SaveProjectSnapshot {
+            target,
+            scene: self.core.session.scene.clone(),
+            assets,
+        })
+    }
 
-        let mut pkg = Package::from_scene(self.core.session.scene.clone());
-        // Sematkan file media yang sudah diimpor agar paket .rona bersifat portabel.
-        for info in self.media.assets.values() {
-            if let Ok(bytes) = std::fs::read(&info.path) {
-                let safe_name = studio_extra::sanitize_single_filename(&info.name, "asset.bin");
-                let rel = format!("{}-{safe_name}", info.id);
+    /// Menulis paket `.rona` di thread latar tanpa memblokir UI/Mutex.
+    pub fn run_save_project_blocking<F>(
+        snap: SaveProjectSnapshot,
+        mut on_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(&str, u8),
+    {
+        on_progress("Preparing project package...", 10);
+        let mut pkg = Package::from_scene(snap.scene.clone());
+        let total = snap.assets.len();
+        for (idx, (id, name, path)) in snap.assets.iter().enumerate() {
+            let pct = if total > 0 {
+                12 + ((idx * 60) / total) as u8
+            } else {
+                65
+            };
+            on_progress(&format!("Bundling media {}/{}...", idx + 1, total.max(1)), pct);
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut safe_name = studio_extra::sanitize_single_filename(name, "asset.bin");
+                if Path::new(&safe_name).extension().is_none() {
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                        safe_name = studio_extra::sanitize_single_filename(
+                            &format!("{safe_name}.{ext}"),
+                            "asset.bin",
+                        );
+                    }
+                }
+                let rel = format!("{id}-{safe_name}");
                 pkg.assets.insert(rel, bytes);
             }
         }
-        save_package(&target, &pkg).map_err(|e| e.to_string())?;
+        on_progress("Writing .rona archive...", 82);
+        save_package(&snap.target, &pkg).map_err(|e| e.to_string())?;
         studio_extra::record_recent_project(
-            &self.core.session.scene.root.name,
-            &target.to_string_lossy(),
-            self.core.session.scene.width,
-            self.core.session.scene.height,
+            &snap.scene.root.name,
+            &snap.target.to_string_lossy(),
+            snap.scene.width,
+            snap.scene.height,
         );
-        self.current_path = Some(target);
-        Ok(self.snapshot())
+        on_progress("Project saved", 100);
+        Ok(snap.target)
     }
 
-    /// Membuka paket `.rona` dari disk dan memuat ulang `ViewportSession` beserta aset terbundel.
-    pub fn open_project(&mut self, path_str: &str) -> Result<Value, String> {
+    /// Menyelesaikan penyimpanan proyek di bawah lock setelah penulisan latar selesai.
+    pub fn commit_save_project(&mut self, target: PathBuf) -> Value {
+        self.current_path = Some(target);
+        self.snapshot()
+    }
+
+    /// Menyimpan proyek aktif sebagai paket portabel `.rona` (wrapper sinkron).
+    #[allow(dead_code)]
+    pub fn save_project(&mut self, path_opt: Option<&str>) -> Result<Value, String> {
+        let snap = self.prepare_save_project(path_opt)?;
+        let target = Self::run_save_project_blocking(snap, |_, _| {})?;
+        Ok(self.commit_save_project(target))
+    }
+
+    /// Memuat paket `.rona` beserta ekstraksi media & fallback `src` di thread latar (bebas blokir UI).
+    pub fn run_open_project_blocking<F>(
+        path_str: &str,
+        mut on_progress: F,
+    ) -> Result<PreparedOpenProject, String>
+    where
+        F: FnMut(&str, u8),
+    {
+        on_progress("Reading .rona archive...", 12);
         let target = studio_extra::validate_input_file_path(
             path_str,
             Some(&[rona_core::RONA_EXTENSION]),
         )?;
-        let pkg = load_package(&target).map_err(|e| e.to_string())?;
+        let mut pkg = load_package(&target).map_err(|e| e.to_string())?;
 
-        // Pulihkan aset media terbundel dari paket `.rona` dengan mempertahankan UUID aslinya.
+        // Pulihkan aset media terbundel ke direktori unik per sesi buka agar tidak pernah bentrok
+        // dengan handle FFmpeg lama di Windows (`ERROR_SHARING_VIOLATION`).
         let mut restored_media = StudioMediaStore::new();
         if !pkg.assets.is_empty() {
             let cache_dir = std::env::temp_dir()
                 .join("evetry-studio-pkg")
-                .join(pkg.manifest.id.to_string());
+                .join(pkg.manifest.id.to_string())
+                .join(Uuid::new_v4().to_string());
             if std::fs::create_dir_all(&cache_dir).is_ok() {
                 let mut sorted_keys: Vec<&String> = pkg.assets.keys().collect();
                 sorted_keys.sort();
-                for key in sorted_keys {
+                let total = sorted_keys.len();
+                for (idx, key) in sorted_keys.into_iter().enumerate() {
+                    let pct = 20 + ((idx * 58) / total.max(1)) as u8;
+                    on_progress(&format!("Restoring media {}/{}...", idx + 1, total), pct);
                     let bytes = &pkg.assets[key];
                     let rel = key.strip_prefix("assets/").unwrap_or(key.as_str());
                     let (parsed_id, raw_name) = if rel.len() > 37 && rel.as_bytes()[36] == b'-' {
@@ -565,12 +654,30 @@ impl StudioController {
             }
         }
 
+        // Fallback: jika proyek `.rona` lama atau aset tertentu tidak terbundel di `pkg.assets`,
+        // muat ulang Video/Image/Audio langsung dari path `src` yang tersimpan pada node scene.
+        on_progress("Verifying linked media...", 86);
+        let project_dir = target.parent();
+        Self::restore_missing_media_from_node(&mut pkg.scene.root, project_dir, &mut restored_media);
+        on_progress("Preparing workspace...", 95);
+        Ok(PreparedOpenProject {
+            target,
+            scene: pkg.scene,
+            restored_media,
+        })
+    }
+
+    /// Memasang proyek yang sudah selesai dimuat dari thread latar ke `StudioController` (<1ms).
+    pub fn commit_opened_project(&mut self, prepared: PreparedOpenProject) -> Value {
         let vw = self.core.session.camera.viewport_size.0.max(1);
         let vh = self.core.session.camera.viewport_size.1.max(1);
         let vp_config = self.core.session.config();
 
+        self.stop_playback();
+        self.media.clear();
+
         let prev_renderer = self.core.session.take_renderer();
-        let mut session = ViewportSession::new(pkg.scene, vw, vh)
+        let mut session = ViewportSession::new(prepared.scene, vw, vh)
             .with_script_runtime(Arc::new(BoaScriptRuntime::new()));
         session.apply_config(vp_config);
         session.set_background_hex(Some("#0E131F".to_string()));
@@ -583,21 +690,85 @@ impl StudioController {
 
         studio_extra::record_recent_project(
             &session.scene.root.name,
-            &target.to_string_lossy(),
+            &prepared.target.to_string_lossy(),
             session.scene.width,
             session.scene.height,
         );
-        self.stop_playback();
-        self.media.clear();
-        self.media = restored_media;
+        self.media = prepared.restored_media;
         self.core.session = session;
         self.sync_timeline_duration();
-        self.current_path = Some(target);
+        self.current_path = Some(prepared.target);
         self.core.undo_stack.clear();
         self.core.redo_stack.clear();
         self.core.pre_drag_scene = None;
         self.core.session.mark_dirty();
-        Ok(self.snapshot())
+        self.snapshot()
+    }
+
+    /// Membuka paket `.rona` dari disk (wrapper sinkron).
+    #[allow(dead_code)]
+    pub fn open_project(&mut self, path_str: &str) -> Result<Value, String> {
+        let prepared = Self::run_open_project_blocking(path_str, |_, _| {})?;
+        Ok(self.commit_opened_project(prepared))
+    }
+
+    /// Menelusuri pohon node secara rekursif untuk memulihkan media (Video/Image/Audio)
+    /// dari path `src` di disk apabila aset belum ada di `restored_media`.
+    fn restore_missing_media_from_node(
+        node: &mut Node,
+        project_dir: Option<&Path>,
+        restored_media: &mut StudioMediaStore,
+    ) {
+        let maybe_media: Option<(&mut Option<Uuid>, &Bindable<String>)> = match &mut node.content {
+            Content::Video { asset_id, src, .. }
+            | Content::Image { asset_id, src, .. }
+            | Content::Audio { asset_id, src, .. } => Some((asset_id, src)),
+            _ => None,
+        };
+        if let Some((asset_id, src)) = maybe_media {
+            let needs_restore = match *asset_id {
+                Some(uid) => !restored_media.assets.contains_key(&uid),
+                None => true,
+            };
+            if needs_restore {
+                if let Bindable::Static(raw_src) = src {
+                    let trimmed = raw_src.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        let direct = PathBuf::from(trimmed);
+                        let resolved = if direct.exists() {
+                            Some(direct)
+                        } else if let Some(dir) = project_dir {
+                            let rel = dir.join(trimmed);
+                            if rel.exists() {
+                                Some(rel)
+                            } else {
+                                Path::new(trimmed)
+                                    .file_name()
+                                    .map(|f| dir.join(f))
+                                    .filter(|p| p.exists())
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(disk_path) = resolved {
+                            if let Ok(mut prepared) =
+                                StudioMediaStore::prepare_import_file(&disk_path, |_, _| {})
+                            {
+                                if let Some(uid) = *asset_id {
+                                    prepared.info.id = uid;
+                                } else {
+                                    *asset_id = Some(prepared.info.id);
+                                }
+                                restored_media.commit_prepared_media(prepared);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for child in &mut node.children {
+            Self::restore_missing_media_from_node(child, project_dir, restored_media);
+        }
     }
 
     pub fn stop_playback(&mut self) {
@@ -696,13 +867,15 @@ impl StudioController {
         let crop = self
             .core
             .session
-            .compute_viewport_crop(viewport_rect, scene_rect, scale);
+            .compute_viewport_crop(viewport_rect, scene_rect, scale, defer_rerender);
         let scrub_updated = !self.core.session.clock.is_playing && self.media.take_scrub_updated();
+        let is_heavy_scene = self.core.session.has_heavy_media_or_effects();
         let can_defer_blit = defer_rerender
+            && is_heavy_scene
             && !force_rerender
             && !scrub_updated
             && !self.core.session.needs_render()
-            && presenter.has_rendered_frame();
+            && presenter.cached_covers_view(crop.view_rect);
         let present_canvas_rect = if crop.visible
             && !can_defer_blit
             && (force_rerender
@@ -747,11 +920,11 @@ impl StudioController {
             let ov_view = presenter.ensure_overlay_texture(ov_w, ov_h);
             self.core
                 .session
-                .render_overlay_to_texture_ex(ov_w, ov_h, dpr_safe, ov_view, false)
+                .render_overlay_from_frame(&overlay, ov_w, ov_h, dpr_safe, ov_view, false)
                 .map_err(|e| e.to_string())?;
             self.core
                 .session
-                .extract_sdf_handles([viewport_rect[0], viewport_rect[1]], dpr_safe)
+                .extract_sdf_handles_from_frame(&overlay, [viewport_rect[0], viewport_rect[1]], dpr_safe)
         } else {
             ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
         };

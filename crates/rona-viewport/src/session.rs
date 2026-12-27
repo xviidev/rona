@@ -860,26 +860,32 @@ impl ViewportSession {
                     if let Some((nid, xf)) = existing_hit {
                         self.gizmo.set_selection(vec![nid]);
                         let mut ve = VectorEditState::new(nid, VectorEditTool::Pen);
-                        let mut changed = false;
-                        if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                        // Masuk ke mode edit Pen secara non-destruktif: tampilkan anchor/handle dulu
+                        // tanpa menghapus vertex atau membelah segmen pada klik pertama.
+                        // Bila yang diklik adalah ujung terbuka (degree <= 1), langsung siapkan sambungan rantai.
+                        if let Some(node) = find_node_ref(&self.scene.root, nid) {
                             if let Content::Shape(ShapeGeometry::Path {
-                                ref mut d,
-                                network: Some(ref mut net),
+                                network: Some(net),
                                 ..
-                            }) = node.content
+                            }) = &node.content
                             {
-                                changed = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
-                                if changed {
-                                    *d = Bindable::static_val(net.to_svg_path());
+                                if let Some(crate::vector_edit::VectorHit::Vertex(v_idx)) =
+                                    ve.hit_test(pos, net, &xf, &self.camera)
+                                {
+                                    ve.selected_vertices = vec![v_idx];
+                                    let degree = net
+                                        .segments
+                                        .iter()
+                                        .filter(|s| s.start == v_idx || s.end == v_idx)
+                                        .count();
+                                    if degree <= 1 {
+                                        ve.active_pen_vertex = Some(v_idx);
+                                    }
                                 }
                             }
                         }
                         self.vector_edit = Some(ve);
                         self.pen_drawing_armed = false;
-                        if changed {
-                            self.vector_edit_dirty = true;
-                            self.mark_dirty();
-                        }
                         let _ = self.evaluate();
                         events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
                         events.push(ViewportEvent::VectorEditChanged {
@@ -1864,6 +1870,36 @@ impl ViewportSession {
 
     /// Varian fleksibel yang dapat melewatkan gambar handle standar ketika handle sudah
     /// dirender via shader SDF analitik di `SurfacePresenter`.
+    /// Returns `true` while any viewport pointer drag (gizmo, vector edit, crop, shape builder) is active.
+    pub fn is_interactive_dragging(&self) -> bool {
+        self.gizmo.is_dragging()
+            || self.vector_edit.as_ref().is_some_and(|v| v.is_dragging())
+            || self.crop_edit.as_ref().is_some_and(|c| c.is_dragging())
+            || self.shape_builder.as_ref().is_some_and(|s| s.is_dragging())
+    }
+
+    /// Returns `true` when the active evaluated scene contains heavy media or shaders
+    /// (video, transitions, effects, masks, or blurred shadows) that benefit from deferred blit during zoom.
+    /// Pure vector & text scenes return `false` so zoom stays 100% live resolution-independent vector.
+    pub fn has_heavy_media_or_effects(&self) -> bool {
+        let Some(plan) = self.cached_plan.as_ref() else {
+            return false;
+        };
+        plan.items.iter().any(|it| {
+            if it.opacity <= 0.004 {
+                return false;
+            }
+            matches!(
+                it.content,
+                rona_core::ResolvedContent::Video { .. }
+                    | rona_core::ResolvedContent::Transition(_)
+                    | rona_core::ResolvedContent::Effect(_)
+            ) || !it.effects.is_empty()
+                || !it.masks.is_empty()
+                || it.style.shadows.iter().any(|sh| sh.blur > 0.5)
+        })
+    }
+
     pub fn render_overlay_to_texture_ex(
         &mut self,
         width: u32,
@@ -1873,8 +1909,21 @@ impl ViewportSession {
         include_handles: bool,
     ) -> Result<(), ViewportError> {
         let overlay = self.overlay();
+        self.render_overlay_from_frame(&overlay, width, height, dpr, target_view, include_handles)
+    }
+
+    /// Renders a precomputed `OverlayFrame` into `target_view` without recomputing `self.overlay()`.
+    pub fn render_overlay_from_frame(
+        &mut self,
+        overlay: &OverlayFrame,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+        include_handles: bool,
+    ) -> Result<(), ViewportError> {
         let vello_scene = crate::overlay_render::build_overlay_vello_scene_ex(
-            &overlay,
+            overlay,
             dpr.max(1.0),
             &self.gizmo_style,
             include_handles,
@@ -1902,8 +1951,21 @@ impl ViewportSession {
         u32,
     ) {
         let overlay = self.overlay();
+        self.extract_sdf_handles_from_frame(&overlay, viewport_origin, dpr)
+    }
+
+    /// Extracts SDF gizmo handles from a precomputed `OverlayFrame` without recomputing `self.overlay()`.
+    pub fn extract_sdf_handles_from_frame(
+        &self,
+        overlay: &OverlayFrame,
+        viewport_origin: [f32; 2],
+        dpr: f32,
+    ) -> (
+        [rona_render::GizmoHandleGpu; rona_render::MAX_SDF_GIZMO_HANDLES],
+        u32,
+    ) {
         crate::overlay_render::extract_sdf_gizmo_handles(
-            &overlay,
+            overlay,
             viewport_origin,
             dpr,
             &self.gizmo_style,
@@ -1912,11 +1974,13 @@ impl ViewportSession {
 
     /// Computes the exact integer-snapped visible camera crop (`scene_rect ∩ viewport_rect`)
     /// so zoomed-in viewports render only visible physical pixels (0-pixel drift vs SDF gizmos).
+    /// When `interactive` is `false` (settled idle view), applies 2x SSAA (up to 2048px) for crisp vectors.
     pub fn compute_viewport_crop(
         &mut self,
         viewport_rect: [f32; 4],
         scene_rect: [f32; 4],
         scale: f32,
+        interactive: bool,
     ) -> ViewportCropPlan {
         let _ = self.evaluate();
         let has_active_transition = self.cached_plan.as_ref().is_some_and(|p| {
@@ -1977,8 +2041,19 @@ impl ViewportSession {
             } else {
                 self.preview_quality.factor()
             };
-            let out_w = (vis_w * s).round().clamp(1.0, 3840.0) as u32;
-            let out_h = (vis_h * s).round().clamp(1.0, 3840.0) as u32;
+            // 2x SSAA (maks 2048px) saat pause: dikombinasikan dengan Msaa16 -> 64x effective AA,
+            // bebas gerigi di zoom kecil/normal & bebas artefak kotak horizontal fine_area.
+            let w1 = (vis_w * s).max(1.0);
+            let h1 = (vis_h * s).max(1.0);
+            let max1 = w1.max(h1);
+            let fast_interact = interactive || self.clock.is_playing || self.is_interactive_dragging();
+            let boost = if !fast_interact && max1 < 2048.0 {
+                (2048.0 / max1).min(2.0)
+            } else {
+                1.0
+            };
+            let out_w = (w1 * boost).round().clamp(1.0, 3840.0) as u32;
+            let out_h = (h1 * boost).round().clamp(1.0, 3840.0) as u32;
             let q = |v: f64| -> u64 { (v * 10_000.0).round() as i64 as u64 };
             let vr = [doc_x0, doc_y0, doc_vw, doc_vh];
             return ViewportCropPlan {
@@ -1998,8 +2073,17 @@ impl ViewportSession {
         } else {
             self.preview_quality.factor()
         };
-        let target_w = sw * s;
-        let target_h = sh * s;
+        let w1 = (sw * s).max(1.0);
+        let h1 = (sh * s).max(1.0);
+        let max1 = w1.max(h1);
+        let fast_interact = interactive || self.clock.is_playing || self.is_interactive_dragging();
+        let boost = if !fast_interact && max1 < 2048.0 {
+            (2048.0 / max1).min(2.0)
+        } else {
+            1.0
+        };
+        let target_w = w1 * boost;
+        let target_h = h1 * boost;
         let max_dim = target_w.max(target_h);
         let fit = if max_dim > 3840.0 {
             3840.0 / max_dim

@@ -363,6 +363,10 @@ impl GizmoController {
     }
 
     /// Membatalkan drag aktif tanpa commit, membersihkan garis magnet & HUD.
+    pub fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
     pub fn is_panning(&self) -> bool {
         self.active_drag
             .as_ref()
@@ -1554,8 +1558,13 @@ impl GizmoController {
 
         let hover_outline = if self.config.show_hover_outline && self.interaction.can_select() {
             self.hovered.and_then(|hid| {
-                let it = find_item(plan, hid)?;
                 let is_selected = self.selected.contains(&hid);
+                // Bila node sudah terseleksi dan `show_member_outlines` aktif, konturnya sudah
+                // digambar oleh `member_outlines` — hindari flatten kurva & serialisasi JSON 2x.
+                if is_selected && self.config.show_member_outlines {
+                    return None;
+                }
+                let it = find_item(plan, hid)?;
                 let (screen_rect, corners, paths) = item_effective_overlay_geometry(it, camera);
                 if !is_selected || !paths.is_empty() {
                     Some(OverlayOutline {

@@ -428,8 +428,11 @@ impl VectorEditState {
         const HANDLE_R: f32 = 8.0;
         const SEG_R: f32 = 7.0;
 
-        // 1. Semua handle tangent Bezier yang terlihat (prioritas tertinggi di Move, Bend & Pen mode)
-        if matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend | VectorEditTool::Pen) {
+        // 1. Handle tangent Bezier: di Pen mode hanya aktif saat tidak sedang menggambar rantai aktif
+        // agar handle tidak membajak klik penempatan anchor atau penutupan loop.
+        let allow_handles = matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend)
+            || (self.tool == VectorEditTool::Pen && self.active_pen_vertex.is_none());
+        if allow_handles {
             for (seg_idx, seg) in net.segments.iter().enumerate() {
                 if seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3 {
                     if let Some(vs) = net.vertices.get(seg.start) {
@@ -655,16 +658,9 @@ impl VectorEditState {
                                     s.tangent_end = Vec2::ZERO;
                                 }
                             }
-                            let incoming_seg = net
-                                .segments
-                                .iter()
-                                .position(|s| s.end == v_idx || s.start == v_idx);
                             self.selected_vertices = vec![v_idx];
                             self.pending_out_tangent = None;
-                            self.drag = Some(VectorDrag::PenPullHandle {
-                                v_idx,
-                                incoming_seg,
-                            });
+                            self.drag = Some(VectorDrag::PullVertexHandles { v_idx });
                             return true;
                         }
                         let degree = net
@@ -693,19 +689,13 @@ impl VectorEditState {
                             dissolved
                         }
                     }
-                    Some(VectorHit::Segment { seg, t }) => {
-                        // Gaya Illustrator (Pen `+`): sisipkan titik baru di segmen tanpa membuat garis menggantung,
-                        // dan langsung izinkan geser titik baru jika pengguna menahan klik-drag.
+                    Some(VectorHit::Segment { seg, t }) if self.active_pen_vertex.is_none() => {
+                        // Gaya Illustrator (Pen `+`): sisipkan titik baru di segmen secara bersih
+                        // tanpa langsung masuk drag (mencegah tremor klik merusak bentuk kurva).
                         if let Some(new_v) = net.split_segment(seg, t) {
                             self.selected_vertices = vec![new_v];
                             self.active_pen_vertex = None;
                             self.pending_out_tangent = None;
-                            if let Some(v) = net.vertices.get(new_v) {
-                                self.drag = Some(VectorDrag::MoveVertices {
-                                    start_local: local,
-                                    origins: vec![(new_v, v.pos())],
-                                });
-                            }
                             return true;
                         }
                         false
@@ -1030,8 +1020,13 @@ impl VectorEditState {
                             net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
                             if let Some(si) = incoming_seg {
                                 if let Some(s) = net.segments.get_mut(si) {
-                                    // Handle masuk berlawanan arah dengan tarikan keluar
-                                    s.tangent_end = Vec2::new(-pull.x, -pull.y);
+                                    // Handle masuk berlawanan arah dengan tarikan keluar pada ujung yang menempel ke v_idx
+                                    let opp = Vec2::new(-pull.x, -pull.y);
+                                    if s.end == v_idx {
+                                        s.tangent_end = opp;
+                                    } else if s.start == v_idx {
+                                        s.tangent_start = opp;
+                                    }
                                 }
                             }
                         }

@@ -14,6 +14,7 @@ import type {
   MediaImportProgress,
   PackagePreviewKind,
   PlaybackTickResult,
+  ProjectIoProgress,
   ScriptCatalog,
   ScriptRunResult,
   ScriptValidationResult,
@@ -950,6 +951,22 @@ export const ronaBridge = {
     if (!listen) return () => {};
     let unlisten: (() => void) | undefined;
     void listen<ExportProgress>("export-progress", (ev) => {
+      if (ev?.payload) handler(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  },
+  onProjectIoProgress(handler: (progress: ProjectIoProgress) => void): () => void {
+    if (!isDesktopTauri()) {
+      return () => {};
+    }
+    const listen = getTauri()?.event?.listen;
+    if (!listen) return () => {};
+    let unlisten: (() => void) | undefined;
+    void listen<ProjectIoProgress>("project-io-progress", (ev) => {
       if (ev?.payload) handler(ev.payload);
     }).then((fn) => {
       unlisten = fn;

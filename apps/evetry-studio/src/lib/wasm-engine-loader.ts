@@ -29,6 +29,7 @@ import type {
   VideoQualityPreset,
   ViewportBackendInfo,
   ViewportInput,
+  WasmBootProgress,
 } from "./rona-types";
 import {
   exportWebImage,
@@ -46,7 +47,7 @@ import { collectOfflineBuiltinPackages } from "../packages/loader";
 
 /** Raw wasm-bindgen handle exported by `crates/rona-wasm`. */
 interface RawRonaWasmModule {
-  default: () => Promise<unknown>;
+  default: (module_or_path?: unknown) => Promise<unknown>;
   RonaWasmEngine: {
     create(canvas: HTMLCanvasElement, width: number, height: number): Promise<RawRonaWasmEngine>;
   };
@@ -92,9 +93,87 @@ interface WebVideoSinkEntry {
   duration: number;
 }
 
-// Optional Vite glob: resolves automatically once `bun run build:wasm` emits `src/wasm-pkg/rona_wasm.js`
+// Optional Vite globs: resolve automatically once `bun run build:wasm` emits `src/wasm-pkg/`
 // without breaking TypeScript or Vite builds when the wasm-pkg folder hasn't been built yet.
 const wasmModules = import.meta.glob<RawRonaWasmModule>("../wasm-pkg/rona_wasm.js");
+const wasmBgUrls = import.meta.glob<string>("../wasm-pkg/rona_wasm_bg.wasm", {
+  query: "?url",
+  import: "default",
+});
+
+let currentWasmBootProgress: WasmBootProgress = {
+  stage: "Loading engine...",
+  percent: 4,
+  done: false,
+};
+const wasmBootListeners = new Set<(p: WasmBootProgress) => void>();
+
+function emitWasmBootProgress(next: WasmBootProgress): void {
+  currentWasmBootProgress = next;
+  for (const cb of wasmBootListeners) {
+    try {
+      cb(next);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function hasBundledWasmEngine(): boolean {
+  return Boolean(wasmModules["../wasm-pkg/rona_wasm.js"]);
+}
+
+export function getWasmBootProgress(): WasmBootProgress {
+  return currentWasmBootProgress;
+}
+
+export function onWasmBootProgress(cb: (p: WasmBootProgress) => void): () => void {
+  wasmBootListeners.add(cb);
+  return () => {
+    wasmBootListeners.delete(cb);
+  };
+}
+
+async function fetchWasmBytesWithProgress(url: string): Promise<Uint8Array | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const total = Number(res.headers.get("content-length") || 0);
+    if (!res.body || !Number.isFinite(total) || total <= 0) {
+      const buf = await res.arrayBuffer();
+      emitWasmBootProgress({ stage: "Downloading engine...", percent: 66, done: false });
+      return new Uint8Array(buf);
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        const ratio = Math.min(1, received / total);
+        const mbDone = (received / (1024 * 1024)).toFixed(1);
+        const mbTotal = (total / (1024 * 1024)).toFixed(1);
+        emitWasmBootProgress({
+          stage: `Downloading engine (${mbDone} / ${mbTotal} MB)...`,
+          percent: Math.round(16 + ratio * 52),
+          done: false,
+        });
+      }
+    }
+    const out = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 let activeEngine: RawRonaWasmEngine | null = null;
 let activeCanvas: HTMLCanvasElement | null = null;
@@ -813,11 +892,29 @@ export async function mountWebGpuRonaEngine(
   canvas: HTMLCanvasElement
 ): Promise<ViewportBackendInfo | null> {
   const loader = wasmModules["../wasm-pkg/rona_wasm.js"];
-  if (!loader) return null;
+  if (!loader) {
+    emitWasmBootProgress({ stage: "Ready", percent: 100, done: true });
+    return null;
+  }
 
   try {
+    emitWasmBootProgress({ stage: "Loading engine module...", percent: 10, done: false });
     const mod = await loader();
-    await mod.default();
+
+    const wasmUrlLoader = wasmBgUrls["../wasm-pkg/rona_wasm_bg.wasm"];
+    let wasmBytes: Uint8Array | null = null;
+    if (wasmUrlLoader) {
+      const wasmUrl = await wasmUrlLoader();
+      emitWasmBootProgress({ stage: "Downloading engine...", percent: 16, done: false });
+      wasmBytes = await fetchWasmBytesWithProgress(wasmUrl);
+    }
+
+    emitWasmBootProgress({ stage: "Compiling WebAssembly...", percent: 72, done: false });
+    if (wasmBytes) {
+      await mod.default(wasmBytes);
+    } else {
+      await mod.default();
+    }
 
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const w = Math.max(1, Math.round((canvas.clientWidth || 960) * dpr));
@@ -825,6 +922,7 @@ export async function mountWebGpuRonaEngine(
     canvas.width = w;
     canvas.height = h;
 
+    emitWasmBootProgress({ stage: "Initializing WebGPU...", percent: 82, done: false });
     const engine = await mod.RonaWasmEngine.create(canvas, w, h);
     const preferredMode = getPreferredWebEditorMode();
     if (preferredMode !== "forma") {
@@ -983,13 +1081,22 @@ export async function mountWebGpuRonaEngine(
     };
 
     registerWasmStudioEngine(adapter);
+    emitWasmBootProgress({ stage: "Loading workspace...", percent: 93, done: false });
     const offlinePackages = collectOfflineBuiltinPackages();
     if (offlinePackages.length > 0) {
       await adapter.invoke("register_package_files", { files: offlinePackages }).catch(() => {});
     }
+    emitWasmBootProgress({ stage: "Ready", percent: 100, done: true });
     return backendInfo;
   } catch (err) {
     console.warn("[Evetry Studio] WebGPU rona-wasm init failed:", err);
+    emitWasmBootProgress({
+      stage: "Fallback mode",
+      percent: 100,
+      done: true,
+      failed: true,
+      message: String(err),
+    });
     return null;
   }
 }

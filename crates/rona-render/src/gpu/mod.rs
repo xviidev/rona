@@ -267,15 +267,12 @@ impl GpuEngine {
         };
         if needs_alloc {
             let mut prev_assets = std::collections::HashMap::new();
-            let mut prev_layers = std::collections::HashMap::new();
-            let mut prev_layer_clock = 0u64;
-            let mut prev_layer_bytes = 0u64;
             if let Some(pool) = guard.as_mut() {
                 pool.flush_pending_encoder(&self.queue);
+                // Hanya pindahkan `asset_tex_cache` (raw TextureView tanpa BindGroup).
+                // `layer_tex_cache` menyimpan `hw_quad_bg` yang terikat ke `pool.extra_buf` lama,
+                // sehingga wajib dimulai bersih agar tidak membaca koordinat stale dari buffer lama.
                 prev_assets = std::mem::take(&mut pool.asset_tex_cache);
-                prev_layers = std::mem::take(&mut pool.layer_tex_cache);
-                prev_layer_clock = pool.layer_tex_clock;
-                prev_layer_bytes = pool.layer_tex_bytes;
             }
             let mut new_pool = GpuSurfacePool::allocate(
                 &self.device,
@@ -284,9 +281,6 @@ impl GpuEngine {
                 alloc_h,
             );
             new_pool.asset_tex_cache = prev_assets;
-            new_pool.layer_tex_cache = prev_layers;
-            new_pool.layer_tex_clock = prev_layer_clock;
-            new_pool.layer_tex_bytes = prev_layer_bytes;
             *guard = Some(new_pool);
         }
         Ok(())

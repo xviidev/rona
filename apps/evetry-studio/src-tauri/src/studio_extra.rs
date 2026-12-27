@@ -176,6 +176,17 @@ pub fn sanitize_single_filename(raw: &str, fallback: &str) -> String {
     if reserved {
         return fallback.to_string();
     }
+    if cleaned.chars().count() <= 120 {
+        return cleaned;
+    }
+    if let Some((stem_part, ext_part)) = cleaned.rsplit_once('.') {
+        let ext_len = ext_part.chars().count();
+        if !stem_part.is_empty() && ext_len > 0 && ext_len <= 16 {
+            let max_stem = 120usize.saturating_sub(ext_len + 1).max(1);
+            let truncated_stem: String = stem_part.chars().take(max_stem).collect();
+            return format!("{truncated_stem}.{ext_part}");
+        }
+    }
     cleaned.chars().take(120).collect()
 }
 

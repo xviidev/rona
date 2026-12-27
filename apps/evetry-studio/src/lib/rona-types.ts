@@ -733,6 +733,22 @@ export interface ExportProgress {
   encoder?: string | null;
 }
 
+export interface ProjectIoProgress {
+  op: "open" | "save";
+  stage: string;
+  percent: number;
+  done: boolean;
+  error?: string | null;
+}
+
+export interface WasmBootProgress {
+  stage: string;
+  percent: number;
+  done: boolean;
+  failed?: boolean;
+  message?: string | null;
+}
+
 export interface MediaItem {
   id: string;
   name: string;

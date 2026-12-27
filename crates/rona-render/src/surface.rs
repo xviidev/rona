@@ -828,6 +828,25 @@ impl SurfacePresenter {
         self.last_canvas_view_rect = view_rect;
     }
 
+    /// Returns `true` if the currently cached `canvas_tex` completely covers `target_view_rect`
+    /// so deferring re-render during interactive zoom never exposes blank/cut-off borders.
+    pub fn cached_covers_view(&self, target_view_rect: Option<[f64; 4]>) -> bool {
+        if !self.has_rendered_frame {
+            return false;
+        }
+        match (self.last_canvas_view_rect, target_view_rect) {
+            (None, _) => true,
+            (Some([cx, cy, cw, ch]), Some([tx, ty, tw, th])) => {
+                const EPS: f64 = 1.0;
+                tx >= cx - EPS
+                    && ty >= cy - EPS
+                    && (tx + tw) <= (cx + cw) + EPS
+                    && (ty + th) <= (cy + ch) + EPS
+            }
+            (Some(_), None) => false,
+        }
+    }
+
     /// Projects the previously rendered `canvas_tex` onto the current `scene_rect` in screen pixels
     /// so interactive zoom can blit the cached texture at 60-120fps with zero re-render.
     pub fn project_cached_canvas_rect(
