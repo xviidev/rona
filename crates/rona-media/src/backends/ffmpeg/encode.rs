@@ -164,6 +164,12 @@ fn resolve_encoder(config: &VideoEncodeConfig) -> ResolvedEncoder {
                         pix_fmt: Pixel::NV12,
                     },
                     ResolvedEncoder {
+                        ffmpeg_name: "hevc_qsv",
+                        display_name: "Intel HEVC QuickSync (FFmpeg)",
+                        is_hardware: true,
+                        pix_fmt: Pixel::NV12,
+                    },
+                    ResolvedEncoder {
                         ffmpeg_name: "hevc_videotoolbox",
                         display_name: "Apple HEVC VideoToolbox (FFmpeg)",
                         is_hardware: true,
@@ -548,12 +554,13 @@ impl FfmpegVideoEncodeSink {
             );
             src_frame.set_rate(audio.input_rate);
             let dst_bytes = src_frame.data_mut(0);
-            for (i, sample) in slice.iter().enumerate() {
-                let bytes = sample.to_le_bytes();
-                let off = i * 4;
-                if off + 4 <= dst_bytes.len() {
-                    dst_bytes[off..off + 4].copy_from_slice(&bytes);
-                }
+            let max_floats = slice.len().min(dst_bytes.len() / 4);
+            for (chunk, &sample) in dst_bytes
+                .chunks_exact_mut(4)
+                .take(max_floats)
+                .zip(slice.iter())
+            {
+                chunk.copy_from_slice(&sample.to_le_bytes());
             }
 
             let mut dst_frame = AudioFrame::empty();
@@ -633,25 +640,16 @@ impl VideoEncodeSink for FfmpegVideoEncodeSink {
             let half_h = h_us / 2;
             let u_stride = yuv.stride(1);
             let v_stride = yuv.stride(2);
-            {
-                let u_plane = yuv.data_mut(1);
-                for r in 0..half_h {
-                    let src_row = &uv_src[r * w_us..r * w_us + w_us];
-                    let dst_row = &mut u_plane[r * u_stride..r * u_stride + half_w];
-                    for (dst_px, pair) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
-                        *dst_px = pair[0];
-                    }
+            let mut u_buf = vec![0u8; half_w];
+            let mut v_buf = vec![0u8; half_w];
+            for r in 0..half_h {
+                let src_row = &uv_src[r * w_us..r * w_us + w_us];
+                for (i, pair) in src_row.chunks_exact(2).take(half_w).enumerate() {
+                    u_buf[i] = pair[0];
+                    v_buf[i] = pair[1];
                 }
-            }
-            {
-                let v_plane = yuv.data_mut(2);
-                for r in 0..half_h {
-                    let src_row = &uv_src[r * w_us..r * w_us + w_us];
-                    let dst_row = &mut v_plane[r * v_stride..r * v_stride + half_w];
-                    for (dst_px, pair) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
-                        *dst_px = pair[1];
-                    }
-                }
+                yuv.data_mut(1)[r * u_stride..r * u_stride + half_w].copy_from_slice(&u_buf);
+                yuv.data_mut(2)[r * v_stride..r * v_stride + half_w].copy_from_slice(&v_buf);
             }
             yuv.set_pts(Some(frame_index as i64));
             self.video_encoder
@@ -901,12 +899,13 @@ fn build_encoder_options(
             }
         }
         "h264_qsv" | "hevc_qsv" => {
-            let gq = match quality {
-                VideoQualityPreset::Draft => "26",
-                VideoQualityPreset::Medium => "22",
-                VideoQualityPreset::High => "18",
-                VideoQualityPreset::Ultra => "15",
+            let (preset, gq) = match quality {
+                VideoQualityPreset::Draft => ("veryfast", "26"),
+                VideoQualityPreset::Medium => ("faster", "22"),
+                VideoQualityPreset::High => ("medium", "18"),
+                VideoQualityPreset::Ultra => ("slow", "15"),
             };
+            opts.set("preset", preset);
             opts.set("global_quality", gq);
         }
         "libvpx-vp9" => {
@@ -943,6 +942,11 @@ fn build_encoder_options(
 }
 
 fn copy_packed_rows(src: &[u8], row_bytes: usize, rows: usize, dst: &mut [u8], dst_stride: usize) {
+    let total = row_bytes.saturating_mul(rows);
+    if row_bytes == dst_stride && total <= src.len() && total <= dst.len() {
+        dst[..total].copy_from_slice(&src[..total]);
+        return;
+    }
     for r in 0..rows {
         let s_off = r * row_bytes;
         let d_off = r * dst_stride;

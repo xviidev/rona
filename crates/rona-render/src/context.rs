@@ -494,6 +494,17 @@ impl RenderContext {
             .map_err(RenderError::Gpu)
     }
 
+    /// Waits for `ticket.submission_index` and writes exported frame bytes into `dst` (reusing its capacity).
+    pub fn collect_export_frame_into(
+        &self,
+        ticket: AsyncExportTicket,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        self.engine
+            .collect_export_async_into(ticket, dst)
+            .map_err(RenderError::Gpu)
+    }
+
     /// Unified target dispatch across `TextureView`, `RgbaCpu`, `Nv12AsyncRing`, and `Svg`.
     pub fn render_to_target(
         &mut self,

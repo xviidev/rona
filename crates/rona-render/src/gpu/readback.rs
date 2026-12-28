@@ -3,18 +3,34 @@ use super::GpuEngine;
 use crate::target::{AsyncExportTicket, ExportFormat};
 use std::sync::atomic::Ordering;
 
-fn strip_row_padding(data: &[u8], unpadded_bpr: u32, padded_bpr: u32, height: u32) -> Vec<u8> {
+fn strip_row_padding_into(
+    data: &[u8],
+    unpadded_bpr: u32,
+    padded_bpr: u32,
+    height: u32,
+    dst: &mut Vec<u8>,
+) {
     let ub = unpadded_bpr as usize;
     let pb = padded_bpr as usize;
     let h = height as usize;
+    let total = ub * h;
+    dst.clear();
+    if dst.capacity() < total {
+        dst.reserve(total - dst.capacity());
+    }
     if pb == ub {
-        return data[..ub * h].to_vec();
+        dst.extend_from_slice(&data[..total]);
+    } else {
+        for row in 0..h {
+            let start = row * pb;
+            dst.extend_from_slice(&data[start..start + ub]);
+        }
     }
-    let mut out = Vec::with_capacity(ub * h);
-    for row in 0..h {
-        let start = row * pb;
-        out.extend_from_slice(&data[start..start + ub]);
-    }
+}
+
+fn strip_row_padding(data: &[u8], unpadded_bpr: u32, padded_bpr: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((unpadded_bpr as usize) * (height as usize));
+    strip_row_padding_into(data, unpadded_bpr, padded_bpr, height, &mut out);
     out
 }
 
@@ -604,17 +620,18 @@ impl GpuEngine {
         })
     }
 
-    /// Waits for the exact `submission_index` in `ticket` and returns the mapped export bytes.
-    pub(crate) fn collect_export_async(&self, ticket: AsyncExportTicket) -> Result<Vec<u8>, String> {
+    /// Waits for the exact `submission_index` in `ticket` and writes the mapped export bytes into `dst`,
+    /// reusing `dst`'s heap allocation across frames.
+    pub(crate) fn collect_export_async_into(
+        &self,
+        ticket: AsyncExportTicket,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), String> {
         if let Some(pre) = ticket.pre_encoded {
-            let len = ticket.byte_len as usize;
-            return Ok(match std::sync::Arc::try_unwrap(pre) {
-                Ok(mut v) => {
-                    v.truncate(len);
-                    v
-                }
-                Err(a) => a[..len.min(a.len())].to_vec(),
-            });
+            let len = (ticket.byte_len as usize).min(pre.len());
+            dst.clear();
+            dst.extend_from_slice(&pre[..len]);
+            return Ok(());
         }
         let sub_idx = ticket.submission_index.ok_or("Missing submission_index")?;
         let rx = ticket.rx.ok_or("Missing map_async receiver")?;
@@ -641,14 +658,25 @@ impl GpuEngine {
         let data = slice
             .get_mapped_range()
             .map_err(|e| format!("wgpu async mapped_range error: {e:?}"))?;
-        let out = match ticket.format {
+        match ticket.format {
             ExportFormat::Rgba8 => {
-                strip_row_padding(&data, ticket.unpadded_bpr, ticket.padded_bpr, ticket.height)
+                strip_row_padding_into(&data, ticket.unpadded_bpr, ticket.padded_bpr, ticket.height, dst);
             }
-            ExportFormat::Nv12 { .. } => data.to_vec(),
-        };
+            ExportFormat::Nv12 { .. } => {
+                let len = (ticket.byte_len as usize).min(data.len());
+                dst.clear();
+                dst.extend_from_slice(&data[..len]);
+            }
+        }
         drop(data);
         rb.unmap();
+        Ok(())
+    }
+
+    /// Waits for the exact `submission_index` in `ticket` and returns the mapped export bytes.
+    pub(crate) fn collect_export_async(&self, ticket: AsyncExportTicket) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(ticket.byte_len as usize);
+        self.collect_export_async_into(ticket, &mut out)?;
         Ok(out)
     }
 

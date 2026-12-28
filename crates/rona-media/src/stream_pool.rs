@@ -164,15 +164,145 @@ struct BackgroundStreamSlot {
     paused_since: Option<Instant>,
 }
 
-/// Pool persisten non-blocking dengan thread read-ahead & 2 LIFO scrub worker lintas-platform.
+struct ExportPrefetchControl {
+    seek_req: Option<(u64, f64)>,
+    stop: bool,
+}
+
+/// Slot ekspor persisten dengan thread prefetch 2-frame berurutan agar decode frame N+1/N+2
+/// berjalan paralel di belakang render GPU & encode frame N.
 struct SyncExportSlot {
     path: PathBuf,
     width: u32,
     height: u32,
     prefer_nv12: bool,
-    stream: Box<dyn VideoDecodeStream>,
+    cur_gen: u64,
+    ctrl: Arc<(Mutex<ExportPrefetchControl>, Condvar)>,
+    frame_rx: Option<std::sync::mpsc::Receiver<(u64, Option<DecodedVideoFrame>)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     last_pts: f64,
     last_frame: Option<DecodedVideoFrame>,
+}
+
+impl SyncExportSlot {
+    fn spawn(
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        prefer_nv12: bool,
+        mut stream: Box<dyn VideoDecodeStream>,
+        first: DecodedVideoFrame,
+    ) -> Self {
+        let pts = first.pts_secs;
+        let ctrl = Arc::new((
+            Mutex::new(ExportPrefetchControl {
+                seek_req: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Option<DecodedVideoFrame>)>(2);
+        let ctrl_w = Arc::clone(&ctrl);
+        let worker = std::thread::Builder::new()
+            .name("rona-export-decode".to_string())
+            .spawn(move || {
+                let mut active_gen = 0u64;
+                loop {
+                    let pending_seek = {
+                        let Ok(mut st) = ctrl_w.0.lock() else {
+                            break;
+                        };
+                        if st.stop {
+                            break;
+                        }
+                        st.seek_req.take()
+                    };
+                    if let Some((new_gen, target_t)) = pending_seek {
+                        active_gen = new_gen;
+                        if stream.seek(target_t).is_err() {
+                            if tx.send((active_gen, None)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    match stream.next_frame() {
+                        Some(frame) => {
+                            if tx.send((active_gen, Some(frame))).is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            if tx.send((active_gen, None)).is_err() {
+                                break;
+                            }
+                            // Wait at EOF until either stopped or a seek request arrives.
+                            let Ok(mut st) = ctrl_w.0.lock() else {
+                                break;
+                            };
+                            while !st.stop && st.seek_req.is_none() {
+                                match ctrl_w.1.wait(st) {
+                                    Ok(guard) => st = guard,
+                                    Err(_) => return,
+                                }
+                            }
+                            if st.stop {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            path,
+            width,
+            height,
+            prefer_nv12,
+            cur_gen: 0,
+            ctrl,
+            frame_rx: Some(rx),
+            worker,
+            last_pts: pts,
+            last_frame: Some(first),
+        }
+    }
+
+    fn recv_next(&mut self) -> Option<DecodedVideoFrame> {
+        let rx = self.frame_rx.as_ref()?;
+        loop {
+            match rx.recv() {
+                Ok((gen, frame)) if gen == self.cur_gen => return frame,
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn seek_and_next(&mut self, target_t: f64) -> Option<DecodedVideoFrame> {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        let target_gen = self.cur_gen;
+        if let Ok(mut st) = self.ctrl.0.lock() {
+            st.seek_req = Some((target_gen, target_t));
+            self.ctrl.1.notify_all();
+        }
+        self.recv_next()
+    }
+}
+
+impl Drop for SyncExportSlot {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.ctrl.0.lock() {
+            st.stop = true;
+            self.ctrl.1.notify_all();
+        }
+        // Drop receiver first so any blocked `tx.send` in the worker exits immediately.
+        self.frame_rx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub struct VideoStreamPool {
@@ -672,19 +802,15 @@ impl VideoStreamPool {
                     None
                 }
             })?;
-            let pts = first.pts_secs;
-            self.export_streams.insert(
-                key,
-                SyncExportSlot {
-                    path: path.to_path_buf(),
-                    width: target_w,
-                    height: target_h,
-                    prefer_nv12,
-                    stream,
-                    last_pts: pts,
-                    last_frame: Some(first.clone()),
-                },
+            let slot = SyncExportSlot::spawn(
+                path.to_path_buf(),
+                target_w,
+                target_h,
+                prefer_nv12,
+                stream,
+                first.clone(),
             );
+            self.export_streams.insert(key, slot);
             return Some(first);
         }
 
@@ -696,21 +822,19 @@ impl VideoStreamPool {
         }
 
         if t + 0.04 < slot.last_pts || t > slot.last_pts + 1.5 {
-            if slot.stream.seek(t).is_ok() {
-                slot.last_frame = None;
-                slot.last_pts = t;
-                if let Some(frame) = slot.stream.next_frame() {
-                    slot.last_pts = frame.pts_secs;
-                    slot.last_frame = Some(frame.clone());
-                    return Some(frame);
-                }
+            slot.last_frame = None;
+            slot.last_pts = t;
+            if let Some(frame) = slot.seek_and_next(t) {
+                slot.last_pts = frame.pts_secs;
+                slot.last_frame = Some(frame.clone());
+                return Some(frame);
             }
             return slot.last_frame.clone();
         }
 
         let mut latest = slot.last_frame.clone();
         for _ in 0..64 {
-            match slot.stream.next_frame() {
+            match slot.recv_next() {
                 Some(frame) => {
                     let pts = frame.pts_secs;
                     slot.last_pts = pts;

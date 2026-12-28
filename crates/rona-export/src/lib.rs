@@ -383,8 +383,40 @@ pub fn export_image_sequence<F>(
     bg_hex: Option<String>,
     dir_path: &Path,
     assets: &AssetStore<'_>,
+    video_provider: Option<&mut dyn FrameProvider>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    on_progress: F,
+) -> Result<ExportStats, ExportError>
+where
+    F: FnMut(ExportProgress),
+{
+    let w = scene.width.max(1);
+    let h = scene.height.max(1);
+    let cfg = RenderConfig::new(w, h).with_background_opt(bg_hex.clone());
+    let mut ctx = RenderContext::new_headless(cfg).map_err(|e| ExportError::Render(e.to_string()))?;
+    export_image_sequence_with_ctx(
+        scene,
+        bg_hex,
+        dir_path,
+        assets,
+        video_provider,
+        script_runtime,
+        &mut ctx,
+        on_progress,
+    )
+}
+
+/// Varian [`export_image_sequence`] yang menggunakan kembali `RenderContext` headless yang sudah
+/// hangat agar tidak menginisialisasi ulang `wgpu::Device` dan shader WGSL antar-export.
+#[allow(clippy::too_many_arguments)]
+pub fn export_image_sequence_with_ctx<F>(
+    scene: &Scene,
+    bg_hex: Option<String>,
+    dir_path: &Path,
+    assets: &AssetStore<'_>,
     mut video_provider: Option<&mut dyn FrameProvider>,
     script_runtime: Option<&dyn ScriptRuntime>,
+    ctx: &mut RenderContext,
     mut on_progress: F,
 ) -> Result<ExportStats, ExportError>
 where
@@ -405,7 +437,7 @@ where
     let h = scene.height.max(1);
 
     let cfg = RenderConfig::new(w, h).with_background_opt(bg_hex);
-    let mut ctx = RenderContext::new_headless(cfg).map_err(|e| ExportError::Render(e.to_string()))?;
+    ctx.set_config(cfg);
     let started = Instant::now();
 
     on_progress(ExportProgress {
@@ -464,8 +496,66 @@ pub fn export_video<F>(
     output_path: &Path,
     options: VideoExportOptions,
     assets: &AssetStore<'_>,
+    video_provider: Option<&mut dyn FrameProvider>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    on_progress: F,
+) -> Result<ExportStats, ExportError>
+where
+    F: FnMut(ExportProgress),
+{
+    export_video_inner(
+        scene,
+        audio_clips,
+        output_path,
+        options,
+        assets,
+        video_provider,
+        script_runtime,
+        None,
+        on_progress,
+    )
+}
+
+/// Varian [`export_video`] yang menggunakan kembali `RenderContext` headless yang sudah hangat
+/// (menghindari inisialisasi ulang `wgpu::Device`, `vello::Renderer`, dan kompilasi shader WGSL).
+#[allow(clippy::too_many_arguments)]
+pub fn export_video_with_ctx<F>(
+    scene: &Scene,
+    audio_clips: &[AudioTrackClip],
+    output_path: &Path,
+    options: VideoExportOptions,
+    assets: &AssetStore<'_>,
+    video_provider: Option<&mut dyn FrameProvider>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    render_ctx: &mut RenderContext,
+    on_progress: F,
+) -> Result<ExportStats, ExportError>
+where
+    F: FnMut(ExportProgress),
+{
+    export_video_inner(
+        scene,
+        audio_clips,
+        output_path,
+        options,
+        assets,
+        video_provider,
+        script_runtime,
+        Some(render_ctx),
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_video_inner<F>(
+    scene: &Scene,
+    audio_clips: &[AudioTrackClip],
+    output_path: &Path,
+    options: VideoExportOptions,
+    assets: &AssetStore<'_>,
     mut video_provider: Option<&mut dyn FrameProvider>,
     script_runtime: Option<&dyn ScriptRuntime>,
+    mut external_ctx: Option<&mut RenderContext>,
     mut on_progress: F,
 ) -> Result<ExportStats, ExportError>
 where
@@ -526,8 +616,18 @@ where
         let render_cfg = RenderConfig::scaled(raw_w, raw_h, out_w, out_h)
             .with_background_opt(options.background_hex.clone())
             .with_bt709(bt709);
-        let mut render_ctx =
-            RenderContext::new_headless(render_cfg).map_err(|e| ExportError::Render(e.to_string()))?;
+        let mut owned_ctx: Option<RenderContext> = None;
+        let render_ctx: &mut RenderContext = match external_ctx.as_deref_mut() {
+            Some(ctx) => {
+                ctx.set_config(render_cfg);
+                ctx
+            }
+            None => {
+                let ctx = RenderContext::new_headless(render_cfg)
+                    .map_err(|e| ExportError::Render(e.to_string()))?;
+                owned_ctx.insert(ctx)
+            }
+        };
 
         let started = Instant::now();
         on_progress(ExportProgress {
@@ -539,54 +639,107 @@ where
             encoder: Some(encoder_name.clone()),
         });
 
-        // Triple-stage async pipeline:
-        // Stage 1 (this thread): eval + decode + GPU submit frame N + async readback frame N-1
-        // Stage 2 (dedicated encoder thread, bounded channel 2): FFmpeg encode + mux frame N-1/N-2
+        // Recycled frame buffer pool: 4 pre-sized Vec<u8> (2 in enc_tx queue + 1 encoding + 1 readback)
+        // eliminates per-frame multi-megabyte heap allocations and page faults during export.
+        const EXPORT_POOL_SIZE: usize = 4;
+        let frame_bytes = if use_nv12 {
+            (out_w as usize) * (out_h as usize) * 3 / 2
+        } else {
+            (out_w as usize) * (out_h as usize) * 4
+        };
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(EXPORT_POOL_SIZE);
+        for _ in 0..EXPORT_POOL_SIZE {
+            let _ = recycle_tx.send(Vec::with_capacity(frame_bytes));
+        }
+
+        // Triple-stage async pipeline + parallel audio mixdown via `std::thread::scope`:
+        // - Thread A (this thread): eval + decode (prefetched) + GPU submit frame N + readback N-2
+        // - Thread B (encoder): FFmpeg encode + mux + recycle frame buffer back to pool
+        // - Thread C (audio, if has_audio): concurrent f32 mixdown while video renders & encodes
         let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<(u32, f64, Vec<u8>)>(2);
-        let enc_handle = std::thread::spawn(move || -> Result<Box<dyn rona_media::VideoEncodeSink>, ExportError> {
-            for (frame_idx, pts, bytes) in enc_rx {
-                sink.write_video_frame(frame_idx, pts, &bytes, pixel_fmt)
-                    .map_err(|e| ExportError::Media(e.to_string()))?;
-            }
-            Ok(sink)
-        });
-
-        // Use depth-2 in-flight queue across the 3-slot GPU `readback_ring`:
-        // Frame N submits into slot N%3 while N-1 executes on GPU and N-2 is already mapped
-        // for zero-wait readback -> dedicated encoder thread (`sync_channel(2)`).
-        const EXPORT_IN_FLIGHT_DEPTH: usize = 2;
-        let mut render_err: Option<ExportError> = None;
-        let mut pending: std::collections::VecDeque<(usize, rona_render::AsyncExportTicket)> =
-            std::collections::VecDeque::with_capacity(EXPORT_IN_FLIGHT_DEPTH + 1);
-        for idx in 0..total_frames {
-            let t = (idx as f64) / (fps_target as f64);
-            let plan = eval_scene_at(scene, t, script_runtime);
-            let mut reb = video_provider.as_deref_mut().map(|vp| ReborrowProvider(scene, vp));
-            let fp = reb.as_mut().map(|r| r as &mut dyn FrameProvider);
-            let next_ticket = match render_ctx.submit_export_frame(&plan, fp, assets, export_fmt) {
-                Ok(t) => t,
-                Err(e) => {
-                    render_err = Some(ExportError::Render(e.to_string()));
-                    break;
-                }
+        let (enc_res, audio_res, render_err) = std::thread::scope(|scope| {
+            let audio_handle = if has_audio {
+                Some(scope.spawn(move || {
+                    let (mixed, _meter) = render_mixdown_f32(audio_clips, dur, TARGET_SAMPLE_RATE);
+                    mixed
+                }))
+            } else {
+                None
             };
-            pending.push_back((idx, next_ticket));
+            let enc_handle = scope.spawn(move || -> Result<Box<dyn rona_media::VideoEncodeSink>, ExportError> {
+                for (frame_idx, pts, bytes) in enc_rx {
+                    sink.write_video_frame(frame_idx, pts, &bytes, pixel_fmt)
+                        .map_err(|e| ExportError::Media(e.to_string()))?;
+                    let _ = recycle_tx.try_send(bytes);
+                }
+                Ok(sink)
+            });
 
-            if pending.len() > EXPORT_IN_FLIGHT_DEPTH {
-                if let Some((prev_idx, prev_ticket)) = pending.pop_front() {
-                    let bytes = match render_ctx.collect_export_frame(prev_ticket) {
-                        Ok(b) => b,
-                        Err(e) => {
+            // Use depth-2 in-flight queue across the 3-slot GPU `readback_ring`:
+            // Frame N submits into slot N%3 while N-1 executes on GPU and N-2 is already mapped
+            // for zero-wait readback -> dedicated encoder thread (`sync_channel(2)`).
+            const EXPORT_IN_FLIGHT_DEPTH: usize = 2;
+            let mut render_err: Option<ExportError> = None;
+            let mut pending: std::collections::VecDeque<(usize, rona_render::AsyncExportTicket)> =
+                std::collections::VecDeque::with_capacity(EXPORT_IN_FLIGHT_DEPTH + 1);
+            for idx in 0..total_frames {
+                let t = (idx as f64) / (fps_target as f64);
+                let plan = eval_scene_at(scene, t, script_runtime);
+                let mut reb = video_provider.as_deref_mut().map(|vp| ReborrowProvider(scene, vp));
+                let fp = reb.as_mut().map(|r| r as &mut dyn FrameProvider);
+                let next_ticket = match render_ctx.submit_export_frame(&plan, fp, assets, export_fmt) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        render_err = Some(ExportError::Render(e.to_string()));
+                        break;
+                    }
+                };
+                pending.push_back((idx, next_ticket));
+
+                if pending.len() > EXPORT_IN_FLIGHT_DEPTH {
+                    if let Some((prev_idx, prev_ticket)) = pending.pop_front() {
+                        let mut bytes = recycle_rx
+                            .recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+                        if let Err(e) = render_ctx.collect_export_frame_into(prev_ticket, &mut bytes) {
                             render_err = Some(ExportError::Render(e.to_string()));
                             break;
                         }
-                    };
-                    let pts = (prev_idx as f64) / (fps_target as f64);
-                    if enc_tx.send((prev_idx as u32, pts, bytes)).is_err() {
+                        let pts = (prev_idx as f64) / (fps_target as f64);
+                        if enc_tx.send((prev_idx as u32, pts, bytes)).is_err() {
+                            break;
+                        }
+
+                        let done = prev_idx + 1;
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let cur_fps = done as f64 / elapsed;
+                        let pct = ((done * 100) / total_frames).min(99) as u32;
+                        on_progress(ExportProgress {
+                            current: done,
+                            total: total_frames,
+                            percent: pct,
+                            fps: cur_fps,
+                            stage: format!("Mengekspor ({encoder_name})..."),
+                            encoder: Some(encoder_name.clone()),
+                        });
+                    }
+                }
+            }
+
+            if render_err.is_none() {
+                while let Some((last_idx, last_ticket)) = pending.pop_front() {
+                    let mut bytes = recycle_rx
+                        .recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+                    if let Err(e) = render_ctx.collect_export_frame_into(last_ticket, &mut bytes) {
+                        render_err = Some(ExportError::Render(e.to_string()));
                         break;
                     }
-
-                    let done = prev_idx + 1;
+                    let pts = (last_idx as f64) / (fps_target as f64);
+                    if enc_tx.send((last_idx as u32, pts, bytes)).is_err() {
+                        break;
+                    }
+                    let done = last_idx + 1;
                     let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     let cur_fps = done as f64 / elapsed;
                     let pct = ((done * 100) / total_frames).min(99) as u32;
@@ -600,47 +753,25 @@ where
                     });
                 }
             }
-        }
+            drop(enc_tx);
 
-        if render_err.is_none() {
-            while let Some((last_idx, last_ticket)) = pending.pop_front() {
-                match render_ctx.collect_export_frame(last_ticket) {
-                    Ok(bytes) => {
-                        let pts = (last_idx as f64) / (fps_target as f64);
-                        if enc_tx.send((last_idx as u32, pts, bytes)).is_err() {
-                            break;
-                        }
-                        let done = last_idx + 1;
-                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                        let cur_fps = done as f64 / elapsed;
-                        let pct = ((done * 100) / total_frames).min(99) as u32;
-                        on_progress(ExportProgress {
-                            current: done,
-                            total: total_frames,
-                            percent: pct,
-                            fps: cur_fps,
-                            stage: format!("Mengekspor ({encoder_name})..."),
-                            encoder: Some(encoder_name.clone()),
-                        });
-                    }
-                    Err(e) => {
-                        render_err = Some(ExportError::Render(e.to_string()));
-                        break;
-                    }
-                }
-            }
-        }
-        drop(enc_tx);
+            let enc_res = enc_handle.join().map_err(|_| {
+                ExportError::Media("Thread encoder video berhenti tak terduga".to_string())
+            });
+            let audio_res = audio_handle.map(|h| {
+                h.join().map_err(|_| {
+                    ExportError::Audio("Thread audio mixdown berhenti tak terduga".to_string())
+                })
+            });
+            (enc_res, audio_res, render_err)
+        });
 
-        let enc_res = enc_handle
-            .join()
-            .map_err(|_| ExportError::Media("Thread encoder video berhenti tak terduga".to_string()))?;
         if let Some(err) = render_err {
             return Err(err);
         }
-        let mut sink = enc_res?;
+        let mut sink = enc_res??;
 
-        if has_audio {
+        if let Some(audio_join) = audio_res {
             on_progress(ExportProgress {
                 current: total_frames,
                 total: total_frames,
@@ -649,7 +780,7 @@ where
                 stage: "Menulis audio mixdown...".to_string(),
                 encoder: Some(encoder_name.clone()),
             });
-            let (mixed, _meter) = render_mixdown_f32(audio_clips, dur, TARGET_SAMPLE_RATE);
+            let mixed = audio_join?;
             sink.write_audio_pcm(0.0, &mixed)
                 .map_err(|e| ExportError::Media(e.to_string()))?;
         }
@@ -685,25 +816,39 @@ where
     ));
     let seq_dir: PathBuf = tmp_dir.join("frames");
     let started = Instant::now();
-    export_image_sequence(
-        scene,
-        options.background_hex,
-        &seq_dir,
-        assets,
-        video_provider,
-        script_runtime,
-        |p| {
-            let pct = ((p.current * 90) / p.total.max(1)).min(90) as u32;
-            on_progress(ExportProgress {
-                current: p.current,
-                total: p.total,
-                percent: pct,
-                fps: p.fps,
-                stage: "Merender frame GPU (CLI fallback)...".to_string(),
-                encoder: Some("ffmpeg-cli".to_string()),
-            });
-        },
-    )?;
+    let mut cli_progress = |p: ExportProgress| {
+        let pct = ((p.current * 90) / p.total.max(1)).min(90) as u32;
+        on_progress(ExportProgress {
+            current: p.current,
+            total: p.total,
+            percent: pct,
+            fps: p.fps,
+            stage: "Merender frame GPU (CLI fallback)...".to_string(),
+            encoder: Some("ffmpeg-cli".to_string()),
+        });
+    };
+    if let Some(ctx) = external_ctx {
+        export_image_sequence_with_ctx(
+            scene,
+            options.background_hex,
+            &seq_dir,
+            assets,
+            video_provider,
+            script_runtime,
+            ctx,
+            &mut cli_progress,
+        )?;
+    } else {
+        export_image_sequence(
+            scene,
+            options.background_hex,
+            &seq_dir,
+            assets,
+            video_provider,
+            script_runtime,
+            &mut cli_progress,
+        )?;
+    }
 
     on_progress(ExportProgress {
         current: total_frames,

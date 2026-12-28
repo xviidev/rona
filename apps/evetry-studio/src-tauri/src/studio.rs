@@ -7,7 +7,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rona_audio::{AudioTrackClip, CrossfadeCurve};
 use rona_core::{
@@ -1433,6 +1433,31 @@ pub fn run_export_wav(snap: ExportSnapshot, output_path: &str) -> Result<String,
         .map_err(|e| e.to_string())
 }
 
+static EXPORT_RENDER_CTX: OnceLock<Mutex<Option<rona_render::RenderContext>>> = OnceLock::new();
+
+/// Meminjam `RenderContext` headless yang tetap hangat antar-export sehingga `wgpu::Device`,
+/// `vello::Renderer`, dan kompilasi shader WGSL tidak diulang di setiap export.
+/// Setelah selesai, `trim_memory()` dipanggil untuk mengembalikan VRAM scratch ke preview.
+fn with_reusable_export_ctx<T, F>(
+    initial_cfg: rona_render::RenderConfig,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut rona_render::RenderContext) -> Result<T, String>,
+{
+    let mutex = EXPORT_RENDER_CTX.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let ctx = rona_render::RenderContext::new_headless(initial_cfg)
+            .map_err(|e| e.to_string())?;
+        *guard = Some(ctx);
+    }
+    let ctx = guard.as_mut().expect("export RenderContext initialized");
+    let result = f(ctx);
+    ctx.trim_memory();
+    result
+}
+
 /// Merender urutan PNG seluruh scene via crate inti `rona-export`.
 pub fn run_export_image_sequence(snap: ExportSnapshot, dir_path: &str) -> Result<Value, String> {
     run_export_image_sequence_with_progress(snap, dir_path, |_| {})
@@ -1451,16 +1476,21 @@ where
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
-    let stats = rona_export::export_image_sequence(
-        &snap.scene,
-        Some(snap.bg_hex.clone()),
-        &target_dir,
-        &assets,
-        Some(&mut video_provider),
-        Some(&script_rt),
-        on_progress,
-    )
-    .map_err(|e| e.to_string())?;
+    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(1), snap.scene.height.max(1))
+        .with_background_opt(Some(snap.bg_hex.clone()));
+    let stats = with_reusable_export_ctx(init_cfg, |ctx| {
+        rona_export::export_image_sequence_with_ctx(
+            &snap.scene,
+            Some(snap.bg_hex.clone()),
+            &target_dir,
+            &assets,
+            Some(&mut video_provider),
+            Some(&script_rt),
+            ctx,
+            on_progress,
+        )
+        .map_err(|e| e.to_string())
+    })?;
 
     Ok(json!({
         "dir": stats.output_path,
@@ -1491,17 +1521,22 @@ where
         background_hex: Some(snap.bg_hex.clone()),
         ..Default::default()
     };
-    let stats = rona_export::export_mp4(
-        &snap.scene,
-        &snap.audio_clips,
-        &target,
-        opts,
-        &assets,
-        Some(&mut video_provider),
-        Some(&script_rt),
-        on_progress,
-    )
-    .map_err(|e| e.to_string())?;
+    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
+        .with_background_opt(Some(snap.bg_hex.clone()));
+    let stats = with_reusable_export_ctx(init_cfg, |ctx| {
+        rona_export::export_video_with_ctx(
+            &snap.scene,
+            &snap.audio_clips,
+            &target,
+            opts,
+            &assets,
+            Some(&mut video_provider),
+            Some(&script_rt),
+            ctx,
+            on_progress,
+        )
+        .map_err(|e| e.to_string())
+    })?;
 
     Ok(format!(
         "{} ({} frame • {:.1} fps • {})",
@@ -1629,17 +1664,22 @@ where
         audio_bitrate_bps: params.audio_bitrate_kbps.clamp(64, 512) * 1000,
         background_hex: Some(snap.bg_hex.clone()),
     };
-    let stats = rona_export::export_video(
-        &snap.scene,
-        &snap.audio_clips,
-        &target,
-        opts,
-        &assets,
-        Some(&mut video_provider),
-        Some(&script_rt),
-        on_progress,
-    )
-    .map_err(|e| e.to_string())?;
+    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
+        .with_background_opt(Some(snap.bg_hex.clone()));
+    let stats = with_reusable_export_ctx(init_cfg, |ctx| {
+        rona_export::export_video_with_ctx(
+            &snap.scene,
+            &snap.audio_clips,
+            &target,
+            opts,
+            &assets,
+            Some(&mut video_provider),
+            Some(&script_rt),
+            ctx,
+            on_progress,
+        )
+        .map_err(|e| e.to_string())
+    })?;
 
     Ok(format!(
         "{} ({} frame • {:.1} fps • {})",
