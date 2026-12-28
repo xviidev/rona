@@ -127,6 +127,10 @@ pub struct DetectedRegion {
 /// Satu segmen terorientasi pada kontur hasil ekstraksi `VectorNetwork::extract_contours`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContourEdge {
+    /// Indeks segmen asli di `VectorNetwork::segments`.
+    pub seg_index: usize,
+    /// `true` bila arah kontur terbalik terhadap orientasi asli `segments[seg_index]`.
+    pub reversed: bool,
     pub start: usize,
     pub end: usize,
     pub tangent_start: Vec2,
@@ -140,6 +144,146 @@ impl ContourEdge {
             && self.tangent_end.x.abs() < 1e-4
             && self.tangent_end.y.abs() < 1e-4
     }
+
+    /// Mengevaluasi posisi dan tangent sepanjang edge ini pada parameter `t` (`0.0..=1.0`).
+    pub fn eval_point_and_tangent(&self, vertices: &[VectorVertex], t: f32) -> Option<(Vec2, Vec2)> {
+        let vs = vertices.get(self.start)?;
+        let ve = vertices.get(self.end)?;
+        let p0 = vs.pos();
+        let c1 = Vec2::new(vs.x + self.tangent_start.x, vs.y + self.tangent_start.y);
+        let c2 = Vec2::new(ve.x + self.tangent_end.x, ve.y + self.tangent_end.y);
+        let p3 = ve.pos();
+        Some(eval_cubic_point_and_tangent(p0, c1, c2, p3, t))
+    }
+
+    /// Membangun tabel arc-length kumulatif (33 sampel) untuk kurva kubik edge ini.
+    pub fn arc_length_lut(&self, vertices: &[VectorVertex]) -> [f32; 33] {
+        let mut lut = [0.0_f32; 33];
+        let (Some(vs), Some(ve)) = (vertices.get(self.start), vertices.get(self.end)) else {
+            return lut;
+        };
+        let p0 = vs.pos();
+        let c1 = Vec2::new(vs.x + self.tangent_start.x, vs.y + self.tangent_start.y);
+        let c2 = Vec2::new(ve.x + self.tangent_end.x, ve.y + self.tangent_end.y);
+        let p3 = ve.pos();
+        let mut prev = p0;
+        let mut acc = 0.0_f32;
+        for (i, slot) in lut.iter_mut().enumerate().skip(1) {
+            let t = i as f32 / 32.0;
+            let (pt, _) = eval_cubic_point_and_tangent(p0, c1, c2, p3, t);
+            acc += (pt.x - prev.x).hypot(pt.y - prev.y);
+            *slot = acc;
+            prev = pt;
+        }
+        lut
+    }
+}
+
+/// Profil ketebalan kontinu berbasis *arc-length* untuk satu `VectorContour`.
+#[derive(Debug, Clone)]
+pub struct ContourWidthProfile {
+    edge_luts: Vec<[f32; 33]>,
+    edge_starts: Vec<f32>,
+    total_len: f32,
+    closed: bool,
+    base: f32,
+    /// Stop terurut `(arc_s, left_width, right_width)` sepanjang kontur.
+    stops: Vec<(f32, f32, f32)>,
+}
+
+impl ContourWidthProfile {
+    /// Panjang total kontur dalam koordinat lokal.
+    pub fn total_length(&self) -> f32 {
+        self.total_len
+    }
+
+    /// Panjang arc-length untuk edge ke-`edge_idx`.
+    pub fn edge_length(&self, edge_idx: usize) -> f32 {
+        self.edge_luts.get(edge_idx).map(|lut| lut[32]).unwrap_or(0.0)
+    }
+
+    /// Mengonversi `(edge_idx, edge_t)` menjadi posisi *arc-length* kumulatif di sepanjang kontur.
+    pub fn arc_s_at(&self, edge_idx: usize, edge_t: f32) -> f32 {
+        let start = self.edge_starts.get(edge_idx).copied().unwrap_or(0.0);
+        let local = self
+            .edge_luts
+            .get(edge_idx)
+            .map(|lut| lut_t_to_arc(lut, edge_t))
+            .unwrap_or(0.0);
+        start + local
+    }
+
+    /// Mengevaluasi `(left_width, right_width)` secara halus di posisi `(edge_idx, edge_t)`.
+    pub fn eval_at_edge(&self, edge_idx: usize, edge_t: f32) -> (f32, f32) {
+        self.eval_at_s(self.arc_s_at(edge_idx, edge_t))
+    }
+
+    /// Mengevaluasi `(left_width, right_width)` secara halus (smoothstep) pada *arc-length* `s`.
+    pub fn eval_at_s(&self, s: f32) -> (f32, f32) {
+        if self.stops.is_empty() || self.total_len <= 1e-4 {
+            return (self.base, self.base);
+        }
+        if self.stops.len() == 1 {
+            let s0 = self.stops[0];
+            return (s0.1, s0.2);
+        }
+        let sc = if self.closed {
+            s.rem_euclid(self.total_len)
+        } else {
+            s.clamp(0.0, self.total_len)
+        };
+        for w in self.stops.windows(2) {
+            let (s0, l0, r0) = w[0];
+            let (s1, l1, r1) = w[1];
+            if sc >= s0 && sc <= s1 {
+                let span = (s1 - s0).max(1e-4);
+                let u = ((sc - s0) / span).clamp(0.0, 1.0);
+                let sm = u * u * (3.0 - 2.0 * u);
+                return (l0 + (l1 - l0) * sm, r0 + (r1 - r0) * sm);
+            }
+        }
+        let last = self.stops.last().copied().unwrap_or((self.total_len, self.base, self.base));
+        (last.1, last.2)
+    }
+}
+
+fn lut_t_to_arc(lut: &[f32; 33], t: f32) -> f32 {
+    let tc = t.clamp(0.0, 1.0) * 32.0;
+    let i0 = (tc.floor() as usize).min(31);
+    let frac = tc - i0 as f32;
+    lut[i0] + (lut[i0 + 1] - lut[i0]) * frac
+}
+
+fn eval_cubic_point_and_tangent(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, t: f32) -> (Vec2, Vec2) {
+    let tc = t.clamp(0.0, 1.0);
+    let u = 1.0 - tc;
+    let pt = Vec2::new(
+        u * u * u * p0.x
+            + 3.0 * u * u * tc * c1.x
+            + 3.0 * u * tc * tc * c2.x
+            + tc * tc * tc * p3.x,
+        u * u * u * p0.y
+            + 3.0 * u * u * tc * c1.y
+            + 3.0 * u * tc * tc * c2.y
+            + tc * tc * tc * p3.y,
+    );
+    let dtx = 3.0 * u * u * (c1.x - p0.x)
+        + 6.0 * u * tc * (c2.x - c1.x)
+        + 3.0 * tc * tc * (p3.x - c2.x);
+    let dty = 3.0 * u * u * (c1.y - p0.y)
+        + 6.0 * u * tc * (c2.y - c1.y)
+        + 3.0 * tc * tc * (p3.y - c2.y);
+    let tan = if dtx.hypot(dty) > 1e-4 {
+        Vec2::new(dtx, dty)
+    } else {
+        let chord = Vec2::new(p3.x - p0.x, p3.y - p0.y);
+        if chord.x.hypot(chord.y) > 1e-4 {
+            chord
+        } else {
+            Vec2::new(1.0, 0.0)
+        }
+    };
+    (pt, tan)
 }
 
 /// Satu rantai/loop kontur berurutan yang siap dirender ke `BezPath` atau diserialisasi ke SVG `d`.
@@ -512,6 +656,8 @@ impl VectorNetwork {
             let flip_seed = degree[s0.end] == 1 && degree[s0.start] != 1;
             let first_edge = if flip_seed {
                 ContourEdge {
+                    seg_index: seed,
+                    reversed: true,
                     start: s0.end,
                     end: s0.start,
                     tangent_start: s0.tangent_end,
@@ -519,6 +665,8 @@ impl VectorNetwork {
                 }
             } else {
                 ContourEdge {
+                    seg_index: seed,
+                    reversed: false,
                     start: s0.start,
                     end: s0.end,
                     tangent_start: s0.tangent_start,
@@ -540,6 +688,8 @@ impl VectorNetwork {
                         next_found = Some((
                             idx,
                             ContourEdge {
+                                seg_index: idx,
+                                reversed: false,
                                 start: seg.start,
                                 end: seg.end,
                                 tangent_start: seg.tangent_start,
@@ -551,6 +701,8 @@ impl VectorNetwork {
                         next_found = Some((
                             idx,
                             ContourEdge {
+                                seg_index: idx,
+                                reversed: true,
                                 start: seg.end,
                                 end: seg.start,
                                 tangent_start: seg.tangent_end,
@@ -1017,6 +1169,8 @@ impl VectorNetwork {
     }
 
     /// Menambah atau memperbarui titik ketebalan variabel pada `(seg_index, t)`.
+    /// Jika titik berada di ujung segmen (vertex sambungan), titik lama pada vertex yang sama
+    /// di segmen tetangga juga diperbarui agar tidak muncul duplikat.
     pub fn upsert_width_point(
         &mut self,
         seg_index: usize,
@@ -1030,11 +1184,33 @@ impl VectorNetwork {
         let tc = t.clamp(0.0, 1.0);
         let lw = left_width.clamp(0.25, 400.0);
         let rw = right_width.clamp(0.25, 400.0);
-        if let Some(existing) = self
-            .width_profile
-            .iter_mut()
-            .find(|p| p.seg_index == seg_index && (p.t - tc).abs() <= 0.06)
-        {
+        let target_vertex = if tc <= 0.02 {
+            Some(self.segments[seg_index].start)
+        } else if tc >= 0.98 {
+            Some(self.segments[seg_index].end)
+        } else {
+            None
+        };
+
+        if let Some(existing) = self.width_profile.iter_mut().find(|p| {
+            if p.seg_index == seg_index && (p.t - tc).abs() <= 0.06 {
+                return true;
+            }
+            if let Some(tv) = target_vertex {
+                if let Some(pseg) = self.segments.get(p.seg_index) {
+                    let pv = if p.t <= 0.02 {
+                        Some(pseg.start)
+                    } else if p.t >= 0.98 {
+                        Some(pseg.end)
+                    } else {
+                        None
+                    };
+                    return pv == Some(tv);
+                }
+            }
+            false
+        }) {
+            existing.seg_index = seg_index;
             existing.t = tc;
             existing.left_width = lw;
             existing.right_width = rw;
@@ -1053,40 +1229,168 @@ impl VectorNetwork {
         });
     }
 
-    /// Mengevaluasi `(left_width, right_width)` secara halus (smoothstep) pada `(seg_index, t)`.
+    /// Membangun profil ketebalan kontinu berbasis *arc-length* untuk satu `VectorContour`.
+    /// Titik lebar pada vertex sambungan otomatis berlaku mulus bagi segmen kiri dan kanan
+    /// tanpa patahan (*cliff*), dan kontur tertutup melakukan *wrap-around* mulus di sambungan loop.
+    pub fn build_contour_width_profile(
+        &self,
+        contour: &VectorContour,
+        default_half_width: f32,
+    ) -> ContourWidthProfile {
+        let base = default_half_width.max(0.25);
+        let mut edge_luts = Vec::with_capacity(contour.edges.len());
+        let mut edge_starts = Vec::with_capacity(contour.edges.len());
+        let mut total_len = 0.0_f32;
+        for edge in &contour.edges {
+            edge_starts.push(total_len);
+            let lut = edge.arc_length_lut(&self.vertices);
+            total_len += lut[32];
+            edge_luts.push(lut);
+        }
+
+        if total_len <= 1e-4 || self.width_profile.is_empty() {
+            return ContourWidthProfile {
+                edge_luts,
+                edge_starts,
+                total_len,
+                closed: contour.closed,
+                base,
+                stops: Vec::new(),
+            };
+        }
+
+        let mut raw_stops: Vec<(f32, f32, f32)> = Vec::new();
+        for wp in &self.width_profile {
+            let mut matched = false;
+            for (ei, edge) in contour.edges.iter().enumerate() {
+                if edge.seg_index == wp.seg_index {
+                    let (et, lw, rw) = if edge.reversed {
+                        (1.0 - wp.t.clamp(0.0, 1.0), wp.right_width, wp.left_width)
+                    } else {
+                        (wp.t.clamp(0.0, 1.0), wp.left_width, wp.right_width)
+                    };
+                    let s = edge_starts[ei] + lut_t_to_arc(&edge_luts[ei], et);
+                    raw_stops.push((s, lw, rw));
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                if let Some(seg) = self.segments.get(wp.seg_index) {
+                    let v_opt = if wp.t <= 0.02 {
+                        Some(seg.start)
+                    } else if wp.t >= 0.98 {
+                        Some(seg.end)
+                    } else {
+                        None
+                    };
+                    if let Some(v_idx) = v_opt {
+                        let avg = 0.5 * (wp.left_width + wp.right_width);
+                        for (ei, edge) in contour.edges.iter().enumerate() {
+                            if edge.start == v_idx {
+                                raw_stops.push((edge_starts[ei], avg, avg));
+                                break;
+                            } else if edge.end == v_idx {
+                                raw_stops.push((edge_starts[ei] + edge_luts[ei][32], avg, avg));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if raw_stops.is_empty() {
+            return ContourWidthProfile {
+                edge_luts,
+                edge_starts,
+                total_len,
+                closed: contour.closed,
+                base,
+                stops: Vec::new(),
+            };
+        }
+
+        if contour.closed {
+            for st in &mut raw_stops {
+                st.0 = st.0.rem_euclid(total_len);
+            }
+        }
+        raw_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let eps = (total_len * 1e-4).max(1e-3);
+        let mut dedup: Vec<(f32, f32, f32)> = Vec::with_capacity(raw_stops.len() + 2);
+        for st in raw_stops {
+            if let Some(last) = dedup.last_mut() {
+                if (st.0 - last.0).abs() <= eps {
+                    *last = st;
+                    continue;
+                }
+            }
+            dedup.push(st);
+        }
+
+        let mut stops = Vec::with_capacity(dedup.len() + 2);
+        if contour.closed {
+            if dedup.len() == 1 {
+                let (s0, l0, r0) = dedup[0];
+                let opp = (s0 + total_len * 0.5).rem_euclid(total_len);
+                let mut pair = vec![(s0, l0, r0), (opp, base, base)];
+                pair.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let first = pair[0];
+                let last = pair[1];
+                stops.push((last.0 - total_len, last.1, last.2));
+                stops.extend_from_slice(&pair);
+                stops.push((first.0 + total_len, first.1, first.2));
+            } else {
+                let first = dedup[0];
+                let last = *dedup.last().expect("dedup non-empty");
+                stops.push((last.0 - total_len, last.1, last.2));
+                stops.extend_from_slice(&dedup);
+                stops.push((first.0 + total_len, first.1, first.2));
+            }
+        } else {
+            if dedup[0].0 > eps {
+                stops.push((0.0, base, base));
+            }
+            stops.extend_from_slice(&dedup);
+            if dedup.last().is_some_and(|s| s.0 < total_len - eps) {
+                stops.push((total_len, base, base));
+            }
+        }
+
+        ContourWidthProfile {
+            edge_luts,
+            edge_starts,
+            total_len,
+            closed: contour.closed,
+            base,
+            stops,
+        }
+    }
+
+    /// Mengevaluasi `(left_width, right_width)` secara kontinu berbasis *arc-length* lintas segmen
+    /// pada `(seg_index, t)` dalam orientasi segmen asli `segments[seg_index]`.
     pub fn eval_width_at(&self, seg_index: usize, t: f32, default_half_width: f32) -> (f32, f32) {
         let base = default_half_width.max(0.25);
-        let stops: Vec<&WidthProfilePoint> = self
-            .width_profile
-            .iter()
-            .filter(|p| p.seg_index == seg_index)
-            .collect();
-        if stops.is_empty() {
+        if self.width_profile.is_empty() || seg_index >= self.segments.len() {
             return (base, base);
         }
         let tc = t.clamp(0.0, 1.0);
-        let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(stops.len() + 2);
-        if stops[0].t > 0.01 {
-            pts.push((0.0, base, base));
-        }
-        for s in &stops {
-            pts.push((s.t, s.left_width, s.right_width));
-        }
-        if stops.last().is_some_and(|s| s.t < 0.99) {
-            pts.push((1.0, base, base));
-        }
-        for w in pts.windows(2) {
-            let (t0, l0, r0) = w[0];
-            let (t1, l1, r1) = w[1];
-            if tc >= t0 && tc <= t1 {
-                let span = (t1 - t0).max(1e-4);
-                let u = ((tc - t0) / span).clamp(0.0, 1.0);
-                let sm = u * u * (3.0 - 2.0 * u);
-                return (l0 + (l1 - l0) * sm, r0 + (r1 - r0) * sm);
+        for contour in self.extract_contours() {
+            if let Some((ei, edge)) = contour
+                .edges
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.seg_index == seg_index)
+            {
+                let profile = self.build_contour_width_profile(&contour, base);
+                let edge_t = if edge.reversed { 1.0 - tc } else { tc };
+                let (lw, rw) = profile.eval_at_edge(ei, edge_t);
+                return if edge.reversed { (rw, lw) } else { (lw, rw) };
             }
         }
-        let last = pts.last().copied().unwrap_or((1.0, base, base));
-        (last.1, last.2)
+        (base, base)
     }
 
     /// Mengevaluasi posisi & tangent lokal pada `(seg_index, t)`.
@@ -1644,7 +1948,50 @@ mod tests {
         let (lw, rw) = net.eval_width_at(0, 0.5, 4.0);
         assert!((lw - 16.0).abs() < 0.01 && (rw - 16.0).abs() < 0.01);
         let (lw0, _) = net.eval_width_at(0, 0.0, 4.0);
-        assert!((lw0 - 4.0).abs() < 0.01);
+        // Pada loop tertutup, ujung segmen 0 melandai halus (tidak patah langsung ke 4.0)
+        assert!(lw0 > 4.0 && lw0 < 16.0, "expected smooth closed-loop taper, got {lw0}");
+    }
+
+    #[test]
+    fn variable_width_is_continuous_across_shared_vertex_and_closed_loop() {
+        // 2-segment open chain: v0(0,0) -> v1(100,0) -> v2(200,0)
+        let mut net = VectorNetwork::new();
+        let v0 = net.add_vertex(0.0, 0.0, 0.0);
+        let v1 = net.add_vertex(100.0, 0.0, 0.0);
+        let v2 = net.add_vertex(200.0, 0.0, 0.0);
+        net.add_segment(v0, v1, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v1, v2, Vec2::ZERO, Vec2::ZERO);
+
+        // Place width point exactly on the shared vertex (end of seg 0)
+        net.upsert_width_point(0, 1.0, 24.0, 24.0);
+        let (lw_left, _) = net.eval_width_at(0, 1.0, 4.0);
+        let (lw_right, _) = net.eval_width_at(1, 0.0, 4.0);
+        assert!(
+            (lw_left - 24.0).abs() < 0.05 && (lw_right - 24.0).abs() < 0.05,
+            "shared vertex must not cliff-drop: left={lw_left}, right={lw_right}"
+        );
+        // Midpoint of seg 1 must smoothly taper halfway between 24.0 and 4.0 (= 14.0)
+        let (lw_mid1, _) = net.eval_width_at(1, 0.5, 4.0);
+        assert!((lw_mid1 - 14.0).abs() < 0.25, "expected ~14.0, got {lw_mid1}");
+        // End of open contour tapers back to base 4.0
+        let (lw_end, _) = net.eval_width_at(1, 1.0, 4.0);
+        assert!((lw_end - 4.0).abs() < 0.05);
+
+        // Upserting on seg 1 at t=0.0 updates the SAME shared vertex stop without duplicating
+        net.upsert_width_point(1, 0.0, 30.0, 30.0);
+        assert_eq!(net.width_profile.len(), 1);
+        let (lw_updated, _) = net.eval_width_at(0, 1.0, 4.0);
+        assert!((lw_updated - 30.0).abs() < 0.05);
+
+        // Closed 4-segment square loop with 1 width point wraps smoothly without cliff
+        let mut rect = VectorNetwork::from_shape_geometry(&ShapeGeometry::Rect, 100.0, 100.0, 0.0);
+        rect.upsert_width_point(0, 0.0, 20.0, 20.0);
+        let (l_start, _) = rect.eval_width_at(0, 0.0, 4.0);
+        let (l_seam, _) = rect.eval_width_at(3, 1.0, 4.0);
+        assert!(
+            (l_start - l_seam).abs() < 0.1,
+            "closed loop seam must match: start={l_start}, seam={l_seam}"
+        );
     }
 
 }

@@ -716,6 +716,9 @@ pub(crate) fn draw_item_into_scene<'f>(
                             let raw_vw = build_variable_width_stroke_outline(
                                 vn,
                                 (st.width as f64) / vb_scale.max(1e-3),
+                                st.line_cap,
+                                st.line_join,
+                                st.miter_limit as f64,
                             );
                             let vw_outline = if let Some(w) = active_warp {
                                 warp_bezpath(&raw_vw, warp_bounds, w)

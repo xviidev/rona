@@ -726,52 +726,334 @@ pub(crate) fn build_vector_network_fill_path(net: &rona_core::VectorNetwork) -> 
     out
 }
 
-/// Mengekspansi stroke variabel menjadi outline tertutup `BezPath` untuk di-fill Vello di GPU.
-/// Hanya dipanggil bila `net.has_variable_width() == true` (0% overhead untuk path biasa).
+#[derive(Clone, Copy)]
+struct VarWidthSample {
+    pt: (f64, f64),
+    tan: (f64, f64),
+    normal: (f64, f64),
+    lw: f64,
+    rw: f64,
+    left: (f64, f64),
+    right: (f64, f64),
+}
+
+fn push_round_arc(
+    dst: &mut Vec<(f64, f64)>,
+    center: (f64, f64),
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    ccw: bool,
+) {
+    if radius <= 1e-4 {
+        return;
+    }
+    let mut delta = end_angle - start_angle;
+    if ccw {
+        while delta < 0.0 {
+            delta += std::f64::consts::TAU;
+        }
+        if delta > std::f64::consts::TAU - 1e-5 {
+            delta = 0.0;
+        }
+    } else {
+        while delta > 0.0 {
+            delta -= std::f64::consts::TAU;
+        }
+        if delta < -std::f64::consts::TAU + 1e-5 {
+            delta = 0.0;
+        }
+    }
+    let steps = ((delta.abs() / (std::f64::consts::PI / 14.0)).ceil() as usize).clamp(2, 24);
+    for i in 1..steps {
+        let a = start_angle + delta * (i as f64 / steps as f64);
+        dst.push((center.0 + radius * a.cos(), center.1 + radius * a.sin()));
+    }
+}
+
+fn intersect_offset_lines(
+    p1: (f64, f64),
+    d1: (f64, f64),
+    p2: (f64, f64),
+    d2: (f64, f64),
+) -> Option<(f64, f64)> {
+    let denom = d1.0 * d2.1 - d1.1 * d2.0;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let dx = p2.0 - p1.0;
+    let dy = p2.1 - p1.1;
+    let t = (dx * d2.1 - dy * d2.0) / denom;
+    Some((p1.0 + d1.0 * t, p1.1 + d1.1 * t))
+}
+
+fn append_corner_join(
+    left_rail: &mut Vec<(f64, f64)>,
+    right_rail: &mut Vec<(f64, f64)>,
+    prev: VarWidthSample,
+    next: VarWidthSample,
+    line_join: rona_core::LineJoin,
+    miter_limit: f64,
+) {
+    let dot = (prev.tan.0 * next.tan.0 + prev.tan.1 * next.tan.1).clamp(-1.0, 1.0);
+    if dot > 0.9995 {
+        return;
+    }
+    let cross = prev.tan.0 * next.tan.1 - prev.tan.1 * next.tan.0;
+    let v = prev.pt;
+    let ml = miter_limit.max(1.0);
+
+    // cross < 0 -> belok kanan (sisi kiri adalah sisi luar); cross > 0 -> belok kiri (sisi kanan luar).
+    if cross < -1e-5 {
+        let outer_w = 0.5 * (prev.lw + next.lw);
+        match line_join {
+            rona_core::LineJoin::Round => {
+                let a0 = prev.normal.1.atan2(prev.normal.0);
+                let a1 = next.normal.1.atan2(next.normal.0);
+                push_round_arc(left_rail, v, outer_w, a0, a1, false);
+            }
+            rona_core::LineJoin::Miter => {
+                if dot > -0.98 {
+                    if let Some(m) = intersect_offset_lines(prev.left, prev.tan, next.left, next.tan)
+                    {
+                        let dist = (m.0 - v.0).hypot(m.1 - v.1);
+                        if dist <= ml * outer_w.max(0.5) {
+                            left_rail.push(m);
+                        }
+                    }
+                }
+            }
+            rona_core::LineJoin::Bevel => {}
+        }
+    } else if cross > 1e-5 {
+        let outer_w = 0.5 * (prev.rw + next.rw);
+        match line_join {
+            rona_core::LineJoin::Round => {
+                let a0 = (-prev.normal.1).atan2(-prev.normal.0);
+                let a1 = (-next.normal.1).atan2(-next.normal.0);
+                push_round_arc(right_rail, v, outer_w, a0, a1, true);
+            }
+            rona_core::LineJoin::Miter => {
+                if dot > -0.98 {
+                    if let Some(m) =
+                        intersect_offset_lines(prev.right, prev.tan, next.right, next.tan)
+                    {
+                        let dist = (m.0 - v.0).hypot(m.1 - v.1);
+                        if dist <= ml * outer_w.max(0.5) {
+                            right_rail.push(m);
+                        }
+                    }
+                }
+            }
+            rona_core::LineJoin::Bevel => {}
+        }
+    }
+}
+
+fn append_open_cap(
+    out: &mut BezPath,
+    from_pt: (f64, f64),
+    to_pt: (f64, f64),
+    outward_tan: (f64, f64),
+    line_cap: rona_core::LineCap,
+) {
+    match line_cap {
+        rona_core::LineCap::Butt => {
+            out.line_to(to_pt);
+        }
+        rona_core::LineCap::Square => {
+            let half_span = 0.5 * (to_pt.0 - from_pt.0).hypot(to_pt.1 - from_pt.1);
+            let ext_from = (
+                from_pt.0 + outward_tan.0 * half_span,
+                from_pt.1 + outward_tan.1 * half_span,
+            );
+            let ext_to = (
+                to_pt.0 + outward_tan.0 * half_span,
+                to_pt.1 + outward_tan.1 * half_span,
+            );
+            out.line_to(ext_from);
+            out.line_to(ext_to);
+            out.line_to(to_pt);
+        }
+        rona_core::LineCap::Round => {
+            let cx = 0.5 * (from_pt.0 + to_pt.0);
+            let cy = 0.5 * (from_pt.1 + to_pt.1);
+            let r = 0.5 * (to_pt.0 - from_pt.0).hypot(to_pt.1 - from_pt.1);
+            if r <= 1e-4 {
+                out.line_to(to_pt);
+                return;
+            }
+            let a0 = (from_pt.1 - cy).atan2(from_pt.0 - cx);
+            let a1 = (to_pt.1 - cy).atan2(to_pt.0 - cx);
+            let cross = (from_pt.0 - cx) * outward_tan.1 - (from_pt.1 - cy) * outward_tan.0;
+            let ccw = cross > 0.0;
+            let mut arc_pts = Vec::with_capacity(16);
+            push_round_arc(&mut arc_pts, (cx, cy), r, a0, a1, ccw);
+            for p in arc_pts {
+                out.line_to(p);
+            }
+            out.line_to(to_pt);
+        }
+    }
+}
+
+/// Mengekspansi stroke variabel menjadi outline kontinu `BezPath` per kontur untuk di-fill Vello di GPU.
+/// Menggunakan profil *arc-length* kontinu lintas segmen, join sudut (`Miter`/`Round`/`Bevel`),
+/// dan cap ujung (`Butt`/`Round`/`Square`). Hanya dipanggil bila `net.has_variable_width() == true`.
 pub(crate) fn build_variable_width_stroke_outline(
     net: &rona_core::VectorNetwork,
     base_stroke_width: f64,
+    line_cap: rona_core::LineCap,
+    line_join: rona_core::LineJoin,
+    miter_limit: f64,
 ) -> BezPath {
-    const STEPS: usize = 24;
     let default_half = (base_stroke_width.max(0.5) * 0.5) as f32;
     let mut out = BezPath::new();
 
-    for si in 0..net.segments.len() {
-        let mut left_pts = Vec::with_capacity(STEPS + 1);
-        let mut right_pts = Vec::with_capacity(STEPS + 1);
-        let mut last_n = (0.0_f64, -1.0_f64);
-
-        for k in 0..=STEPS {
-            let t = k as f32 / STEPS as f32;
-            let Some((pt, tan)) = net.eval_segment_point_and_tangent(si, t) else {
-                continue;
-            };
-            let len = (tan.x as f64).hypot(tan.y as f64);
-            let (nx, ny) = if len > 1e-4 {
-                let n = (-(tan.y as f64) / len, (tan.x as f64) / len);
-                last_n = n;
-                n
-            } else {
-                last_n
-            };
-            let (lw, rw) = net.eval_width_at(si, t, default_half);
-            let px = pt.x as f64;
-            let py = pt.y as f64;
-            left_pts.push((px + nx * (lw as f64), py + ny * (lw as f64)));
-            right_pts.push((px - nx * (rw as f64), py - ny * (rw as f64)));
-        }
-
-        if left_pts.len() < 2 {
+    for contour in net.extract_contours() {
+        if contour.edges.is_empty() {
             continue;
         }
-        out.move_to(left_pts[0]);
-        for &p in &left_pts[1..] {
-            out.line_to(p);
+        let profile = net.build_contour_width_profile(&contour, default_half);
+        let mut left_rail: Vec<(f64, f64)> = Vec::new();
+        let mut right_rail: Vec<(f64, f64)> = Vec::new();
+        let mut first_sample: Option<VarWidthSample> = None;
+        let mut prev_edge_end: Option<VarWidthSample> = None;
+
+        for (ei, edge) in contour.edges.iter().enumerate() {
+            let edge_len = profile.edge_length(ei);
+            let steps = if edge.is_straight() {
+                ((edge_len / 8.0).ceil() as usize).clamp(8, 32)
+            } else {
+                ((edge_len / 4.0).ceil() as usize).clamp(16, 64)
+            };
+
+            let mut last_n = (0.0_f64, -1.0_f64);
+            let mut last_t = (1.0_f64, 0.0_f64);
+            let mut edge_end_sample: Option<VarWidthSample> = None;
+
+            for k in 0..=steps {
+                let t = k as f32 / steps as f32;
+                let Some((pt, tan)) = edge.eval_point_and_tangent(&net.vertices, t) else {
+                    continue;
+                };
+                let tlen = (tan.x as f64).hypot(tan.y as f64);
+                let (tx, ty, nx, ny) = if tlen > 1e-4 {
+                    let tx = (tan.x as f64) / tlen;
+                    let ty = (tan.y as f64) / tlen;
+                    let nx = -ty;
+                    let ny = tx;
+                    last_t = (tx, ty);
+                    last_n = (nx, ny);
+                    (tx, ty, nx, ny)
+                } else {
+                    (last_t.0, last_t.1, last_n.0, last_n.1)
+                };
+                let (lw_f32, rw_f32) = profile.eval_at_edge(ei, t);
+                let lw = lw_f32 as f64;
+                let rw = rw_f32 as f64;
+                let px = pt.x as f64;
+                let py = pt.y as f64;
+                let sample = VarWidthSample {
+                    pt: (px, py),
+                    tan: (tx, ty),
+                    normal: (nx, ny),
+                    lw,
+                    rw,
+                    left: (px + nx * lw, py + ny * lw),
+                    right: (px - nx * rw, py - ny * rw),
+                };
+
+                if k == 0 {
+                    if first_sample.is_none() {
+                        first_sample = Some(sample);
+                    }
+                    if let Some(prev) = prev_edge_end {
+                        append_corner_join(
+                            &mut left_rail,
+                            &mut right_rail,
+                            prev,
+                            sample,
+                            line_join,
+                            miter_limit,
+                        );
+                    }
+                }
+
+                let push_l = left_rail
+                    .last()
+                    .is_none_or(|p| (p.0 - sample.left.0).hypot(p.1 - sample.left.1) > 1e-3);
+                if push_l {
+                    left_rail.push(sample.left);
+                }
+                let push_r = right_rail
+                    .last()
+                    .is_none_or(|p| (p.0 - sample.right.0).hypot(p.1 - sample.right.1) > 1e-3);
+                if push_r {
+                    right_rail.push(sample.right);
+                }
+
+                if k == steps {
+                    edge_end_sample = Some(sample);
+                }
+            }
+            if edge_end_sample.is_some() {
+                prev_edge_end = edge_end_sample;
+            }
         }
-        for &p in right_pts.iter().rev() {
-            out.line_to(p);
+
+        if left_rail.len() < 2 || right_rail.len() < 2 {
+            continue;
         }
-        out.close_path();
+
+        if contour.closed {
+            if let (Some(last), Some(first)) = (prev_edge_end, first_sample) {
+                append_corner_join(
+                    &mut left_rail,
+                    &mut right_rail,
+                    last,
+                    first,
+                    line_join,
+                    miter_limit,
+                );
+            }
+            out.move_to(left_rail[0]);
+            for &p in &left_rail[1..] {
+                out.line_to(p);
+            }
+            out.close_path();
+
+            out.move_to(*right_rail.last().expect("right_rail non-empty"));
+            for &p in right_rail[..right_rail.len() - 1].iter().rev() {
+                out.line_to(p);
+            }
+            out.close_path();
+        } else {
+            let start_sample = first_sample.expect("first_sample present");
+            let end_sample = prev_edge_end.expect("end_sample present");
+            out.move_to(left_rail[0]);
+            for &p in &left_rail[1..] {
+                out.line_to(p);
+            }
+            append_open_cap(
+                &mut out,
+                *left_rail.last().expect("left_rail non-empty"),
+                *right_rail.last().expect("right_rail non-empty"),
+                end_sample.tan,
+                line_cap,
+            );
+            for &p in right_rail[..right_rail.len() - 1].iter().rev() {
+                out.line_to(p);
+            }
+            append_open_cap(
+                &mut out,
+                right_rail[0],
+                left_rail[0],
+                (-start_sample.tan.0, -start_sample.tan.1),
+                line_cap,
+            );
+            out.close_path();
+        }
     }
     out
 }
@@ -1044,7 +1326,13 @@ mod path_fillet_tests {
             0.0,
         );
         net.upsert_width_point(0, 0.5, 14.0, 14.0);
-        let outline = build_variable_width_stroke_outline(&net, 4.0);
+        let outline = build_variable_width_stroke_outline(
+            &net,
+            4.0,
+            rona_core::LineCap::Round,
+            rona_core::LineJoin::Miter,
+            4.0,
+        );
         assert!(!outline.elements().is_empty());
         assert!(outline.bounding_box().height() > 80.0);
 
