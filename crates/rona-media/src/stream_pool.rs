@@ -180,6 +180,7 @@ struct SyncExportSlot {
     ctrl: Arc<(Mutex<ExportPrefetchControl>, Condvar)>,
     frame_rx: Option<std::sync::mpsc::Receiver<(u64, Option<DecodedVideoFrame>)>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    eof: bool,
     last_pts: f64,
     last_frame: Option<DecodedVideoFrame>,
 }
@@ -264,24 +265,36 @@ impl SyncExportSlot {
             ctrl,
             frame_rx: Some(rx),
             worker,
+            eof: false,
             last_pts: pts,
             last_frame: Some(first),
         }
     }
 
     fn recv_next(&mut self) -> Option<DecodedVideoFrame> {
+        if self.eof {
+            return None;
+        }
         let rx = self.frame_rx.as_ref()?;
         loop {
             match rx.recv() {
-                Ok((gen, frame)) if gen == self.cur_gen => return frame,
+                Ok((gen, Some(frame))) if gen == self.cur_gen => return Some(frame),
+                Ok((gen, None)) if gen == self.cur_gen => {
+                    self.eof = true;
+                    return None;
+                }
                 Ok(_) => continue,
-                Err(_) => return None,
+                Err(_) => {
+                    self.eof = true;
+                    return None;
+                }
             }
         }
     }
 
     fn seek_and_next(&mut self, target_t: f64) -> Option<DecodedVideoFrame> {
         self.cur_gen = self.cur_gen.wrapping_add(1);
+        self.eof = false;
         let target_gen = self.cur_gen;
         if let Ok(mut st) = self.ctrl.0.lock() {
             st.seek_req = Some((target_gen, target_t));
@@ -816,7 +829,7 @@ impl VideoStreamPool {
 
         let slot = self.export_streams.get_mut(&key)?;
         if let Some(ref cached) = slot.last_frame {
-            if (t - slot.last_pts).abs() <= 0.004 {
+            if (t - slot.last_pts).abs() <= 0.004 || (slot.eof && t >= slot.last_pts) {
                 return Some(cached.clone());
             }
         }
