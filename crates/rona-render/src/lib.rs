@@ -175,7 +175,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             shader: None,
             requires: vec![],
         };
-        let ops = reg.resolve_effect_ops(&resolved, &AssetStore::empty(), |_| None);
+        let ops = reg.resolve_effect_ops(&resolved, &AssetStore::empty(), 1.0, |_| None);
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], crate::registry::GpuEffectOp::CustomShader { .. }));
 
@@ -187,7 +187,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             requires: vec![],
         };
         assert!(reg
-            .resolve_effect_ops(&audio_fx, &AssetStore::empty(), |_| None)
+            .resolve_effect_ops(&audio_fx, &AssetStore::empty(), 1.0, |_| None)
             .is_empty());
     }
 

@@ -9,7 +9,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(sys.x); let h = u32(sys.y);
     if (gid.x >= w || gid.y >= h) { return; }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let dist = clamp(extra[0].x, 0.0, 64.0);
+    let dist = max(extra[0].x, 0.0);
     if (dist < 0.25) {
         textureStore(dst_tex, coord, textureLoad(src_tex, coord, 0));
         return;
@@ -21,7 +21,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_uv = max(active_dims - vec2<f32>(0.5), vec2<f32>(0.5)) / tex_dims;
     let dir = vec2<f32>(cos(rad), sin(rad)) / tex_dims;
     let uv = (vec2<f32>(gid.xy) + 0.5) / tex_dims;
-    let samples = clamp(i32(ceil(dist)), 1, 12);
+    let samples = clamp(i32(ceil(dist)), 1, 24);
     var acc = vec4<f32>(0.0);
     for (var i = -samples; i <= samples; i = i + 1) {
         let t = f32(i) / f32(samples) * dist;

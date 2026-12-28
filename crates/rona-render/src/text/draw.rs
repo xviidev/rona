@@ -8,7 +8,7 @@ use crate::gpu::GpuEngine;
 use crate::pipeline::compositing::GpuAccumState;
 use crate::registry::GpuEffectOp;
 use crate::vector::cache::VectorCache;
-use crate::vector::effects::draw_blurred_glyph_shadow;
+use crate::vector::effects::{affine_blur_radius, draw_blurred_glyph_shadow};
 use crate::vector::shapes::{
     draw_paint_fill, draw_stroke, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient, unwarped_item_size, warp_bezpath,
 };
@@ -30,8 +30,6 @@ pub(crate) fn draw_text_doc_into_scene(
     cache: &mut VectorCache,
     out_w: u32,
     out_h: u32,
-    sx_scale: f32,
-    sy_scale: f32,
     item_opacity: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
@@ -428,8 +426,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 if !sh_spec.inset && sh_spec.blur > 0.5 && sh_spec.color.to_rgba8().is_some() {
                     let sh_tr = ps.span_tr
                         * Affine::translate((sh_spec.offset.x as f64, sh_spec.offset.y as f64));
-                    let blur_r =
-                        (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                    let blur_r = affine_blur_radius(sh_spec.blur, ps.span_tr).max(0.5);
                     max_blur_r = max_blur_r.max(blur_r);
                     has_batched_shadows = true;
                     let b = ps.seg_bounds;
@@ -594,8 +591,6 @@ pub(crate) fn draw_text_doc_into_scene(
                         cache,
                         out_w,
                         out_h,
-                        sx_scale,
-                        sy_scale,
                         eff_accum,
                     );
                 }

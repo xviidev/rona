@@ -8,6 +8,17 @@ use rona_core::{BlendMode, ResolvedShadow};
 use vello::kurbo::{Affine, BezPath, Shape, Stroke};
 use vello::peniko::{Color, Fill, Mix};
 
+/// Computes the exact screen-space blur radius from a local-space blur radius
+/// and the combined 2D affine transform (object scale * camera zoom).
+/// Preserves true geometric mean scale with zero artificial `.max(0.25)` floor.
+pub(crate) fn affine_blur_radius(local_blur: f32, tr: Affine) -> f32 {
+    let c = tr.as_coeffs();
+    let sx = (c[0] * c[0] + c[1] * c[1]).sqrt();
+    let sy = (c[2] * c[2] + c[3] * c[3]).sqrt();
+    let scale = (sx * sy).sqrt() as f32;
+    (local_blur * scale).max(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_drop_shadows_for_shape(
     scene: &mut vello::Scene,
@@ -21,8 +32,6 @@ pub(crate) fn draw_drop_shadows_for_shape(
     engine: &GpuEngine,
     out_w: u32,
     out_h: u32,
-    sx_scale: f32,
-    sy_scale: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
     for sh in shadows.iter().filter(|s| !s.inset) {
@@ -37,7 +46,7 @@ pub(crate) fn draw_drop_shadows_for_shape(
                     if bb.width() > 0.0 && bb.height() > 0.0 {
                         let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
                         let eff_r = (corner_radius + spread).clamp(0.0, max_r);
-                        scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
+                        scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, (sh.blur as f64) * 0.45);
                     }
                     continue;
                 }
@@ -57,8 +66,7 @@ pub(crate) fn draw_drop_shadows_for_shape(
                                     shape,
                                 );
                             }
-                            let blur_r =
-                                (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                            let blur_r = affine_blur_radius(sh.blur, tr).max(0.5);
                             if engine
                                 .gpu_accum_composite_vello_scene(
                                     &sh_scene,
@@ -187,8 +195,6 @@ pub(crate) fn draw_blurred_glyph_shadow(
     cache: &mut VectorCache,
     out_w: u32,
     out_h: u32,
-    sx_scale: f32,
-    sy_scale: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
     let sh_tr = text_tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
@@ -197,7 +203,7 @@ pub(crate) fn draw_blurred_glyph_shadow(
             if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {
                 let mut sh_scene = vello::Scene::new();
                 draw_gpu_glyph_runs(&mut sh_scene, cache, runs, sh_tr, sh_color);
-                let blur_r = (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                let blur_r = affine_blur_radius(sh.blur, text_tr).max(0.5);
                 if engine
                     .gpu_accum_composite_vello_scene(
                         &sh_scene,

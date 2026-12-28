@@ -9,14 +9,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(sys.x); let h = u32(sys.y);
     if (gid.x >= w || gid.y >= h) { return; }
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let radius = clamp(extra[0].x, 0.0, 100.0);
+    let radius = max(extra[0].x, 0.0);
     if (radius < 0.25) {
         textureStore(dst_hdr, coord, textureLoad(src_tex, coord, 0));
         return;
     }
     let sigma = max(radius * 0.45, 0.5);
     let inv2s2 = 1.0 / (2.0 * sigma * sigma);
-    let taps = min(i32(ceil(radius)), 24);
+    let taps = min(i32(ceil(radius)), 32);
     let step_px = max(radius / f32(taps), 1.0);
     let tex_dims = vec2<f32>(textureDimensions(src_tex));
     let active_dims = vec2<f32>(f32(w), f32(h));

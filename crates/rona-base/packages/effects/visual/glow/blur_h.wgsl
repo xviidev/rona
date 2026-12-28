@@ -8,10 +8,10 @@
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(sys.x); let h = u32(sys.y);
     if (gid.x >= w || gid.y >= h) { return; }
-    let radius = clamp(extra[1].x * 0.5, 0.5, 48.0);
+    let radius = max(extra[1].x * 0.5, 0.5);
     let sigma = max(radius * 0.45, 0.5);
     let inv2s2 = 1.0 / (2.0 * sigma * sigma);
-    let taps = min(i32(ceil(radius)), 16);
+    let taps = min(i32(ceil(radius)), 32);
     let step_px = max(radius / f32(taps), 1.0);
     let dims = vec2<f32>(textureDimensions(src_tex));
     let active_dims = vec2<f32>(f32(w), f32(h));

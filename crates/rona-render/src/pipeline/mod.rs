@@ -439,7 +439,8 @@ pub(crate) fn execute_render_plan<'f>(
 
         match &item.content {
             ResolvedContent::Effect(effect) => {
-                let ops = registry.resolve_effect_ops(effect, assets, |p| {
+                let cam_scale = (sx_scale * sy_scale).sqrt();
+                let ops = registry.resolve_effect_ops(effect, assets, cam_scale, |p| {
                     engine.read_wgsl_file_cached(p)
                 });
                 if !ops.is_empty() {
@@ -495,8 +496,9 @@ pub(crate) fn execute_render_plan<'f>(
             }
             _ => {
                 let mut item_ops = Vec::new();
+                let cam_scale = (sx_scale * sy_scale).sqrt();
                 for ef in &item.effects {
-                    item_ops.extend(registry.resolve_effect_ops(ef, assets, |p| {
+                    item_ops.extend(registry.resolve_effect_ops(ef, assets, cam_scale, |p| {
                         engine.read_wgsl_file_cached(p)
                     }));
                 }

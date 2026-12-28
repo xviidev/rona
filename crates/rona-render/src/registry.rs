@@ -154,6 +154,7 @@ impl EffectRegistry {
         &self,
         effect: &ResolvedEffect,
         assets: &AssetStore<'_>,
+        px_scale: f32,
         file_loader: impl Fn(&str) -> Option<String>,
     ) -> Vec<GpuEffectOp> {
         if effect.id.starts_with("base:audio/") || effect.id.starts_with("vendor:audio/") {
@@ -183,7 +184,7 @@ impl EffectRegistry {
                     (None, _) => false,
                 };
                 if !has_distinct_inline {
-                    let extra = pack_params(Some(d), &effect.params);
+                    let extra = pack_params(Some(d), &effect.params, px_scale);
                     let asset_textures =
                         resolve_pass_asset_textures(&d.passes, &effect.params, assets);
                     return vec![GpuEffectOp::MultiPassShader {
@@ -198,7 +199,7 @@ impl EffectRegistry {
 
         // 2. Fallback to single-pass WGSL (inline node shader or single-pass package `wgsl`).
         if let Some(wgsl) = inline_or_asset_wgsl.or_else(|| desc.and_then(|d| d.wgsl.clone())) {
-            let extra = pack_params(desc, &effect.params);
+            let extra = pack_params(desc, &effect.params, px_scale);
             return vec![GpuEffectOp::CustomShader { wgsl, mix, extra }];
         }
 
@@ -375,14 +376,14 @@ fn param_f32(params: &HashMap<String, ParamValue>, key: &str, default: f32) -> f
     }
 }
 
-fn pack_value(val: &ParamValue, extra: &mut [f32; 16], idx: &mut usize) {
+fn pack_value_scaled(val: &ParamValue, extra: &mut [f32; 16], idx: &mut usize, scale: f32) {
     match val {
         ParamValue::Float(v) if *idx < 16 => {
-            extra[*idx] = *v;
+            extra[*idx] = *v * scale;
             *idx += 1;
         }
         ParamValue::Int(v) if *idx < 16 => {
-            extra[*idx] = *v as f32;
+            extra[*idx] = (*v as f32) * scale;
             *idx += 1;
         }
         ParamValue::Bool(b) if *idx < 16 => {
@@ -390,8 +391,8 @@ fn pack_value(val: &ParamValue, extra: &mut [f32; 16], idx: &mut usize) {
             *idx += 1;
         }
         ParamValue::Vec2(v) if *idx + 2 <= 16 => {
-            extra[*idx] = v.x;
-            extra[*idx + 1] = v.y;
+            extra[*idx] = v.x * scale;
+            extra[*idx + 1] = v.y * scale;
             *idx += 2;
         }
         ParamValue::Vec4(v) if *idx + 4 <= 16 => {
@@ -411,16 +412,31 @@ fn pack_value(val: &ParamValue, extra: &mut [f32; 16], idx: &mut usize) {
     }
 }
 
+fn pack_value(val: &ParamValue, extra: &mut [f32; 16], idx: &mut usize) {
+    pack_value_scaled(val, extra, idx, 1.0);
+}
+
 fn pack_params(
     desc: Option<&EffectDescriptor>,
     params: &HashMap<String, ParamValue>,
+    px_scale: f32,
 ) -> [f32; 16] {
     let mut extra = [0.0_f32; 16];
     let mut idx = 0usize;
+    let safe_scale = if px_scale.is_finite() && px_scale > 0.0 {
+        px_scale
+    } else {
+        1.0
+    };
     if let Some(d) = desc {
         for schema in &d.params {
             let val = params.get(&schema.key).unwrap_or(&schema.default);
-            pack_value(val, &mut extra, &mut idx);
+            let s = if schema.unit.as_deref() == Some("px") {
+                safe_scale
+            } else {
+                1.0
+            };
+            pack_value_scaled(val, &mut extra, &mut idx, s);
         }
         return extra;
     }

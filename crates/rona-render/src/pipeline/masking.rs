@@ -254,7 +254,7 @@ pub(crate) fn composite_gpu_masked_item<'f>(
         HeldTarget::Vello(s)
     };
 
-    let blur_scale = ((sx_scale + sy_scale) * 0.5).max(0.01);
+    let blur_scale = (sx_scale * sy_scale).sqrt().max(0.0);
     let mut gpu_masks: Vec<GpuMaskLayer> = Vec::with_capacity(item.masks.len());
     for resolved_mask in &item.masks {
         let doc_feather = resolved_mask.feather.max(0.0);

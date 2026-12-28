@@ -231,7 +231,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             }
 
             let doc_feather = resolved_mask.feather.max(0.0);
-            let blur_scale = ((sx_scale + sy_scale) * 0.5).max(0.01);
+            let blur_scale = (sx_scale * sy_scale).sqrt().max(0.0);
             let scaled_feather = doc_feather * blur_scale;
 
             if scaled_feather > 0.5 {
@@ -441,8 +441,6 @@ pub(crate) fn draw_item_into_scene<'f>(
             engine,
             out_w,
             out_h,
-            sx_scale,
-            sy_scale,
             &mut gpu_accum,
         );
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
@@ -690,8 +688,6 @@ pub(crate) fn draw_item_into_scene<'f>(
                     engine,
                     out_w,
                     out_h,
-                    sx_scale,
-                    sy_scale,
                     &mut gpu_accum,
                 );
 
@@ -788,8 +784,6 @@ pub(crate) fn draw_item_into_scene<'f>(
                 cache,
                 out_w,
                 out_h,
-                sx_scale,
-                sy_scale,
                 text_item_op,
                 text_accum,
             );
@@ -874,8 +868,6 @@ pub(crate) fn draw_item_into_scene<'f>(
                     engine,
                     out_w,
                     out_h,
-                    sx_scale,
-                    sy_scale,
                     &mut gpu_accum,
                 );
                 for st in &item.style.strokes {
@@ -1036,8 +1028,6 @@ pub(crate) fn draw_item_into_scene<'f>(
                         engine,
                         out_w,
                         out_h,
-                        sx_scale,
-                        sy_scale,
                         &mut gpu_accum,
                     );
                     for st in &item.style.strokes {
