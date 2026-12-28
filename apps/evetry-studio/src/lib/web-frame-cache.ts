@@ -223,7 +223,7 @@ class WebHybridFrameCache {
         this.opfsEntries.delete(oldestKey);
         if (removed) {
           this.opfsBytes = Math.max(0, this.opfsBytes - removed.byteSize);
-          void dir.removeEntry(removed.fileName).catch(() => {});
+          await dir.removeEntry(removed.fileName).catch(() => {});
         }
       }
     } catch {

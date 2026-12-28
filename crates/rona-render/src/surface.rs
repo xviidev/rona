@@ -463,6 +463,10 @@ pub struct SurfacePresenter {
     pending_readback: Option<PendingReadback>,
     #[cfg(target_arch = "wasm32")]
     export_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
+    #[cfg(target_arch = "wasm32")]
+    preview_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
+    #[cfg(target_arch = "wasm32")]
+    preview_tex: Option<(TexSlot, wgpu::BindGroup)>,
 }
 
 impl SurfacePresenter {
@@ -732,6 +736,10 @@ impl SurfacePresenter {
             pending_readback: None,
             #[cfg(target_arch = "wasm32")]
             export_surface: None,
+            #[cfg(target_arch = "wasm32")]
+            preview_surface: None,
+            #[cfg(target_arch = "wasm32")]
+            preview_tex: None,
         })
     }
 
@@ -1353,6 +1361,97 @@ impl SurfacePresenter {
     #[cfg(target_arch = "wasm32")]
     pub fn clear_export_target(&mut self) {
         self.export_surface = None;
+    }
+
+    /// Attaches a tiny dedicated offscreen `wgpu::Surface` for zero-CPU WebGPU package previews
+    /// (shape, element, effect, transition, animation, text, subtitle) without disturbing the viewport.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_preview_target<W>(
+        &mut self,
+        target: W,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError>
+    where
+        W: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        let surface = self._instance.create_surface(target).map_err(|e| {
+            RenderError::GpuUnavailable(format!("create preview surface failed: {e}"))
+        })?;
+        let mut cfg = self.config.clone();
+        cfg.width = width.max(1);
+        cfg.height = height.max(1);
+        surface.configure(&self.device, &cfg);
+        self.preview_surface = Some((surface, cfg));
+        Ok(())
+    }
+
+    /// Ensures a dedicated tiny offscreen texture for WebGPU package previews and returns its view.
+    #[cfg(target_arch = "wasm32")]
+    pub fn ensure_preview_texture(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_alloc = match self.preview_tex.as_ref() {
+            Some((slot, _)) => slot.width != w || slot.height != h,
+            None => true,
+        };
+        if needs_alloc {
+            let slot = Self::alloc_tex_slot(&self.device, "rona_preview_tex", w, h);
+            let bg = Self::create_blit_bind_group(
+                &self.device,
+                &self.blit_bgl,
+                &slot.view,
+                &self.overlay_slot.view,
+                &self.sampler,
+                &self.uniform_buf,
+            );
+            self.preview_tex = Some((slot, bg));
+        }
+        &self.preview_tex.as_ref().expect("preview_tex allocated").0.view
+    }
+
+    /// Blits the dedicated `preview_tex` onto the attached offscreen preview `<canvas>` surface.
+    #[cfg(target_arch = "wasm32")]
+    pub fn present_preview(&mut self, width: u32, height: u32) -> Result<bool, RenderError> {
+        let Some((surface, cfg)) = self.preview_surface.as_mut() else {
+            return Ok(false);
+        };
+        let Some((_, blit_bg)) = self.preview_tex.as_ref() else {
+            return Ok(false);
+        };
+        let w = width.max(1);
+        let h = height.max(1);
+        if cfg.width != w || cfg.height != h {
+            cfg.width = w;
+            cfg.height = h;
+            surface.configure(&self.device, cfg);
+        }
+        let params = PresentParams {
+            viewport_rect: [0.0, 0.0, w as f32, h as f32],
+            scene_rect: [0.0, 0.0, w as f32, h as f32],
+            canvas_rect: [0.0, 0.0, w as f32, h as f32],
+            scene_bg_rgba: [0.055, 0.055, 0.067, 1.0],
+            stage_bg_rgba: [0.055, 0.055, 0.067, 1.0],
+            dpr: 1.0,
+            show_canvas: true,
+            show_overlay: false,
+            handles: [GizmoHandleGpu::default(); MAX_SDF_GIZMO_HANDLES],
+            handle_count: 0,
+        };
+        Self::blit_onto_surface(
+            surface,
+            cfg,
+            &self.device,
+            &self.queue,
+            &self.blit_pipeline,
+            blit_bg,
+            &self.uniform_buf,
+            self.is_srgb_surface,
+            true,
+            false,
+            params,
+        )?;
+        Ok(true)
     }
 
     /// Blits the current GPU canvas texture onto the attached offscreen export surface.

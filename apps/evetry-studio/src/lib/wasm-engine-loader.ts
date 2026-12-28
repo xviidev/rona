@@ -75,6 +75,14 @@ interface RawRonaWasmEngine {
   attach_export_canvas?(canvas: HTMLCanvasElement, width: number, height: number): void;
   detach_export_canvas?(): void;
   render_export_frame(time_secs: number, out_w: number, out_h: number): void;
+  attach_preview_canvas?(canvas: HTMLCanvasElement, width: number, height: number): void;
+  render_package_preview_to_canvas?(
+    kind: string,
+    id: string,
+    progress: number,
+    width: number,
+    height: number
+  ): void;
   ram_cache_ranges_json?(): string;
   is_frame_cached?(): boolean;
   playback_cache_meta_json?(): string;
@@ -252,6 +260,8 @@ function resetVideoStream(entry: WebVideoSinkEntry): void {
     void iter.return?.(undefined as never).catch(() => {});
   }
 }
+
+const createdAssetUrls = new Map<string, string>();
 
 function resetAllVideoStreams(): void {
   for (const entry of webVideoSinks.values()) {
@@ -533,6 +543,7 @@ async function importBrowserMediaToWasm(
   let latestState: StudioState | null = null;
   for (const f of files) {
     const url = URL.createObjectURL(f);
+    createdAssetUrls.set(assetId, url);
     const kind = inferMediaKind(f);
     const assetId = crypto.randomUUID();
     const probed = await probeWebMediaWithMediabunny(f, url).catch(() => ({
@@ -546,7 +557,11 @@ async function importBrowserMediaToWasm(
     if (kind === "image") {
       try {
         const bmp = await createImageBitmap(f);
-        engine.push_image_bitmap(assetId, bmp);
+        try {
+          engine.push_image_bitmap(assetId, bmp);
+        } finally {
+          bmp.close();
+        }
       } catch (err) {
         console.warn("[Evetry Studio] push_image_bitmap failed:", err);
       }
@@ -1167,7 +1182,14 @@ export async function mountWebGpuRonaEngine(
               }
             }
           }
-        } else if (
+        } else if (cmd === "remove_media_asset" && typeof args?.assetId === "string") {
+          const prevUrl = createdAssetUrls.get(args.assetId);
+          if (prevUrl) {
+            URL.revokeObjectURL(prevUrl);
+            createdAssetUrls.delete(args.assetId);
+          }
+        }
+        if (
           parsed &&
           typeof parsed === "object" &&
           "clock" in (parsed as Record<string, unknown>) &&
@@ -1183,6 +1205,63 @@ export async function mountWebGpuRonaEngine(
         // Zero-CPU WebGPU mode presents directly to <canvas> surface via presentNativeFrame
         return Promise.resolve(new ArrayBuffer(0));
       },
+      renderPackagePreview: (() => {
+        let previewWebGpuCanvas: HTMLCanvasElement | null = null;
+        let preview2dCanvas: HTMLCanvasElement | null = null;
+        let preview2dCtx: CanvasRenderingContext2D | null = null;
+        let previewAttached = false;
+        let queue: Promise<Uint8Array | null> = Promise.resolve(null);
+
+        return (
+          kind: string,
+          id: string,
+          progress: number,
+          width: number,
+          height: number
+        ): Promise<Uint8Array | null> => {
+          const w = Math.max(32, Math.min(320, Math.round(width || 120)));
+          const h = Math.max(24, Math.min(240, Math.round(height || 76)));
+          const run = async (): Promise<Uint8Array | null> => {
+            if (
+              typeof engine.attach_preview_canvas !== "function" ||
+              typeof engine.render_package_preview_to_canvas !== "function"
+            ) {
+              return null;
+            }
+            if (!previewWebGpuCanvas) {
+              previewWebGpuCanvas = document.createElement("canvas");
+              previewWebGpuCanvas.width = w;
+              previewWebGpuCanvas.height = h;
+            }
+            if (!previewAttached) {
+              engine.attach_preview_canvas(previewWebGpuCanvas, w, h);
+              previewAttached = true;
+            }
+            if (previewWebGpuCanvas.width !== w || previewWebGpuCanvas.height !== h) {
+              previewWebGpuCanvas.width = w;
+              previewWebGpuCanvas.height = h;
+            }
+            engine.render_package_preview_to_canvas(kind, id, progress, w, h);
+            if (!preview2dCanvas) {
+              preview2dCanvas = document.createElement("canvas");
+              preview2dCtx = preview2dCanvas.getContext("2d", { willReadFrequently: true });
+            }
+            if (!preview2dCtx) return null;
+            if (preview2dCanvas.width !== w || preview2dCanvas.height !== h) {
+              preview2dCanvas.width = w;
+              preview2dCanvas.height = h;
+            }
+            preview2dCtx.clearRect(0, 0, w, h);
+            preview2dCtx.drawImage(previewWebGpuCanvas, 0, 0, w, h);
+            const img = preview2dCtx.getImageData(0, 0, w, h);
+            return new Uint8Array(img.data.buffer);
+          };
+          const next = queue.then(run, run);
+          queue = next.catch(() => null);
+          return next;
+        };
+      })(),
+
       getViewportBackend(): Promise<ViewportBackendInfo> {
         return Promise.resolve(backendInfo);
       },

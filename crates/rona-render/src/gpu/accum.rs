@@ -282,10 +282,10 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let ow = out_w.max(1);
         let oh = out_h.max(1);
-        let rw = roi_w.max(1);
-        let rh = roi_h.max(1);
+        let rw = roi_w.clamp(1, ow);
+        let rh = roi_h.clamp(1, oh);
         let _op = self.lock_op();
-        self.ensure_pool(ow.max(rw), oh.max(rh))?;
+        self.ensure_pool(ow, oh)?;
         let mut guard = self
             .pool
             .lock()

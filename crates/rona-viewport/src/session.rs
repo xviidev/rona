@@ -2266,6 +2266,44 @@ impl ViewportSession {
         renderer.resize(doc_w, doc_h, doc_w, doc_h);
         res.map_err(|msg| ViewportError::Render(rona_render::RenderError::Gpu(msg)))
     }
+
+    /// Releases temporary GPU scratch pools & caches held by the headless viewport renderer
+    /// (e.g. right before starting a separate headless export `RenderContext`).
+    pub fn trim_scratch_buffers(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.trim_memory();
+        }
+    }
+
+    /// Zero-CPU WebGPU variant: merender preview paket langsung ke `wgpu::TextureView`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_package_preview_to_texture(
+        &mut self,
+        catalog: &rona_base::PackageCatalog,
+        kind: &str,
+        id: &str,
+        progress: f32,
+        width: u32,
+        height: u32,
+        target_view: &rona_render::wgpu::TextureView,
+    ) -> Result<(), ViewportError> {
+        let _ = self.ensure_headless_renderer()?;
+        let doc_w = self.scene.width.max(1);
+        let doc_h = self.scene.height.max(1);
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        let res = crate::preview::render_package_preview_to_texture(
+            renderer,
+            catalog,
+            kind,
+            id,
+            progress,
+            width,
+            height,
+            target_view,
+        );
+        renderer.resize(doc_w, doc_h, doc_w, doc_h);
+        res.map_err(|msg| ViewportError::Render(rona_render::RenderError::Gpu(msg)))
+    }
 }
 
 #[derive(Clone, Copy)]

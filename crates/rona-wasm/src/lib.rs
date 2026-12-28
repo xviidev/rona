@@ -529,19 +529,72 @@ impl RonaWasmEngine {
         self.presenter.clear_export_target();
     }
 
-    /// Merender real GPU preview (RGBA8) untuk paket transisi, efek, atau animasi.
-    pub fn render_package_preview(
+    /// Attaches a tiny dedicated offscreen `<canvas>` for zero-CPU WebGPU package previews.
+    pub fn attach_preview_canvas(
+        &mut self,
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.presenter
+            .set_preview_target(
+                wgpu::SurfaceTarget::Canvas(canvas),
+                width.clamp(32, 320),
+                height.clamp(24, 240),
+            )
+            .map_err(|e| JsValue::from_str(&format!("attach_preview_canvas failed: {e}")))
+    }
+
+    /// Zero-CPU WebGPU package preview: renders any package (`transition`, `effect`, `animation`,
+    /// `shape`, `element`, `text`, `subtitle`) directly onto the attached preview `<canvas>`.
+    pub fn render_package_preview_to_canvas(
         &mut self,
         kind: &str,
         id: &str,
         progress: f32,
         width: u32,
         height: u32,
+    ) -> Result<(), JsValue> {
+        let w = width.clamp(32, 320);
+        let h = height.clamp(24, 240);
+        let is_reel = self.active_mode == "reel";
+        let slot = if is_reel {
+            self.reel.as_mut().unwrap_or(&mut self.forma)
+        } else {
+            &mut self.forma
+        };
+        let target_view = self.presenter.ensure_preview_texture(w, h);
+        slot.core
+            .session
+            .render_package_preview_to_texture(
+                &slot.core.catalog,
+                kind,
+                id,
+                progress,
+                w,
+                h,
+                target_view,
+            )
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.presenter
+            .present_preview(w, h)
+            .map_err(|e| JsValue::from_str(&format!("present_preview failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Legacy synchronous RGBA8 preview is unsafe on WebGPU `wasm32` main thread (uses `PollType::Wait`).
+    /// Use `attach_preview_canvas` + `render_package_preview_to_canvas` instead.
+    pub fn render_package_preview(
+        &mut self,
+        _kind: &str,
+        _id: &str,
+        _progress: f32,
+        _width: u32,
+        _height: u32,
     ) -> Result<Vec<u8>, JsValue> {
-        self.active_slot_mut()
-            .core
-            .render_package_preview(kind, id, progress, width, height)
-            .map_err(|e| JsValue::from_str(&e))
+        Err(JsValue::from_str(
+            "render_package_preview (sync RGBA readback) is unsupported on WebGPU; use render_package_preview_to_canvas.",
+        ))
     }
 
     pub fn render_export_frame(

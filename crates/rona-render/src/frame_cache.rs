@@ -157,12 +157,23 @@ pub struct HybridFrameCache {
 
 impl HybridFrameCache {
     pub fn new() -> Self {
-        let base_dir = std::env::var_os("LOCALAPPDATA")
+        let root_dir = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("EvetryStudio")
-            .join("frame_cache")
-            .join(format!("pid_{}", std::process::id()));
+            .join("frame_cache");
+        let cur_pid_name = format!("pid_{}", std::process::id());
+        // Bersihkan folder cache yatim dari sesi lama / crash agar tidak menumpuk di SSD.
+        if let Ok(entries) = std::fs::read_dir(&root_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("pid_") && name_str != cur_pid_name {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let base_dir = root_dir.join(cur_pid_name);
         let state = Arc::new(Mutex::new(CacheState::new(base_dir.clone())));
         let worker_state = Arc::clone(&state);
         let (tx, rx) = mpsc::sync_channel::<CompressJob>(4);

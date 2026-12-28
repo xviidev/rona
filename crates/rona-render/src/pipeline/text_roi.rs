@@ -104,8 +104,12 @@ fn try_composite_cached_layer_quad<'f>(
 
     let tex_w = (local_w * raster_scale as f64).ceil() as u32;
     let tex_h = (local_h * raster_scale as f64).ceil() as u32;
+    // Never exceed the active pool dimensions `(out_w, out_h)` so cached-layer rasterization
+    // never triggers a global `GpuSurfacePool` reallocation (which can OOM during async export).
     if tex_w < 2
         || tex_h < 2
+        || tex_w > out_w
+        || tex_h > out_h
         || tex_w > MAX_CACHED_LAYER_DIM
         || tex_h > MAX_CACHED_LAYER_DIM
         || (tex_w as u64) * (tex_h as u64) > MAX_CACHED_LAYER_PIXELS
@@ -149,6 +153,7 @@ fn try_composite_cached_layer_quad<'f>(
             tex_w,
             tex_h,
             None,
+            None,
             out_w,
             out_h,
             quad,
@@ -176,6 +181,66 @@ fn try_composite_cached_layer_quad<'f>(
 
     let raster_tr = Affine::scale_non_uniform(tex_w as f64 / local_w, tex_h as f64 / local_h)
         * Affine::translate((hw, hh));
+
+    // If this text node has blurred drop shadows (e.g. subtitle presets with shadow_blur > 0.5),
+    // rasterize the shadow silhouette separately in local ROI space so the GPU applies real
+    // Gaussian blur ONCE on cache miss and caches the combined shadow+text texture in VRAM!
+    let mut local_shadow_scene_opt: Option<(vello::Scene, f32)> = None;
+    if matches!(local_item.content, ResolvedContent::Text(_)) {
+        let blurred_shadows: Vec<rona_core::ResolvedShadow> = local_item
+            .style
+            .shadows
+            .iter()
+            .filter(|sh| !sh.inset && sh.blur > 0.5)
+            .cloned()
+            .collect();
+        if !blurred_shadows.is_empty() {
+            let max_blur = blurred_shadows
+                .iter()
+                .map(|sh| sh.blur)
+                .fold(0.0_f32, f32::max);
+            let blur_px = (max_blur * raster_scale).max(0.5);
+            let mut sh_scene = vello::Scene::new();
+            for sh in &blurred_shadows {
+                let mut sh_item = local_item.clone();
+                sh_item.style.shadows.clear();
+                sh_item.style.strokes.clear();
+                sh_item.style.fills = vec![rona_core::Paint::Solid(sh.color.clone())];
+                if let ResolvedContent::Text(ref mut sdoc) = sh_item.content {
+                    sdoc.background = None;
+                    sdoc.stroke = None;
+                    for sp in &mut sdoc.spans {
+                        sp.fill = rona_core::Paint::Solid(sh.color.clone());
+                        sp.stroke = None;
+                        sp.background = None;
+                        sp.drop_shadow = None;
+                    }
+                }
+                let sh_tr = raster_tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
+                draw_item_into_scene(
+                    &mut sh_scene,
+                    &sh_item,
+                    doc_w,
+                    doc_h,
+                    tex_w,
+                    tex_h,
+                    raster_scale,
+                    raster_scale,
+                    Some(sh_tr),
+                    assets,
+                    frames,
+                    engine,
+                    fonts,
+                    cache,
+                    1.0,
+                    None,
+                );
+            }
+            local_item.style.shadows.retain(|sh| sh.inset || sh.blur <= 0.5);
+            local_shadow_scene_opt = Some((sh_scene, blur_px));
+        }
+    }
+
     let mut local_scene = vello::Scene::new();
     draw_item_into_scene(
         &mut local_scene,
@@ -195,11 +260,15 @@ fn try_composite_cached_layer_quad<'f>(
         1.0,
         None,
     );
+    let shadow_arg = local_shadow_scene_opt
+        .as_ref()
+        .map(|(sc, br)| (sc, *br));
     engine.gpu_accum_composite_cached_layer(
         cache_key,
         tex_w,
         tex_h,
         Some(&local_scene),
+        shadow_arg,
         out_w,
         out_h,
         quad,
@@ -247,16 +316,21 @@ pub(crate) fn try_composite_text_roi<'f>(
     if doc.path.is_some() || item.style.warp.as_ref().is_some_and(|w| w.is_valid()) {
         return Ok(false);
     }
-    // Never route blurred text shadows through `draw_item_into_scene(..., None)`, which would
-    // disable GPU Gaussian blur and render razor-sharp unblurred shadows.
-    let has_blurred_shadow = item.style.shadows.iter().any(|sh| sh.blur > 0.5)
-        || doc
-            .spans
-            .iter()
-            .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5));
-    if has_blurred_shadow {
+    // Span-level blurred shadows fall back to full draw_text_doc_into_scene; node-level
+    // blurred shadows (used by all subtitle presets) are now cached via `try_composite_cached_layer_quad`
+    // with real tight-ROI GPU Gaussian blur on cache miss (0 re-blur on subsequent frames!).
+    let has_span_blurred_shadow = doc
+        .spans
+        .iter()
+        .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5));
+    if has_span_blurred_shadow {
         return Ok(false);
     }
+    let has_blurred_shadow = item.style.shadows.iter().any(|sh| !sh.inset && sh.blur > 0.5);
+    let is_karaoke_transitioning = doc
+        .spans
+        .iter()
+        .any(|sp| sp.active_progress > 0.001 && sp.active_progress < 0.999);
 
     let tr = if let Some(ptr) = parent_tr {
         ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, assets.elements, fonts, cache)
@@ -276,7 +350,7 @@ pub(crate) fn try_composite_text_roi<'f>(
 
     // Fast path 1: 100% GPU Glyph Atlas (1 instanced RenderPass draw call, 0 Vello!).
     // Works on BOTH opaque `accum` (direct HW blend) and transparent `accum` (e.g. `overlay_cache`).
-    if item.style.blend_mode == BlendMode::Normal {
+    if !has_blurred_shadow && item.style.blend_mode == BlendMode::Normal {
         if *gpu_accum.scene_has_content {
             gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
         }
@@ -345,14 +419,16 @@ pub(crate) fn try_composite_text_roi<'f>(
     let hh = bh * 0.5 + pad;
 
     // Fast path 2: Transform-Invariant Per-Node VRAM Layer Cache (0 Vello re-raster on slide/scale/rotate/fade!)
-    if try_composite_cached_layer_quad(
+    // Skip caching 1-frame transient karaoke transitions so VRAM doesn't churn during async export.
+    if !is_karaoke_transitioning
+        && try_composite_cached_layer_quad(
         item, hw, hh, tr, doc_w, doc_h, out_w, out_h, sx_scale, sy_scale, assets, frames, engine,
         fonts, cache, &[], opacity, scene, gpu_accum,
     )? {
         return Ok(true);
     }
 
-    if item.style.blend_mode != BlendMode::Normal {
+    if has_blurred_shadow || item.style.blend_mode != BlendMode::Normal {
         return Ok(false);
     }
 

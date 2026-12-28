@@ -18,6 +18,7 @@ import {
   PanelTabs,
   PanelTitle,
 } from "@/components/ui/panel";
+import { GpuPackagePreview } from "@/components/ui/gpu-package-preview";
 import { PreviewGridCard } from "@/components/ui/preview-card";
 import { RonaSelect } from "@/components/ui/select";
 import { StackedSliderRow } from "@/components/ui/slider";
@@ -245,43 +246,6 @@ function buildSubtitlePatch(
   return patch;
 }
 
-function TextPresetPreview({ preset }: { preset: TextPresetDescriptor }) {
-  const hasStroke = Boolean(preset.stroke_hex && (preset.stroke_width ?? 0) > 0);
-  const hasShadow = Boolean(preset.shadow_hex && (preset.shadow_blur ?? 0) > 0);
-  const textShadowParts: string[] = [];
-  if (hasStroke && preset.stroke_hex) {
-    textShadowParts.push(
-      `-1px 0 ${preset.stroke_hex}`,
-      `1px 0 ${preset.stroke_hex}`,
-      `0 -1px ${preset.stroke_hex}`,
-      `0 1px ${preset.stroke_hex}`
-    );
-  }
-  if (hasShadow && preset.shadow_hex) {
-    textShadowParts.push(`0 2px 5px ${preset.shadow_hex}`);
-  }
-
-  return (
-    <div className="flex h-full w-full items-center justify-center bg-[#121218] px-2">
-      <span
-        style={{
-          fontFamily: preset.font_family || "Inter, sans-serif",
-          fontWeight: preset.font_weight || 700,
-          fontStyle: preset.italic ? "italic" : "normal",
-          color: preset.fill_hex || "#FFFFFF",
-          backgroundColor: preset.bg_hex || "transparent",
-          borderRadius: preset.bg_hex ? `${Math.min(preset.bg_radius ?? 8, 999)}px` : undefined,
-          padding: preset.bg_hex ? "2px 9px" : undefined,
-          textTransform: preset.uppercase ? "uppercase" : "none",
-          textShadow: textShadowParts.length > 0 ? textShadowParts.join(", ") : undefined,
-        }}
-        className="text-[16px] leading-none tracking-tight select-none"
-      >
-        Aa
-      </span>
-    </div>
-  );
-}
 
 /**
  * Panel kiri Teks & Subtitle — port 1:1 dari `crates/rona-app/src/views/reel/panels/text.rs`:
@@ -302,6 +266,8 @@ export function TextPanel({
   onOpenAiSettings,
 }: TextPanelProps) {
   const [activeTab, setActiveTab] = useState<LeftTextTab>("text");
+  const [hoveredTextId, setHoveredTextId] = useState<string | null>(null);
+  const [hoveredSubId, setHoveredSubId] = useState<string | null>(null);
   const [textCategory, setTextCategory] = useState<string>("all");
 
   // Subtitle draft state
@@ -601,8 +567,17 @@ export function TextPanel({
                   key={preset.id}
                   label={preset.label}
                   badge={preset.anim_in ? "Anim" : undefined}
+                  onHoverChange={(h) => setHoveredTextId(h ? preset.id : null)}
                   onPress={() => onAddNode(preset.id, preset.label)}
-                  preview={<TextPresetPreview preset={preset} />}
+                  preview={
+                    <GpuPackagePreview
+                      kind="text"
+                      id={preset.id}
+                      hovered={hoveredTextId === preset.id}
+                      width={120}
+                      height={76}
+                    />
+                  }
                 />
               ))}
             </div>
@@ -679,26 +654,26 @@ export function TextPanel({
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-2 gap-2">
                 {subtitlePresets.map((preset) => {
                   const isSel = preset.id === activeSubPreset.id;
                   return (
-                    <button
+                    <PreviewGridCard
                       key={preset.id}
-                      type="button"
-                      onClick={() => handleSelectSubtitlePreset(preset)}
-                      className={`flex cursor-pointer flex-col gap-1 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
-                        isSel
-                          ? "border-[#f4f4f5] bg-[#1c1c22]"
-                          : "border-[#23232a] bg-[#141418] hover:border-[#34343e] hover:bg-[#18181f]"
-                      }`}
-                    >
-                      <div className="flex items-center gap-1 text-[11px] font-bold leading-none">
-                        <span style={{ color: preset.text_hex }}>TEKS</span>
-                        <span style={{ color: preset.active_hex }}>AKTIF</span>
-                      </div>
-                      <span className="truncate text-[10px] text-[#a1a1aa]">{preset.label}</span>
-                    </button>
+                      label={preset.label}
+                      selected={isSel}
+                      onHoverChange={(h) => setHoveredSubId(h ? preset.id : null)}
+                      onPress={() => handleSelectSubtitlePreset(preset)}
+                      preview={
+                        <GpuPackagePreview
+                          kind="subtitle"
+                          id={preset.id}
+                          hovered={hoveredSubId === preset.id}
+                          width={120}
+                          height={64}
+                        />
+                      }
+                    />
                   );
                 })}
               </div>

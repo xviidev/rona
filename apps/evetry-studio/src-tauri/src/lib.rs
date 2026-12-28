@@ -481,10 +481,29 @@ fn remove_media_asset(asset_id: String, state: State<'_, AppState>) -> Result<Va
     ctrl.remove_media_asset(&asset_id)
 }
 
+/// Membebaskan VRAM RAM-preview cache & scratch GPU pool kedua editor sebelum export dimulai.
+fn release_export_vram(
+    editors: &mut MultiEditorState,
+    native: &State<'_, NativeViewportState>,
+) {
+    editors.forma.session.trim_scratch_buffers();
+    editors.reel.session.trim_scratch_buffers();
+    if let Ok(mut rt) = native.0.lock() {
+        if let Some(presenter) = rt.presenter.as_mut() {
+            presenter.clear_ram_cache();
+        }
+    }
+}
+
 #[tauri::command]
-async fn export_png(path: String, state: State<'_, AppState>) -> Result<String, String> {
+async fn export_png(
+    path: String,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<String, String> {
     let snap = {
-        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        release_export_vram(&mut editors, &native);
         let ctrl = editors.active();
         ctrl.export_snapshot()
     };
@@ -777,9 +796,11 @@ async fn export_image_sequence(
     dir: String,
     app: AppHandle,
     state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
 ) -> Result<Value, String> {
     let snap = {
-        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        release_export_vram(&mut editors, &native);
         let ctrl = editors.active();
         ctrl.export_snapshot()
     };
@@ -884,9 +905,11 @@ async fn export_mp4(
     path: String,
     app: AppHandle,
     state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
 ) -> Result<String, String> {
     let snap = {
-        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        release_export_vram(&mut editors, &native);
         let ctrl = editors.active();
         ctrl.export_snapshot()
     };
@@ -906,9 +929,11 @@ async fn export_image(
     path: String,
     options: studio::ImageExportParams,
     state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
 ) -> Result<String, String> {
     let snap = {
-        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        release_export_vram(&mut editors, &native);
         editors.active().export_snapshot()
     };
     tauri::async_runtime::spawn_blocking(move || studio::run_export_image(snap, &path, options))
@@ -924,15 +949,11 @@ async fn export_video(
     state: State<'_, AppState>,
     native: State<'_, NativeViewportState>,
 ) -> Result<String, String> {
-    // Bebaskan VRAM RAM-preview cache sebelum GPU export + hardware encoder berjalan
-    // agar tidak memicu VRAM paging / kontensi bandwidth GPU.
-    if let Ok(mut rt) = native.0.lock() {
-        if let Some(presenter) = rt.presenter.as_mut() {
-            presenter.clear_ram_cache();
-        }
-    }
+    // Bebaskan VRAM RAM-preview cache & scratch GPU pool kedua editor sebelum export dimulai
+    // agar tidak memicu VRAM paging / Out of Memory di GPU.
     let snap = {
-        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        release_export_vram(&mut editors, &native);
         editors.active().export_snapshot()
     };
     let app_cb = app.clone();

@@ -1053,11 +1053,13 @@ export interface ScriptValidationResult {
 }
 
 export type PackagePreviewKind =
-  | "effect"
   | "transition"
+  | "effect"
   | "animation"
   | "shape"
-  | "element";
+  | "element"
+  | "text"
+  | "subtitle";
 
 export interface ScriptRunResult {
   ok: boolean;

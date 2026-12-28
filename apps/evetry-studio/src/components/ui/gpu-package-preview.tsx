@@ -23,7 +23,7 @@ function putCached(key: string, img: ImageData) {
 }
 
 export interface GpuPackagePreviewProps {
-  kind: "transition" | "effect" | "animation" | "shape" | "element";
+  kind: "transition" | "effect" | "animation" | "shape" | "element" | "text" | "subtitle";
   id: string;
   hovered: boolean;
   width?: number;
@@ -89,7 +89,8 @@ export function GpuPackagePreview({
       };
     }
 
-    const idleStep = Math.round(HOVER_STEPS * 0.45);
+    const idleRatio = kind === "text" ? 0.85 : kind === "subtitle" ? 0.65 : 0.45;
+    const idleStep = Math.round(HOVER_STEPS * idleRatio);
     if (!hovered) {
       void drawStep(idleStep);
       return () => {

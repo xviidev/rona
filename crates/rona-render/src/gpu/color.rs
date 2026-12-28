@@ -528,6 +528,7 @@ impl GpuEngine {
         tex_w: u32,
         tex_h: u32,
         scene_if_miss: Option<&vello::Scene>,
+        shadow_blur_if_miss: Option<(&vello::Scene, f32)>,
         out_w: u32,
         out_h: u32,
         quad: VideoQuadParams,
@@ -536,8 +537,8 @@ impl GpuEngine {
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
-        const MAX_LAYER_CACHE_ENTRIES: usize = 64;
-        const MAX_LAYER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_LAYER_CACHE_ENTRIES: usize = 24;
+        const MAX_LAYER_CACHE_BYTES: u64 = 24 * 1024 * 1024;
 
         let tw = tex_w.max(1);
         let th = tex_h.max(1);
@@ -586,7 +587,144 @@ impl GpuEngine {
                 th,
                 wgpu::TextureFormat::Rgba8Unorm,
             );
-            {
+            if let Some((sh_scene, blur_r)) = shadow_blur_if_miss {
+                // Pass 1: Render shadow silhouette into Vello target, blur in-place, copy -> aux_tex,
+                // and SUBMIT BEFORE rendering foreground `scene` (Vello submits immediately to queue
+                // and reuses the shared Vello target texture!).
+                let mut enc1 = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rona_cached_layer_shadow_pass1"),
+                    });
+                self.encode_vello_into_pixel_tex(
+                    &mut enc1,
+                    pool,
+                    sh_scene,
+                    tw,
+                    th,
+                    vello::peniko::Color::TRANSPARENT,
+                )?;
+                self.encode_filters_in_place(
+                    &mut enc1,
+                    pool,
+                    tw,
+                    th,
+                    &[GpuEffectOp::blur_op(blur_r)],
+                );
+                enc1.copy_texture_to_texture(
+                    pool.pixel_tex.tex.as_image_copy(),
+                    pool.aux_tex.tex.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.queue.submit(Some(enc1.finish()));
+
+                // Pass 2: Render crisp foreground into pixel_tex, composite over blurred shadow (aux_tex)
+                // into scratch_b (straight alpha), then convert straight -> premultiplied into `surf`
+                // so `hw_quad_blend` blends identically to Vello's premultiplied output!
+                let mut enc2 = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rona_cached_layer_shadow_pass2"),
+                    });
+                self.encode_vello_into_pixel_tex(
+                    &mut enc2,
+                    pool,
+                    scene,
+                    tw,
+                    th,
+                    vello::peniko::Color::TRANSPARENT,
+                )?;
+                let comp_off = super::SLOT_COMPOSITE * UNIFORM_STRIDE;
+                let params: [f32; 4] = [tw as f32, th as f32, 1.0, 0.0];
+                let clear_col: [f32; 4] = [0.0; 4];
+                self.queue
+                    .write_buffer(&pool.param_buf, comp_off, bytemuck::cast_slice(&params));
+                self.queue
+                    .write_buffer(&pool.extra_buf, comp_off, bytemuck::cast_slice(&clear_col));
+                let comp_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rona_cached_layer_shadow_comp_bg"),
+                    layout: &self.pipelines.composite.0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&pool.scratch_b.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&pool.aux_tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&pool.pixel_tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.pipelines.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &pool.param_buf,
+                                offset: comp_off,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &pool.extra_buf,
+                                offset: comp_off,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                    ],
+                });
+                {
+                    let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("rona_cached_layer_shadow_comp_pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.composite.1);
+                    pass.set_bind_group(0, &comp_bg, &[]);
+                    pass.dispatch_workgroups(tw.div_ceil(8), th.div_ceil(8), 1);
+                }
+                let s2p_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rona_cached_layer_s2p_bg"),
+                    layout: &self.pipelines.straight_to_premul_tex.0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&pool.scratch_b.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&surf.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &pool.param_buf,
+                                offset: comp_off,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                    ],
+                });
+                {
+                    let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("rona_cached_layer_s2p_pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.straight_to_premul_tex.1);
+                    pass.set_bind_group(0, &s2p_bg, &[]);
+                    pass.dispatch_workgroups(tw.div_ceil(8), th.div_ceil(8), 1);
+                }
+                self.queue.submit(Some(enc2.finish()));
+            } else {
                 let mut renderer = self
                     .vello_renderer
                     .lock()
