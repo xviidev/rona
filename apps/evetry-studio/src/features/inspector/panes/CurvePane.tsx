@@ -78,8 +78,8 @@ export function CurvePane({
             disabled={isDefault}
             onClick={() =>
               onPatchNode(layer.id, {
-                speed: 1,
-                ...(layer.kind === "video" ? { reversed: false } : {}),
+                media_speed: 1,
+                ...(layer.kind === "video" ? { video_reversed: false } : {}),
               })
             }
           />
@@ -94,14 +94,14 @@ export function CurvePane({
             step={5}
             unit="%"
             onChange={(pct) =>
-              onPatchNode(layer.id, { speed: Number((pct / 100).toFixed(2)) })
+              onPatchNode(layer.id, { media_speed: Number((pct / 100).toFixed(2)) })
             }
           />
           {layer.kind === "video" && (
             <InspectorRow label="Reverse Playback">
               <RonaSwitch
                 checked={Boolean(layer.video_reversed)}
-                onCheckedChange={(v) => onPatchNode(layer.id, { reversed: v })}
+                onCheckedChange={(v) => onPatchNode(layer.id, { video_reversed: v })}
               />
             </InspectorRow>
           )}

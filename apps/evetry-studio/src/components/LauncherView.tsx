@@ -14,7 +14,7 @@ interface LauncherViewProps {
   recent: RecentProjectEntry[];
   templates: TemplateEntry[];
   onStartMode: (mode: "forma" | "reel") => void;
-  onOpenProject: (path?: string) => void;
+  onOpenProject: (path?: string, mode?: "forma" | "reel") => void;
   onApplyTemplate: (templateId: string, mode: "forma" | "reel") => void;
 }
 
@@ -159,24 +159,41 @@ export function LauncherView({
               Proyek Terbaru
             </h2>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {recent.map((item) => (
-                <button
-                  key={item.path}
-                  type="button"
-                  onClick={() => onOpenProject(item.path)}
-                  className="flex cursor-pointer items-center justify-between rounded-[8px] border border-[#23232a] bg-[#141418] px-3.5 py-2.5 text-left transition-colors hover:border-[#fafafa]/40 hover:bg-[#191920]"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[12px] font-medium text-[#fafafa]">
-                      {item.name}
+              {recent.map((item) => {
+                const normalizedMode = (item.mode ?? "").trim().toLowerCase();
+                const entryMode: "forma" | "reel" | undefined =
+                  normalizedMode === "forma" || normalizedMode === "reel"
+                    ? normalizedMode
+                    : undefined;
+                const modeLabel =
+                  entryMode === "forma" ? "Forma" : entryMode === "reel" ? "Reel" : null;
+
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={() => onOpenProject(item.path, entryMode)}
+                    className="flex cursor-pointer items-center justify-between rounded-[8px] border border-[#23232a] bg-[#141418] px-3.5 py-2.5 text-left transition-colors hover:border-[#fafafa]/40 hover:bg-[#191920]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <div className="truncate text-[12px] font-medium text-[#fafafa]">
+                          {item.name}
+                        </div>
+                        {modeLabel && (
+                          <span className="shrink-0 rounded border border-[#23232a] bg-[#0e0e12] px-1 py-[1px] text-[9px] font-medium text-[#a1a1aa]">
+                            {modeLabel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[10.5px] text-[#71717a]">{item.path}</div>
                     </div>
-                    <div className="truncate text-[10.5px] text-[#71717a]">{item.path}</div>
-                  </div>
-                  <span className="shrink-0 pl-2 font-mono text-[10.5px] text-[#8a8a93]">
-                    {item.width}×{item.height}
-                  </span>
-                </button>
-              ))}
+                    <span className="shrink-0 pl-2 font-mono text-[10.5px] text-[#8a8a93]">
+                      {item.width}×{item.height}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

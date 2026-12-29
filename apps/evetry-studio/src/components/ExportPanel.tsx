@@ -160,17 +160,17 @@ export function ExportPanel({
       presentation={isMobile ? "sheet" : "side"}
       defaultDetent="full"
       className={isMobile ? "z-50" : undefined}
-      title="Ekspor"
+      title="Export"
       width={300}
       onClose={onClose}
-      closeTitle="Tutup panel ekspor"
+      closeTitle="Close export panel"
       headerRight={
         <span className="rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[#8a8a93]">
           {mode === "reel" ? "Reel" : "Forma"}
         </span>
       }
     >
-      {/* Scrollable Body ala egui panel_content() */}
+      {/* Scrollable Body */}
       <PanelContent>
         {mode === "reel" ? (
           <>
@@ -185,17 +185,17 @@ export function ExportPanel({
                 />
               ) : (
                 <p className="text-[11px] text-rose-400">
-                  Tidak ada format video yang didukung untuk resolusi {outW}×{outH}.
+                  No video format supported for resolution {outW}×{outH}.
                 </p>
               )}
 
               {!isWebExport && (videoFormat === "mp4" || videoFormat === "mov") && (
                 <SegmentedGroup
-                  label="Akselerasi"
+                  label="Encoder"
                   value={encoder}
                   disabled={exporting}
                   options={[
-                    { value: "auto", label: "Otomatis" },
+                    { value: "auto", label: "Auto" },
                     { value: "cpu", label: "CPU" },
                   ]}
                   onChange={setEncoder}
@@ -203,10 +203,10 @@ export function ExportPanel({
               )}
             </PanelSection>
 
-            {/* Section: Resolusi & Frame Rate */}
-            <PanelSection title="Resolusi & Frame Rate">
+            {/* Section: Resolution & Frame Rate */}
+            <PanelSection title="Resolution & Frame Rate">
               <SelectRow
-                label="Resolusi"
+                label="Resolution"
                 disabled={exporting}
                 value={resPreset}
                 controlWidth={154}
@@ -214,7 +214,7 @@ export function ExportPanel({
                 options={(["canvas", "720p", "1080p", "1440p", "4k"] as ResolutionPreset[]).map(
                   (p) => {
                     const [rw, rh] = resolveResolution(p, canvasW, canvasH);
-                    const lbl = p === "canvas" ? "Asli" : p === "4k" ? "4K" : p.toUpperCase();
+                    const lbl = p === "canvas" ? "Original" : p === "4k" ? "4K" : p.toUpperCase();
                     return { value: p, label: `${lbl} (${rw}×${rh})` };
                   }
                 )}
@@ -225,7 +225,7 @@ export function ExportPanel({
                 value={fpsPreset}
                 disabled={exporting}
                 options={[
-                  { value: "canvas", label: "Asli" },
+                  { value: "canvas", label: "Original" },
                   { value: "24", label: "24" },
                   { value: "30", label: "30" },
                   { value: "60", label: "60" },
@@ -234,16 +234,16 @@ export function ExportPanel({
               />
             </PanelSection>
 
-            {/* Section: Kualitas & Audio */}
-            <PanelSection title="Kualitas & Audio">
+            {/* Section: Quality & Audio */}
+            <PanelSection title="Quality & Audio">
               <SegmentedGroup
-                label="Kualitas"
+                label="Quality"
                 value={quality}
                 disabled={exporting}
                 options={[
-                  { value: "draft", label: "Draf" },
-                  { value: "medium", label: "Sedang" },
-                  { value: "high", label: "Tinggi" },
+                  { value: "draft", label: "Draft" },
+                  { value: "medium", label: "Medium" },
+                  { value: "high", label: "High" },
                   { value: "ultra", label: "Ultra" },
                 ]}
                 onChange={setQuality}
@@ -252,14 +252,14 @@ export function ExportPanel({
               {videoFormat !== "gif" && (
                 <>
                   <SwitchRow
-                    label="Sertakan Audio"
+                    label="Include Audio"
                     disabled={exporting}
                     checked={includeAudio}
                     onCheckedChange={setIncludeAudio}
                   />
                   {includeAudio && (
                     <SegmentedGroup
-                      label="Bitrate Audio"
+                      label="Audio Bitrate"
                       value={audioBitrate}
                       disabled={exporting}
                       options={[
@@ -276,8 +276,8 @@ export function ExportPanel({
           </>
         ) : (
           <>
-            {/* Mode Forma: Format Berkas */}
-            <PanelSection title="Format Berkas">
+            {/* Forma Mode: File Format */}
+            <PanelSection title="File Format">
               <SegmentedGroup
                 value={imageFormat}
                 disabled={exporting}
@@ -291,10 +291,10 @@ export function ExportPanel({
               />
             </PanelSection>
 
-            {/* Mode Forma: Resolusi & Kualitas */}
-            <PanelSection title="Resolusi & Kualitas">
+            {/* Forma Mode: Resolution & Quality */}
+            <PanelSection title="Resolution & Quality">
               <SegmentedGroup
-                label="Skala"
+                label="Scale"
                 value={imageScale}
                 disabled={exporting || isSvg}
                 options={[
@@ -306,15 +306,15 @@ export function ExportPanel({
               />
 
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-zinc-400">Dimensi Output</span>
+                <span className="text-zinc-400">Output Dimensions</span>
                 <span className="mono text-zinc-200">
-                  {isSvg ? `${canvasW} × ${canvasH} (Vektor)` : `${imgOutW} × ${imgOutH} px`}
+                  {isSvg ? `${canvasW} × ${canvasH} (Vector)` : `${imgOutW} × ${imgOutH} px`}
                 </span>
               </div>
 
               {imageFormat === "jpeg" && (
                 <StackedSliderRow
-                  label="Kualitas JPEG"
+                  label="JPEG Quality"
                   value={imageQuality}
                   min={60}
                   max={100}
@@ -329,13 +329,13 @@ export function ExportPanel({
         )}
       </PanelContent>
 
-      {/* Sticky Footer ala egui panel_footer() */}
+      {/* Sticky Footer */}
       <PanelFooter className="space-y-2">
         <div className="mono text-[10.5px] text-zinc-400">
           {mode === "reel"
-            ? `${outW}×${outH} · ${outFps} FPS · ${duration.toFixed(1)} dtk · ~${estMb.toFixed(1)} MB`
+            ? `${outW}×${outH} · ${outFps} FPS · ${duration.toFixed(1)}s · ~${estMb.toFixed(1)} MB`
             : isSvg
-              ? `${canvasW}×${canvasH} · SVG Vektor`
+              ? `${canvasW}×${canvasH} · SVG Vector`
               : `${imgOutW}×${imgOutH} px · ${imageFormat.toUpperCase()}`}
         </div>
 
@@ -343,7 +343,7 @@ export function ExportPanel({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
               <span className="truncate text-zinc-200">
-                {progress?.stage || "Mengekspor..."}
+                {progress?.stage || "Exporting..."}
               </span>
               <span className="mono font-semibold text-indigo-400">
                 {progress?.percent ?? 0}%
@@ -358,7 +358,7 @@ export function ExportPanel({
             {progress && progress.total > 0 && (
               <div className="mono flex items-center justify-between text-[10px] text-zinc-400">
                 <span>
-                  {progress.current}/{progress.total} frame
+                  {progress.current}/{progress.total} frames
                 </span>
                 {progress.fps && progress.fps > 0 ? (
                   <span>{progress.fps.toFixed(1)} fps</span>
@@ -376,7 +376,7 @@ export function ExportPanel({
 
         {videoExportUnavailable && (
           <div className="rounded-md border border-[#23232a] bg-[#141418] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#a1a1aa]">
-            Ekspor video tidak tersedia pada browser ini.
+            Video export is not available in this browser.
           </div>
         )}
 
@@ -409,10 +409,10 @@ export function ExportPanel({
           <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
           <span>
             {exporting
-              ? "Mengekspor..."
+              ? "Exporting..."
               : mode === "reel"
-                ? `Ekspor ${videoFormat.toUpperCase()}`
-                : `Ekspor ${imageFormat.toUpperCase()}`}
+                ? `Export ${videoFormat.toUpperCase()}`
+                : `Export ${imageFormat.toUpperCase()}`}
           </span>
         </Button>
       </PanelFooter>

@@ -10,6 +10,13 @@ import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
 import { MaskWarpPane } from "@/features/inspector/panes/MaskWarpPane";
+import {
+  TrackPane,
+  type MotionTrackMode,
+  type MotionTrackSummary,
+  type TrackApplyOptions,
+  type TrackDirection,
+} from "@/features/inspector/panes/TrackPane";
 import { AudioPane } from "@/features/inspector/panes/AudioPane";
 import { AnimationPane } from "@/features/inspector/panes/AnimationPane";
 import { CurvePane } from "@/features/inspector/panes/CurvePane";
@@ -90,6 +97,20 @@ interface InspectorPanelProps {
   onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
   onBooleanOp?: (op: BooleanOp) => void;
   onStartShapeBuilder?: () => void;
+  tracks?: MotionTrackSummary[];
+  activeTrackId?: string | null;
+  isTracking?: boolean;
+  onSelectTrack?: (trackId: string | null) => void;
+  onCreateTrack?: (sourceNodeId: string, mode: MotionTrackMode) => void;
+  onRenameTrack?: (trackId: string, name: string) => void;
+  onDeleteTrack?: (trackId: string) => void;
+  onRunTrack?: (trackId: string, direction: TrackDirection) => void;
+  onResetTrackQuad?: (trackId: string) => void;
+  onApplyTrack?: (
+    trackId: string,
+    targetNodeId: string,
+    options: TrackApplyOptions
+  ) => void;
   aiOpen?: boolean;
   onToggleAi?: () => void;
   isMobile?: boolean;
@@ -123,6 +144,16 @@ export function InspectorPanel({
   onSetSelectedVertexMirroring,
   onBooleanOp,
   onStartShapeBuilder,
+  tracks,
+  activeTrackId,
+  isTracking,
+  onSelectTrack,
+  onCreateTrack,
+  onRenameTrack,
+  onDeleteTrack,
+  onRunTrack,
+  onResetTrackQuad,
+  onApplyTrack,
   aiOpen = false,
   onToggleAi,
   isMobile = false,
@@ -454,7 +485,7 @@ export function InspectorPanel({
         >
           {!layer ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              {visibleTabs.length > 0 && (
+              {visibleTabs.length > 1 && (
                 <PanelTabs>
                   {visibleTabs.map((tab) => (
                     <PanelTab
@@ -593,6 +624,7 @@ export function InspectorPanel({
                 )}
                 {selectedIds.length === 0 && resolvedPanel === "effects" && (
                   <EffectsPane
+          mode={mode}
                     activeTab={resolvedTab}
                     layer={layer}
                     trLayer={trLayer}
@@ -617,7 +649,7 @@ export function InspectorPanel({
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
               {/* Tab Strip kontekstual: hanya tampilkan tab aktif & otomatis pilih tab pertama */}
-              {visibleTabs.length > 0 && (
+              {visibleTabs.length > 1 && (
                 <PanelTabs>
                   {visibleTabs.map((tab) => (
                     <PanelTab
@@ -664,6 +696,24 @@ export function InspectorPanel({
                     onPatchNode={patchNode}
                     onEnterCropEdit={onEnterCropEdit}
                     onApplyCropEdit={onApplyCropEdit}
+                  />
+                )}
+
+                {/* ==================== PANEL: MOTION TRACKER ==================== */}
+                {resolvedPanel === "track" && (
+                  <TrackPane
+                    layer={layer}
+                    state={state}
+                    tracks={tracks}
+                    activeTrackId={activeTrackId}
+                    isTracking={isTracking}
+                    onSelectTrack={onSelectTrack}
+                    onCreateTrack={onCreateTrack}
+                    onRenameTrack={onRenameTrack}
+                    onDeleteTrack={onDeleteTrack}
+                    onRunTrack={onRunTrack}
+                    onResetTrackQuad={onResetTrackQuad}
+                    onApplyTrack={onApplyTrack}
                   />
                 )}
 

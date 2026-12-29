@@ -6,7 +6,7 @@ import {
   KeyframeRemoveIcon,
 } from "@hugeicons/core-free-icons";
 import { CubicBezierEditor } from "@/components/CubicBezierEditor";
-import { EASING_PRESETS } from "@/components/TimelineDock";
+import { EASING_PRESETS } from "@/features/inspector/CurvePanel";
 import {
   PanelEmptyState,
   PanelSection,
@@ -154,19 +154,21 @@ export function AnimationPane({
           </div>
         </div>
 
-        <PanelSection title="Motion Presets" defaultOpen>
-          <div className="grid grid-cols-2 gap-1.5">
-            {MOTION_PRESETS.map((p) => (
-              <SubtleButton
-                key={p.id}
-                onClick={() => onPatchNode(layer.id, { anim_preset: p.id })}
-                className="h-7 justify-center text-[11px]"
-              >
-                {p.label}
-              </SubtleButton>
-            ))}
-          </div>
-        </PanelSection>
+        {phasePresets.length === 0 && (
+          <PanelSection title="Motion Presets" defaultOpen>
+            <div className="grid grid-cols-2 gap-1.5">
+              {MOTION_PRESETS.map((p) => (
+                <SubtleButton
+                  key={p.id}
+                  onClick={() => onPatchNode(layer.id, { anim_preset: p.id })}
+                  className="h-7 justify-center text-[11px]"
+                >
+                  {p.label}
+                </SubtleButton>
+              ))}
+            </div>
+          </PanelSection>
+        )}
       </div>
     );
   }
@@ -241,8 +243,15 @@ export function AnimationPane({
               </div>
 
               <div className="grid grid-cols-3 gap-1">
-                {EASING_PRESETS.map((preset) => {
+                {EASING_PRESETS.slice(0, 9).map((preset) => {
                   const isCur = activeKf.easing === preset.id;
+                  const pts = Array.from({ length: 13 }, (_, i) => {
+                    const t = i / 12;
+                    const y = Math.max(-0.2, Math.min(1.2, preset.evalFn(t)));
+                    const sx = 2 + t * 12;
+                    const sy = 14 - y * 12;
+                    return `${i === 0 ? "M" : "L"}${sx.toFixed(1)} ${sy.toFixed(1)}`;
+                  }).join(" ");
                   return (
                     <PillToggle
                       key={preset.id}
@@ -254,7 +263,7 @@ export function AnimationPane({
                     >
                       <svg width="16" height="16" viewBox="0 0 16 16">
                         <path
-                          d={preset.path}
+                          d={pts}
                           fill="none"
                           stroke="currentColor"
                           strokeWidth="1.6"
@@ -274,7 +283,7 @@ export function AnimationPane({
                   onSetKeyframeEasing(
                     layer.id,
                     activeKf.time,
-                    `cubic_bezier(${x1},${y1},${x2},${y2})`
+                    `cubic_bezier(${x1.toFixed(3)},${y1.toFixed(3)},${x2.toFixed(3)},${y2.toFixed(3)})`
                   )
                 }
               />

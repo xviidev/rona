@@ -15,6 +15,12 @@ pub mod scene;
 pub mod script_runtime;
 pub use script_runtime::ScriptControlMask;
 pub mod style;
+pub mod tracker;
+pub use tracker::{
+    apply_homography, apply_track_to_node, build_pyramid, estimate_homography_ransac,
+    estimate_similarity_ransac, sample_feature_points, track_frame_pair, track_point_lk,
+    track_sequence, LumaFrame, MotionTrack, PlanarQuad, TrackApplyMode, TrackMode, TrackSample,
+};
 pub mod validate;
 pub mod vector_network;
 

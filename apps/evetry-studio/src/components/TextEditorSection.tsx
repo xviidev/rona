@@ -772,33 +772,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         />
 
         <div className="grid grid-cols-3 gap-1">
-          <PillToggle
-            active={rangeStyle.isItalic}
-            onClick={toggleItalic}
-            className="h-[26px] gap-1 text-[10.5px]"
-          >
-            <HugeiconsIcon icon={TextItalicIcon} size={11} strokeWidth={1.8} />
-            <span>Italic</span>
-          </PillToggle>
-          <PillToggle
-            active={rangeStyle.isUnderline}
-            onClick={toggleUnderline}
-            className="h-[26px] gap-1 text-[10.5px]"
-          >
-            <HugeiconsIcon icon={TextUnderlineIcon} size={11} strokeWidth={1.8} />
-            <span>Underline</span>
-          </PillToggle>
-          <PillToggle
-            active={rangeStyle.isStrikethrough}
-            onClick={toggleStrikethrough}
-            className="h-[26px] gap-1 text-[10.5px]"
-          >
-            <HugeiconsIcon icon={TextStrikethroughIcon} size={11} strokeWidth={1.8} />
-            <span>Strike</span>
-          </PillToggle>
-        </div>
-
-        <div className="grid grid-cols-3 gap-1">
           {(
             [
               ["left", TextAlignLeftIcon, "Left"],

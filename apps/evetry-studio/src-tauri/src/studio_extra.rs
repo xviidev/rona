@@ -28,6 +28,8 @@ pub struct RecentProjectEntry {
     pub path: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     pub updated_at: i64,
 }
 
@@ -49,7 +51,13 @@ pub fn load_recent_projects() -> Vec<RecentProjectEntry> {
     recent_cache().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-pub fn record_recent_project(name: &str, path: &str, width: u32, height: u32) -> Vec<RecentProjectEntry> {
+pub fn record_recent_project(
+    name: &str,
+    path: &str,
+    width: u32,
+    height: u32,
+    mode: &str,
+) -> Vec<RecentProjectEntry> {
     let mut list = load_recent_projects();
     list.retain(|e| e.path != path);
     list.insert(
@@ -59,6 +67,7 @@ pub fn record_recent_project(name: &str, path: &str, width: u32, height: u32) ->
             path: path.to_string(),
             width,
             height,
+            mode: mode.trim().to_ascii_lowercase(),
             updated_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
         },
     );

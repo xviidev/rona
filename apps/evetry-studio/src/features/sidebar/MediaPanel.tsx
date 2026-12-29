@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   Copy01Icon,
@@ -30,9 +30,9 @@ export interface MediaPanelProps {
 }
 
 const FILTER_TABS = [
-  { id: "all", label: "Semua" },
+  { id: "all", label: "All" },
   { id: "video", label: "Video" },
-  { id: "image", label: "Foto" },
+  { id: "image", label: "Images" },
   { id: "audio", label: "Audio" },
 ] as const;
 
@@ -51,6 +51,17 @@ export function MediaPanel({
   const [filter, setFilter] = useState<MediaFilter>("all");
   const [addAsOverlay, setAddAsOverlay] = useState(false);
 
+  const visibleTabs =
+    mode === "forma"
+      ? FILTER_TABS.filter((t) => t.id !== "video" && t.id !== "audio")
+      : FILTER_TABS;
+
+  useEffect(() => {
+    if (mode === "forma" && (filter === "video" || filter === "audio")) {
+      setFilter("all");
+    }
+  }, [mode, filter]);
+
   const handleOverlaySwitch = (checked: boolean) => {
     setAddAsOverlay(checked);
     if (checked && filter === "audio") {
@@ -61,6 +72,7 @@ export function MediaPanel({
   const q = query.trim().toLowerCase();
   const filteredMedia = media.filter((m) => {
     const k = m.kind.toLowerCase();
+    if (mode === "forma" && (k.includes("video") || k.includes("audio"))) return false;
     if (filter === "video" && !k.includes("video")) return false;
     if (filter === "image" && !k.includes("image")) return false;
     if (filter === "audio" && !k.includes("audio")) return false;
@@ -73,7 +85,7 @@ export function MediaPanel({
       <PanelHeaderTabs
         header={
           <div className="space-y-2">
-            {/* Baris Aksi Utama: Impor Media + Tempel */}
+            {/* Primary Actions: Import Media + Paste */}
             <div className="flex items-center gap-1.5">
               {onImportMedia && (
                 <Button
@@ -81,15 +93,15 @@ export function MediaPanel({
                   className="flex-1 justify-center"
                   onClick={() => onImportMedia({ addToTimeline: false, asOverlay: addAsOverlay })}
                 >
-                  <HugeiconsIcon icon={Video01Icon} size={13} strokeWidth={1.7} />
-                  Impor Media
+                  <HugeiconsIcon icon={mode === "forma" ? Image01Icon : Video01Icon} size={13} strokeWidth={1.7} />
+                  Import Media
                 </Button>
               )}
               {onPasteMedia && (
                 <Button
                   variant="default"
                   size="icon"
-                  title="Tempel gambar dari clipboard (Ctrl+V)"
+                  title="Paste image from clipboard (Ctrl+V)"
                   onClick={() => onPasteMedia({ asOverlay: addAsOverlay })}
                 >
                   <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={1.7} />
@@ -97,17 +109,17 @@ export function MediaPanel({
               )}
             </div>
 
-            {/* Pencarian Aset Media */}
+            {/* Search Media Assets */}
             <PanelSearchInput
               value={query}
               onChange={setQuery}
-              placeholder="Cari aset media..."
+              placeholder="Search media assets..."
             />
 
-            {/* Switch: Tambah sebagai Overlay */}
+            {/* Switch: Add as Overlay */}
             {mode === "reel" && (
               <SwitchRow
-                label="Tambah sebagai Overlay"
+                label="Add as Overlay"
                 checked={addAsOverlay}
                 onCheckedChange={handleOverlaySwitch}
               />
@@ -116,7 +128,7 @@ export function MediaPanel({
         }
         tabs={
           <PanelTabs>
-            {FILTER_TABS.map((tab) => {
+            {visibleTabs.map((tab) => {
               const disabled = addAsOverlay && tab.id === "audio";
               return (
                 <PanelTab
@@ -135,7 +147,7 @@ export function MediaPanel({
       />
 
       <PanelContent innerClassName="space-y-1.5">
-        {/* Progres Impor Async di Latar Belakang */}
+        {/* Async Background Import Progress */}
         {pendingImports.length > 0 && (
           <div className="space-y-1.5 pb-1">
             {pendingImports.map((job) => (
@@ -150,7 +162,7 @@ export function MediaPanel({
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-medium text-[#f4f4f5]">{job.name}</span>
                   <span className="mono shrink-0 text-[10px] text-[#8a8a93]">
-                    {job.error ? "Gagal" : `${Math.min(100, Math.max(0, job.percent))}%`}
+                    {job.error ? "Failed" : `${Math.min(100, Math.max(0, job.percent))}%`}
                   </span>
                 </div>
                 <div className="mt-0.5 truncate text-[10px] text-[#7e7e88]">
@@ -169,19 +181,21 @@ export function MediaPanel({
           </div>
         )}
 
-        {/* Daftar Kartu Media */}
+        {/* Media Asset Cards */}
         {filteredMedia.length === 0 ? (
           <PanelEmptyState>
             {media.length === 0
-              ? "Klik Impor Media atau drag & drop berkas untuk masuk ke pustaka, lalu klik + untuk menambahkan ke timeline/kanvas."
-              : "Tidak ada media yang cocok dengan filter."}
+              ? mode === "forma"
+                ? "Click Import Media or drag & drop images into your library, then click + to add to the canvas."
+                : "Click Import Media or drag & drop files into your library, then click + to add to the timeline."
+              : "No media matches the current filter."}
           </PanelEmptyState>
         ) : (
           filteredMedia.map((m) => {
             const k = m.kind.toLowerCase();
             const isAudio = k.includes("audio");
             const isVideo = k.includes("video");
-            const kindLabel = isVideo ? "Video" : isAudio ? "Audio" : "Foto";
+            const kindLabel = isVideo ? "Video" : isAudio ? "Audio" : "Image";
             const canAdd = !(addAsOverlay && isAudio);
 
             return (
@@ -209,7 +223,7 @@ export function MediaPanel({
                       />
                     </div>
                   )}
-                  {m.duration_secs != null && (
+                  {mode === "reel" && m.duration_secs != null && (
                     <span className="mono absolute right-0.5 bottom-0.5 rounded-[3px] bg-black/80 px-1 py-[0.5px] text-[8.5px] leading-tight text-[#e4e4e7]">
                       {m.duration_secs.toFixed(1)}s
                     </span>
@@ -223,7 +237,9 @@ export function MediaPanel({
                   <div className="mono mt-0.5 truncate text-[9.5px] text-[#7e7e88]">
                     {kindLabel}
                     {m.width && m.height ? ` · ${m.width}×${m.height}` : ""}
-                    {m.duration_secs != null ? ` · ${m.duration_secs.toFixed(1)} dtk` : ""}
+                    {mode === "reel" && m.duration_secs != null
+                      ? ` · ${m.duration_secs.toFixed(1)}s`
+                      : ""}
                   </div>
                 </div>
 
@@ -235,10 +251,12 @@ export function MediaPanel({
                       onClick={() => onAddMediaToTimeline(m.id, addAsOverlay)}
                       title={
                         !canAdd
-                          ? "Audio tidak dapat ditambahkan sebagai overlay"
-                          : addAsOverlay
-                            ? "Tambahkan sebagai Overlay"
-                            : "Tambahkan ke Timeline"
+                          ? "Audio cannot be added as an overlay"
+                          : mode === "forma"
+                            ? "Add to Canvas"
+                            : addAsOverlay
+                              ? "Add as Overlay"
+                              : "Add to Timeline"
                       }
                       className={`inline-flex h-6 w-6 items-center justify-center rounded-[4px] border transition-colors ${
                         !canAdd
@@ -263,7 +281,7 @@ export function MediaPanel({
                     <button
                       type="button"
                       onClick={() => onRemoveMediaAsset(m.id)}
-                      title="Hapus media dari proyek"
+                      title="Remove media from project"
                       className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[4px] text-[#71717a] transition-colors hover:bg-red-500/10 hover:text-red-400"
                     >
                       <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.7} />

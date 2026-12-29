@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   Add01Icon,
@@ -55,21 +55,21 @@ export interface TextPanelProps {
 type LeftTextTab = "text" | "subtitle";
 
 const AI_LANG_OPTIONS = [
-  { value: "auto", label: "auto (Deteksi)" },
-  { value: "id", label: "id (Indonesia)" },
+  { value: "auto", label: "auto (Detect)" },
+  { value: "id", label: "id (Indonesian)" },
   { value: "en", label: "en (English)" },
-  { value: "ms", label: "ms (Melayu)" },
-  { value: "ja", label: "ja (Jepang)" },
-  { value: "ko", label: "ko (Korea)" },
+  { value: "ms", label: "ms (Malay)" },
+  { value: "ja", label: "ja (Japanese)" },
+  { value: "ko", label: "ko (Korean)" },
   { value: "zh", label: "zh (Mandarin)" },
 ];
 
 const FALLBACK_TEXT_PRESETS: TextPresetDescriptor[] = [
   {
     id: "base:text/headline_bold",
-    label: "Judul Tebal",
-    category: "Judul",
-    sample_text: "JUDUL UTAMA",
+    label: "Bold Headline",
+    category: "Heading",
+    sample_text: "MAIN HEADLINE",
     font_family: "Inter",
     font_size: 76,
     font_weight: 900,
@@ -80,9 +80,9 @@ const FALLBACK_TEXT_PRESETS: TextPresetDescriptor[] = [
   },
   {
     id: "base:text/subheading_clean",
-    label: "Subjudul Rapi",
-    category: "Judul",
-    sample_text: "Subjudul",
+    label: "Clean Subheading",
+    category: "Heading",
+    sample_text: "Subheading",
     font_family: "Inter",
     font_size: 42,
     font_weight: 600,
@@ -266,6 +266,12 @@ export function TextPanel({
   onOpenAiSettings,
 }: TextPanelProps) {
   const [activeTab, setActiveTab] = useState<LeftTextTab>("text");
+
+  useEffect(() => {
+    if (mode === "forma" && activeTab === "subtitle") {
+      setActiveTab("text");
+    }
+  }, [mode, activeTab]);
   const [hoveredTextId, setHoveredTextId] = useState<string | null>(null);
   const [hoveredSubId, setHoveredSubId] = useState<string | null>(null);
   const [textCategory, setTextCategory] = useState<string>("all");
@@ -356,7 +362,7 @@ export function TextPanel({
       setInputText(content);
       setErrorMsg(null);
     } catch (err) {
-      setErrorMsg(`Gagal membaca file subtitle: ${String(err)}`);
+      setErrorMsg(`Failed to read subtitle file: ${String(err)}`);
     }
   };
 
@@ -390,10 +396,10 @@ export function TextPanel({
         }
       }
       if (latest && onStateSync) {
-        onStateSync(latest, `Gaya "${activeSubPreset.label}" diterapkan ke ${subtitleClips.length} subtitle`);
+        onStateSync(latest, `Applied "${activeSubPreset.label}" to ${subtitleClips.length} subtitle${subtitleClips.length === 1 ? "" : "s"}`);
       }
     } catch (err) {
-      setErrorMsg(`Gagal memperbarui gaya subtitle: ${String(err)}`);
+      setErrorMsg(`Failed to update subtitle style: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -455,7 +461,7 @@ export function TextPanel({
       onSelect([groupId]);
     }
     if (onStateSync) {
-      onStateSync(curState, `${cues.length} subtitle ditambahkan ke grup "Subtitle"`);
+      onStateSync(curState, `Added ${cues.length} subtitle${cues.length === 1 ? "" : "s"} to "Subtitle" group`);
     }
   };
 
@@ -466,7 +472,7 @@ export function TextPanel({
     try {
       await insertCuesIntoSubtitleGroup(parsedPreviewCues);
     } catch (err) {
-      setErrorMsg(`Gagal menambah subtitle: ${String(err)}`);
+      setErrorMsg(`Failed to add subtitles: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -508,7 +514,7 @@ export function TextPanel({
         cues.push(...parseSubtitleInput(res.full_text, offset, Math.max(3, durationSec), maxWords));
       }
       if (cues.length === 0) {
-        setErrorMsg("Transkripsi AI selesai tetapi tidak ada teks yang terdeteksi.");
+        setErrorMsg("AI transcription completed, but no speech was detected.");
         return;
       }
       setInputText(exportCuesToSrt(cues));
@@ -522,24 +528,26 @@ export function TextPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* 2 Tab Utama: Teks & Subtitle (persis egui text.rs) */}
+      {/* Main Tabs: Text & Subtitle (Subtitle hidden in Forma mode) */}
       <PanelTabs>
         <PanelTab
-          active={activeTab === "text"}
+          active={mode === "forma" || activeTab === "text"}
           onClick={() => setActiveTab("text")}
           icon={<HugeiconsIcon icon={TextIcon} size={13} strokeWidth={1.7} />}
         >
-          Teks
+          Text
         </PanelTab>
-        <PanelTab
-          active={activeTab === "subtitle"}
-          onClick={() => setActiveTab("subtitle")}
-        >
-          Subtitle{subtitleClips.length > 0 ? ` (${subtitleClips.length})` : ""}
-        </PanelTab>
+        {mode === "reel" && (
+          <PanelTab
+            active={activeTab === "subtitle"}
+            onClick={() => setActiveTab("subtitle")}
+          >
+            Subtitle{subtitleClips.length > 0 ? ` (${subtitleClips.length})` : ""}
+          </PanelTab>
+        )}
       </PanelTabs>
 
-      {activeTab === "text" ? (
+      {mode === "forma" || activeTab === "text" ? (
         <>
           <PanelContent innerClassName="space-y-3">
             {textCategories.length > 2 && (
@@ -555,7 +563,7 @@ export function TextPanel({
                         : "border-[#23232a] bg-[#151519] text-[#a1a1aa] hover:border-[#34343e] hover:text-[#e4e4e7]"
                     }`}
                   >
-                    {cat === "all" ? "Semua" : cat}
+                    {cat === "all" ? "All" : cat}
                   </button>
                 ))}
               </div>
@@ -588,10 +596,10 @@ export function TextPanel({
               variant="secondary"
               size="sm"
               className="w-full justify-center gap-1.5"
-              onClick={() => onAddNode("text", "Teks Baru")}
+              onClick={() => onAddNode("text", "New Text")}
             >
               <HugeiconsIcon icon={Add01Icon} size={13} strokeWidth={1.8} />
-              <span>Tambah Teks Polos</span>
+              <span>Add Plain Text</span>
             </Button>
           </PanelFooter>
         </>
@@ -610,13 +618,7 @@ export function TextPanel({
           />
 
           <PanelContent innerClassName="space-y-2.5">
-            {mode === "forma" && (
-              <div className="rounded-[6px] border border-[#23232a] bg-[#151519] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#a1a1aa]">
-                Mode Subtitle dioptimalkan untuk timeline <strong className="text-[#f4f4f5]">Reel</strong>, namun tetap bisa ditambahkan sebagai grup teks di kanvas.
-              </div>
-            )}
-
-            {/* Impor & Ekspor .SRT */}
+            {/* Import & Export .SRT */}
             <div className="grid grid-cols-2 gap-1.5">
               <Button
                 variant="secondary"
@@ -625,7 +627,7 @@ export function TextPanel({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <HugeiconsIcon icon={FolderOpenIcon} size={12} strokeWidth={1.8} />
-                <span>Impor Subtitle</span>
+                <span>Import Subtitle</span>
               </Button>
               <Button
                 variant="secondary"
@@ -635,14 +637,14 @@ export function TextPanel({
                 onClick={handleExportSrt}
               >
                 <HugeiconsIcon icon={Download01Icon} size={12} strokeWidth={1.8} />
-                <span>Ekspor .SRT</span>
+                <span>Export .SRT</span>
               </Button>
             </div>
 
-            {/* Gaya Subtitle (data-driven dari subtitle_presets) */}
+            {/* Subtitle Style */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[#a1a1aa]">Gaya Subtitle</span>
+                <span className="text-[11px] font-medium text-[#a1a1aa]">Subtitle Style</span>
                 {subtitleClips.length > 0 && (
                   <button
                     type="button"
@@ -650,7 +652,7 @@ export function TextPanel({
                     onClick={() => void handleApplyStyleToExisting()}
                     className="cursor-pointer text-[10px] text-[#d4d4d8] underline-offset-2 hover:text-white hover:underline disabled:opacity-40"
                   >
-                    Terapkan ke semua
+                    Apply to all
                   </button>
                 )}
               </div>
@@ -679,8 +681,8 @@ export function TextPanel({
               </div>
             </div>
 
-            {/* Bahasa AI & Buat Subtitle AI (disiapkan untuk Patch 169 rona-ai) */}
-            <LabeledRow label="Bahasa AI">
+            {/* AI Language & Generate */}
+            <LabeledRow label="AI Language">
               <RonaSelect
                 value={language}
                 onChange={setLanguage}
@@ -696,13 +698,13 @@ export function TextPanel({
                 onClick={() => void handleGenerateAiSubtitles()}
                 title={
                   aiSubReady
-                    ? `Transkripsi otomatis via ${transcriberProvider?.name} (${transcriberModel})`
-                    : "Nonaktif — atur provider Transcriber di Pengaturan AI"
+                    ? `Auto-transcribe via ${transcriberProvider?.name} (${transcriberModel})`
+                    : "Disabled — configure a Transcriber provider in AI Settings"
                 }
                 className="w-full justify-center gap-1.5"
               >
                 <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.7} />
-                <span>{aiBusy ? "Membuat Subtitle AI..." : "Buat Subtitle AI"}</span>
+                <span>{aiBusy ? "Generating AI Subtitles..." : "Generate AI Subtitles"}</span>
               </Button>
               {!aiSubReady && onOpenAiSettings && (
                 <button
@@ -710,20 +712,20 @@ export function TextPanel({
                   onClick={onOpenAiSettings}
                   className="w-full cursor-pointer text-center text-[10px] text-[#8a8a93] hover:text-[#e4e4e7] hover:underline"
                 >
-                  Atur Transcriber di Pengaturan AI →
+                  Configure Transcriber in AI Settings →
                 </button>
               )}
             </div>
 
-            {/* Input Naskah / SRT / VTT / ASS */}
+            {/* Script / SRT / VTT / ASS Input */}
             <div className="space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[10.5px] text-[#8a8a93]">
-                  Tempel naskah atau isi SRT / VTT / ASS:
+                  Paste script or SRT / VTT / ASS content:
                 </span>
                 {inputText.trim().length > 0 && (
                   <span className="rounded border border-[#27272f] bg-[#18181d] px-1.5 py-[1px] text-[9.5px] uppercase text-[#a1a1aa]">
-                    {detectedFormat} · {parsedPreviewCues.length} klip
+                    {detectedFormat} · {parsedPreviewCues.length} clip{parsedPreviewCues.length === 1 ? "" : "s"}
                   </span>
                 )}
               </div>
@@ -731,46 +733,46 @@ export function TextPanel({
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 rows={5}
-                placeholder="Ketik naskah atau tempel .srt / .vtt / .ass di sini..."
+                placeholder="Type script or paste .srt / .vtt / .ass here..."
                 className="w-full resize-y rounded-[6px] border border-[#23232a] bg-[#0e0e11] px-2.5 py-2 text-[11.5px] leading-relaxed text-[#f4f4f5] placeholder-[#52525b] outline-none focus:border-[#52525b]"
               />
             </div>
 
             {/* Timing & Chunking */}
             <StackedSliderRow
-              label="Mulai"
+              label="Start"
               value={startSec}
               min={0}
               max={120}
               step={0.5}
-              suffix=" dtk"
+              suffix="s"
               decimals={1}
               disabled={hasTimestamps}
               onChange={setStartSec}
             />
             <StackedSliderRow
-              label="Durasi Naskah"
+              label="Script Duration"
               value={durationSec}
               min={1}
               max={120}
               step={0.5}
-              suffix=" dtk"
+              suffix="s"
               decimals={1}
               disabled={hasTimestamps}
               onChange={setDurationSec}
             />
             <StackedSliderRow
-              label="Maks Kata / Baris"
+              label="Max Words / Line"
               value={maxWords}
               min={1}
               max={8}
               step={1}
-              suffix=" kata"
+              suffix=" words"
               decimals={0}
               onChange={(v) => setMaxWords(Math.max(1, Math.min(8, Math.round(v))))}
             />
             <SwitchRow
-              label="Ganti Subtitle Lama"
+              label="Replace Existing Subtitles"
               checked={replaceExisting}
               onCheckedChange={setReplaceExisting}
             />
@@ -781,13 +783,13 @@ export function TextPanel({
               </div>
             )}
 
-            {/* Daftar Subtitle Aktif */}
+            {/* Active Subtitle List */}
             <div className="space-y-1.5 pt-1">
-              <PanelTitle>Daftar Subtitle ({subtitleClips.length})</PanelTitle>
+              <PanelTitle>Subtitles ({subtitleClips.length})</PanelTitle>
               {subtitleClips.length === 0 ? (
                 <PanelEmptyState
-                  title="Belum ada subtitle"
-                  subtitle='Tempel naskah atau impor .srt lalu klik "Tambah Subtitle". Semua klip otomatis masuk grup "Subtitle".'
+                  title="No subtitles yet"
+                  subtitle='Paste a script or import .srt, then click "Add Subtitles". All clips are placed inside the "Subtitle" group.'
                 />
               ) : (
                 <div className="space-y-1">
@@ -822,7 +824,7 @@ export function TextPanel({
                         {onDeleteNode && (
                           <button
                             type="button"
-                            title="Hapus klip subtitle"
+                            title="Delete subtitle clip"
                             onClick={() => onDeleteNode(clip.id)}
                             className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[#71717a] opacity-0 transition-opacity hover:bg-[#27272f] hover:text-red-400 group-hover:opacity-100"
                           >
@@ -837,7 +839,7 @@ export function TextPanel({
             </div>
           </PanelContent>
 
-          {/* Footer tombol panjang Tambah Subtitle */}
+          {/* Footer Add Subtitles Button */}
           <PanelFooter>
             <Button
               variant="primary"
@@ -847,10 +849,10 @@ export function TextPanel({
               className="w-full justify-center font-semibold"
             >
               {busy
-                ? "Menambahkan Subtitle..."
+                ? "Adding Subtitles..."
                 : parsedPreviewCues.length > 0
-                  ? `Tambah Subtitle (${parsedPreviewCues.length} klip)`
-                  : "Tambah Subtitle"}
+                  ? `Add Subtitles (${parsedPreviewCues.length} clip${parsedPreviewCues.length === 1 ? "" : "s"})`
+                  : "Add Subtitles"}
             </Button>
           </PanelFooter>
         </>

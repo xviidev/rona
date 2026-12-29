@@ -829,9 +829,6 @@ export function AudioPane({
   // ==================== TAB: MIXER (DEFAULT) ====================
   const isMixerDefault =
     !muted && Math.abs(volume - 1) < 0.005 && Math.abs(pan) < 0.02;
-  const isAudioOnly = layer.kind.toLowerCase() === "audio";
-  const speed = layer.media_speed ?? 1;
-  const loopMedia = Boolean(layer.media_loop);
 
   return (
     <div className="space-y-1">
@@ -959,47 +956,6 @@ export function AudioPane({
           </div>
         </div>
       </PanelSection>
-
-      {isAudioOnly && (
-        <PanelSection
-          title="Playback"
-          defaultOpen
-          headerRight={
-            <Tooltip label="Reset audio playback">
-              <IconButton
-                size="sm"
-                className="h-5 w-5"
-                aria-label="Reset audio playback"
-                isDisabled={Math.abs(speed - 1) < 0.005 && !loopMedia}
-                onPress={() =>
-                  onPatchNode(layer.id, { audio_speed: 1, audio_loop: false })
-                }
-              >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
-              </IconButton>
-            </Tooltip>
-          }
-        >
-          <CompactNumberRow
-            label="Speed"
-            value={Number(speed.toFixed(2))}
-            min={0.1}
-            max={8}
-            step={0.05}
-            speed={0.05}
-            decimals={2}
-            unit="×"
-            onChange={(v) =>
-              onPatchNode(layer.id, { audio_speed: Math.max(0.1, v) })
-            }
-          />
-          <SwitchRow
-            label="Loop Audio"
-            checked={loopMedia}
-            onCheckedChange={(v) => onPatchNode(layer.id, { audio_loop: v })}
-          />
-        </PanelSection>
-      )}
     </div>
   );
 }

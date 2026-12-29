@@ -7,6 +7,7 @@ import {
   InfoIcon,
   KeyframeAddIcon,
   LayerMask01Icon,
+  MagnetIcon,
   Shapes01Icon,
   SparklesIcon,
   SwatchBookIcon,
@@ -32,6 +33,7 @@ const PANEL_ICON: Record<InspectorRailPanelId, typeof AlignSelectionIcon> = {
   audio: VolumeHighIcon,
   animation: KeyframeAddIcon,
   curve: EaseInOutIcon,
+  track: MagnetIcon,
   properties: InfoIcon,
 };
 

@@ -540,6 +540,7 @@ export interface RecentProjectEntry {
   path: string;
   width: number;
   height: number;
+  mode?: string;
   updated_at: number;
 }
 
@@ -553,6 +554,22 @@ export interface TemplateEntry {
   height: number;
   duration: number;
   thumbnail?: string | null;
+}
+
+/**
+ * Returns true when `pkgMode` supports `activeMode`.
+ * Empty/undefined `pkgMode` or `"all"` matches any mode.
+ * Comma-separated tokens (e.g. `"forma,reel"`) match case-insensitively.
+ */
+export function packageSupportsMode(pkgMode: string | undefined, activeMode: string): boolean {
+  const pkg = (pkgMode ?? "").trim().toLowerCase();
+  if (!pkg || pkg === "all") return true;
+  const active = activeMode.trim().toLowerCase();
+  if (!active) return true;
+  return pkg.split(",").some((tok) => {
+    const t = tok.trim();
+    return t === "all" || t === active;
+  });
 }
 
 export type KeyChoice = "shift" | "alt" | "ctrl" | "meta";
@@ -776,6 +793,7 @@ export interface AnimationPresetDescriptor {
   id: string;
   label: string;
   category: string;
+  mode?: string;
   phase: "in" | "loop" | "out";
   default_duration: number;
   params: EffectParamSchema[];
@@ -785,6 +803,7 @@ export interface EffectDescriptor {
   id: string;
   label: string;
   category: string;
+  mode?: string;
   params: EffectParamSchema[];
 }
 
@@ -798,7 +817,38 @@ export interface PlaybackTickResult {
   disk_cached_ranges?: [number, number][];
 }
 
+export interface PageSummary {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  bg_hex?: string | null;
+  layer_count: number;
+}
+
+export interface MotionTrackQuad {
+  tl: [number, number];
+  tr: [number, number];
+  br: [number, number];
+  bl: [number, number];
+}
+
+export interface MotionTrackSummary {
+  id: string;
+  name: string;
+  source_node_id: string;
+  mode: "planar_quad" | "point2_d" | "point_2d";
+  reference_time: number;
+  reference_quad: MotionTrackQuad;
+  sample_count: number;
+  avg_confidence: number;
+  attached_target_ids: string[];
+}
+
 export interface StudioState {
+  pages?: PageSummary[];
+  active_page_index?: number;
+  tracks?: MotionTrackSummary[];
   scene: {
     name: string;
     width: number;
@@ -841,6 +891,7 @@ export interface StudioState {
   undo_count: number;
   redo_count: number;
   project_path?: string | null;
+  project_mode?: string;
   catalog: EffectDescriptor[];
   audio_effects?: EffectDescriptor[];
   transitions?: EffectDescriptor[];
@@ -858,6 +909,7 @@ export interface TextPresetDescriptor {
   id: string;
   label: string;
   category?: string;
+  mode?: string;
   description?: string;
   sample_text: string;
   font_family: string;
@@ -885,6 +937,7 @@ export interface SubtitlePresetDescriptor {
   id: string;
   label: string;
   category?: string;
+  mode?: string;
   description?: string;
   font_family: string;
   font_size: number;
@@ -908,6 +961,7 @@ export interface PaletteDescriptor {
   id: string;
   label: string;
   category?: string;
+  mode?: string;
   description?: string;
   colors: string[];
 }
@@ -924,6 +978,7 @@ export interface FontPackageDescriptor {
   family: string;
   label: string;
   category?: string;
+  mode?: string;
   description?: string;
   weights: number[];
   italic?: boolean;
@@ -935,6 +990,7 @@ export interface BrandDescriptor {
   id: string;
   name: string;
   tagline?: string;
+  mode?: string;
   description?: string;
   namespace?: string;
   palette_ids: string[];
@@ -949,6 +1005,7 @@ export interface ElementDescriptor {
   id: string;
   label: string;
   category?: string;
+  mode?: string;
   description?: string;
   width?: number;
   height?: number;
@@ -959,6 +1016,7 @@ export interface ShapeDescriptor {
   id: string;
   label: string;
   category?: string;
+  mode?: string;
   meta?: string;
   width?: number;
   height?: number;

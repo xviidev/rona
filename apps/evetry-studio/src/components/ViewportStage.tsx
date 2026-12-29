@@ -3,7 +3,7 @@ import { isEditableEvent } from "@/lib/editable-target";
 import { ronaBridge } from "@/lib/rona-bridge";
 import { playbackClockStore } from "@/lib/playback-clock";
 import { mountWebGpuRonaEngine } from "@/lib/wasm-engine-loader";
-import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
+import type { KeymapConfig, Modifiers, MotionTrackQuad, MotionTrackSummary, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
 import { CURSOR_MAP, drawOverlayCanvas } from "@/lib/viewport-overlay";
 
 // Host-side keybinding map: user/settings dapat mengubah ini tanpa menyentuh Rust.
@@ -36,6 +36,8 @@ interface ViewportStageProps {
   onSelectTool?: (next: "select" | "scale" | "hand") => void;
   keymap?: KeymapConfig;
   onState: (next: StudioState) => void;
+  activeTrack?: MotionTrackSummary | null;
+  onUpdateTrackQuad?: (trackId: string, quad: MotionTrackQuad) => void;
   onInput: (input: ViewportInput, opts?: { skipReactState?: boolean }) => Promise<StudioState | null>;
 }
 
@@ -47,11 +49,38 @@ function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; m
   return false;
 }
 
-export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMode = "forma", statusText: _statusText, toolMode: toolModeProp, onSelectTool, keymap, onState, onInput }: ViewportStageProps) {
+export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", statusText, toolMode: toolModeProp, onSelectTool, keymap, activeTrack = null, onUpdateTrackQuad, onState, onInput }: ViewportStageProps) {
   const containerRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const hudRef = useRef<HTMLDivElement>(null);
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
+  const [toastText, setToastText] = useState<string | null>(null);
+  const [toastIsError, setToastIsError] = useState(false);
+  const [draftQuad, setDraftQuad] = useState<MotionTrackQuad | null>(null);
+  const draggingCornerRef = useRef<keyof MotionTrackQuad | null>(null);
+
+  useEffect(() => {
+    setDraftQuad(null);
+    draggingCornerRef.current = null;
+  }, [activeTrack?.id, activeTrack?.reference_quad]);
+
+  useEffect(() => {
+    const trimmed = statusText.trim();
+    if (!trimmed || trimmed === "Ready") {
+      setToastText(null);
+      return;
+    }
+    const isErr = /error|fail|gagal|cannot|unable|invalid|denied/i.test(trimmed);
+    setToastIsError(isErr);
+    setToastText(trimmed);
+    const timer = window.setTimeout(() => {
+      setToastText((cur) => (cur === trimmed ? null : cur));
+    }, isErr ? 5500 : 3200);
+    return () => window.clearTimeout(timer);
+  }, [statusText]);
+
   const isDraggingRef = useRef(false);
   const isManualPanRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
@@ -744,7 +773,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
             return;
           }
         }
-        if (ev.key === "k" || ev.key === "K") {
+        if ((ev.key === "k" || ev.key === "K") && editorModeRef.current !== "reel") {
           if (stateRef.current?.overlay?.vector_edit || stateRef.current?.overlay?.pen_drawing_armed || stateRef.current?.overlay?.direct_selection_armed) {
             enqueueRef.current({ type: "exit_vector_edit" });
           }
@@ -1071,6 +1100,102 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           <span>Buffering frame...</span>
         </div>
       )}
+
+      {toastText && !isBuffering && (
+        <div
+          role={toastIsError ? "alert" : "status"}
+          aria-live="polite"
+          className={`pointer-events-auto absolute top-3 left-1/2 z-40 flex max-w-[min(420px,calc(100%-24px))] -translate-x-1/2 items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-medium shadow-lg backdrop-blur-md transition-opacity ${
+            toastIsError
+              ? "border-rose-500/40 bg-rose-950/90 text-rose-100"
+              : "border-zinc-700/80 bg-zinc-950/90 text-zinc-200"
+          }`}
+        >
+          <span className="truncate">{toastText}</span>
+          <button
+            type="button"
+            onClick={() => setToastText(null)}
+            aria-label="Dismiss status"
+            className="shrink-0 cursor-pointer rounded-full px-1 text-xs leading-none opacity-70 hover:opacity-100"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {editorMode === "reel" && activeTrack && state && (() => {
+        const quad = draftQuad ?? activeTrack.reference_quad;
+        const cam = state.camera;
+        const sw = state.scene.width;
+        const sh = state.scene.height;
+        const toScreen = (pt: [number, number]): [number, number] => [
+          pt[0] * sw * cam.zoom + cam.pan.x,
+          pt[1] * sh * cam.zoom + cam.pan.y,
+        ];
+        const tl = toScreen(quad.tl);
+        const tr = toScreen(quad.tr);
+        const br = toScreen(quad.br);
+        const bl = toScreen(quad.bl);
+        const corners: { key: keyof MotionTrackQuad; pos: [number, number]; label: string }[] = [
+          { key: "tl", pos: tl, label: "TL" },
+          { key: "tr", pos: tr, label: "TR" },
+          { key: "br", pos: br, label: "BR" },
+          { key: "bl", pos: bl, label: "BL" },
+        ];
+        const updateCornerFromEvent = (key: keyof MotionTrackQuad, ev: React.PointerEvent) => {
+          const rect = containerRef.current?.getBoundingClientRect();
+          if (!rect || sw <= 0 || sh <= 0 || cam.zoom <= 0) return quad;
+          const sx = ev.clientX - rect.left;
+          const sy = ev.clientY - rect.top;
+          const nx = Math.max(0, Math.min(1, (sx - cam.pan.x) / (sw * cam.zoom)));
+          const ny = Math.max(0, Math.min(1, (sy - cam.pan.y) / (sh * cam.zoom)));
+          return { ...quad, [key]: [nx, ny] as [number, number] };
+        };
+        return (
+          <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
+            <svg className="h-full w-full">
+              <polygon
+                points={`${tl[0]},${tl[1]} ${tr[0]},${tr[1]} ${br[0]},${br[1]} ${bl[0]},${bl[1]}`}
+                fill="rgba(34, 211, 238, 0.12)"
+                stroke="#22d3ee"
+                strokeWidth={1.75}
+                strokeDasharray="4 3"
+              />
+            </svg>
+            {corners.map(({ key, pos, label }) => (
+              <div
+                key={key}
+                role="slider"
+                aria-label={`Track corner ${label}`}
+                style={{ left: pos[0], top: pos[1] }}
+                onPointerDown={(ev) => {
+                  ev.stopPropagation();
+                  ev.currentTarget.setPointerCapture(ev.pointerId);
+                  draggingCornerRef.current = key;
+                  setDraftQuad(quad);
+                }}
+                onPointerMove={(ev) => {
+                  if (draggingCornerRef.current !== key) return;
+                  ev.stopPropagation();
+                  setDraftQuad(updateCornerFromEvent(key, ev));
+                }}
+                onPointerUp={(ev) => {
+                  if (draggingCornerRef.current !== key) return;
+                  ev.stopPropagation();
+                  const nextQuad = updateCornerFromEvent(key, ev);
+                  draggingCornerRef.current = null;
+                  setDraftQuad(null);
+                  onUpdateTrackQuad?.(activeTrack.id, nextQuad);
+                }}
+                className="pointer-events-auto absolute -ml-2 -mt-2 flex h-4 w-4 cursor-grab items-center justify-center rounded-full border-2 border-cyan-300 bg-zinc-950/90 shadow-md active:cursor-grabbing"
+                title={`Drag ${label} corner`}
+              >
+                <span className="h-1 w-1 rounded-full bg-cyan-300" />
+              </div>
+            ))}
+          </div>
+        );
+      })()}
 
     </section>
   );

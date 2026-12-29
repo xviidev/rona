@@ -219,6 +219,7 @@ mod tests {
                 id: "vendor:studio/attenuate".to_string(),
                 label: "Attenuate".to_string(),
                 category: "Vendor".to_string(),
+                mode: String::new(),
                 domain: EffectDomain::Audio,
                 params: vec![ParamSchema::float("factor", "Factor", 0.25, 0.0, 2.0, 0.05)],
                 requires: vec![],

@@ -543,9 +543,9 @@ async function importBrowserMediaToWasm(
   let latestState: StudioState | null = null;
   for (const f of files) {
     const url = URL.createObjectURL(f);
-    createdAssetUrls.set(assetId, url);
     const kind = inferMediaKind(f);
     const assetId = crypto.randomUUID();
+    createdAssetUrls.set(assetId, url);
     const probed = await probeWebMediaWithMediabunny(f, url).catch(() => ({
       width: null as number | null,
       height: null as number | null,

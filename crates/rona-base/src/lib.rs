@@ -50,6 +50,7 @@ mod tests {
             id: "vendor:crt".into(),
             label: "Retro CRT".into(),
             category: "Stylize".into(),
+            mode: String::new(),
             domain: EffectDomain::Visual,
             params: vec![ParamSchema::float("scanlines", "Scanlines", 0.4, 0.0, 1.0, 0.01)],
             requires: vec!["prev_frame".into()],

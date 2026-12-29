@@ -5,7 +5,6 @@ import {
   TextItalicIcon,
   TextStrikethroughIcon,
   TextUnderlineIcon,
-  UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { FontPicker } from "@/components/FontPicker";
 import { formatWeightOptions, TextEditorSection } from "@/components/TextEditorSection";
@@ -17,13 +16,13 @@ import {
   PanelSection,
   PillToggle,
   RonaSwitch,
-  Tooltip,
 } from "@/components/ui";
 import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
 import { CompactNumberRow, LabeledRow } from "@/components/ui/input";
 import {
   ColorPill,
   InspectorRow,
+  SectionResetButton,
   SegmentedControl,
   SliderWithBadge,
   UnitNumberInput,
@@ -67,30 +66,6 @@ type ActiveStylePatch = Partial<{
   active_bg_padding_x: number | null;
   active_bg_padding_y: number | null;
 }>;
-
-function ResetIconButton({
-  label,
-  disabled,
-  onClick,
-}: {
-  label: string;
-  disabled?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Tooltip label={label}>
-      <IconButton
-        size="sm"
-        disabled={disabled}
-        onClick={onClick}
-        aria-label={label}
-        className="h-6 w-6"
-      >
-        <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
-      </IconButton>
-    </Tooltip>
-  );
-}
 
 /**
  * Text domain panel (4 tabs + Base / Active Word state switcher for Subtitles):
@@ -323,7 +298,7 @@ export function TextInspectorPane({
             title="Active Typography"
             defaultOpen
             headerRight={
-              <ResetIconButton
+              <SectionResetButton
                 label="Reset active typography overrides"
                 disabled={isTypoOverrideDefault}
                 onClick={() =>
@@ -342,7 +317,7 @@ export function TextInspectorPane({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-[#8a8a93]">Font Override</span>
                 {activeFontFamily && (
-                  <ResetIconButton
+                  <SectionResetButton
                     label="Inherit base font"
                     onClick={() =>
                       patchAllActiveStyle({ active_font_family: null, active_font_weight: null })
@@ -409,7 +384,7 @@ export function TextInspectorPane({
             title="Active Pop & Motion"
             defaultOpen
             headerRight={
-              <ResetIconButton
+              <SectionResetButton
                 label="Reset active word motion"
                 disabled={isMotionDefault}
                 onClick={() =>
@@ -493,7 +468,7 @@ export function TextInspectorPane({
             title="Active Word Appearance"
             defaultOpen
             headerRight={
-              <ResetIconButton
+              <SectionResetButton
                 label="Reset active word appearance"
                 disabled={isActiveStyleDefault}
                 onClick={() =>
@@ -610,102 +585,14 @@ export function TextInspectorPane({
       );
     }
 
-    const strokeW = Math.round(layer.stroke_width ?? 0);
-    const shadowOn = Boolean(layer.shadow_enabled);
-    const isAppearanceDefault = strokeW === 0 && !shadowOn;
-
     return (
       <div className="space-y-1">
         {stateSwitcher}
-        <PanelSection
-          title="Text Appearance"
-          defaultOpen
-          headerRight={
-            <ResetIconButton
-              label="Reset text appearance"
-              disabled={isAppearanceDefault}
-              onClick={() =>
-                onPatch(layer.id, {
-                  stroke_width: 0,
-                  shadow_enabled: false,
-                  shadow_blur: 16,
-                  shadow_offset_x: 0,
-                  shadow_offset_y: 4,
-                  shadow_hex: "#00000080",
-                })
-              }
-            />
-          }
-        >
-          {layer.fill_hex && (
-            <ColorPickerRow
-              label="Text Color"
-              value={layer.fill_hex}
-              onChange={(hex) => onPatch(layer.id, { fill_hex: hex })}
-            />
-          )}
-
-          <CompactNumberRow
-            label="Stroke"
-            value={strokeW}
-            min={0}
-            max={80}
-            step={1}
-            unit="px"
-            onChange={(v) => onPatch(layer.id, { stroke_width: v })}
-          />
-
-          {strokeW > 0 && (
-            <LabeledRow label="Stroke Color">
-              <ColorSwatchPicker
-                value={layer.stroke_hex ?? "#ffffff"}
-                onChange={(hex) => onPatch(layer.id, { stroke_hex: hex })}
-              />
-            </LabeledRow>
-          )}
-
-          <SwitchRow
-            label="Drop Shadow"
-            checked={shadowOn}
-            onCheckedChange={(v) => onPatch(layer.id, { shadow_enabled: v })}
-          />
-
-          {shadowOn && (
-            <div className="space-y-1.5 pt-0.5">
-              <ColorPickerRow
-                label="Shadow Color"
-                value={layer.shadow_hex ?? "#00000080"}
-                onChange={(hex) => onPatch(layer.id, { shadow_hex: hex })}
-              />
-              <StackedSliderRow
-                label="Blur"
-                value={Math.round(layer.shadow_blur ?? 16)}
-                min={0}
-                max={80}
-                step={1}
-                suffix=" px"
-                onChange={(v) => onPatch(layer.id, { shadow_blur: v })}
-              />
-              <CompactNumberRow
-                label="Offset X"
-                value={Math.round(layer.shadow_offset_x ?? 0)}
-                min={-200}
-                max={200}
-                step={1}
-                unit="px"
-                onChange={(v) => onPatch(layer.id, { shadow_offset_x: v })}
-              />
-              <CompactNumberRow
-                label="Offset Y"
-                value={Math.round(layer.shadow_offset_y ?? 4)}
-                min={-200}
-                max={200}
-                step={1}
-                unit="px"
-                onChange={(v) => onPatch(layer.id, { shadow_offset_y: v })}
-              />
-            </div>
-          )}
+        <PanelSection title="Text Appearance" defaultOpen>
+          <p className="text-[11px] leading-relaxed text-[#71717a]">
+            Fill, stroke (including alignment), and drop shadow are configured in the{" "}
+            <span className="font-medium text-[#d4d4d8]">Color</span> panel.
+          </p>
         </PanelSection>
 
         {renderPresetsSection()}
@@ -722,7 +609,7 @@ export function TextInspectorPane({
           <PanelGroup
             title="Active Word Pill"
             headerRight={
-              <ResetIconButton
+              <SectionResetButton
                 label="Reset active word background"
                 disabled={!activeBgOn}
                 onClick={() =>
@@ -822,7 +709,7 @@ export function TextInspectorPane({
         <PanelGroup
           title="Background"
           headerRight={
-            <ResetIconButton
+            <SectionResetButton
               label="Reset background"
               disabled={!bgEnabled}
               onClick={() =>
@@ -947,7 +834,7 @@ export function TextInspectorPane({
         title="Subtitle Timing"
         defaultOpen
         headerRight={
-          <ResetIconButton
+          <SectionResetButton
             label="Clear word timings"
             disabled={!subtitleTimingOn}
             onClick={clearSubtitleTiming}

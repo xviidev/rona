@@ -204,21 +204,21 @@ export function CurvePanel({
       <PanelContent innerClassName="space-y-3 p-3">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-[#a1a1aa]">Kurva Bezier Kustom</span>
+            <span className="text-[11px] font-medium text-[#a1a1aa]">Custom Bezier Curve</span>
             <span className="font-mono text-[10px] text-[#71717a]">{currentEasing}</span>
           </div>
           <CubicBezierEditor
             points={bezierPts}
             onChange={setBezierPts}
             onCommit={(pts) => {
-              const serialized = `cubic(${pts[0].toFixed(3)},${pts[1].toFixed(3)},${pts[2].toFixed(3)},${pts[3].toFixed(3)})`;
+              const serialized = `cubic_bezier(${pts[0].toFixed(3)},${pts[1].toFixed(3)},${pts[2].toFixed(3)},${pts[3].toFixed(3)})`;
               onSelectEasing(serialized);
             }}
           />
         </div>
 
         <div className="space-y-1.5">
-          <span className="block text-[11px] font-medium text-[#a1a1aa]">Preset Kurva</span>
+          <span className="block text-[11px] font-medium text-[#a1a1aa]">Curve Presets</span>
           <div className="grid grid-cols-2 gap-2">
             {EASING_PRESETS.map((preset) => {
               const selected = currentEasing === preset.id;

@@ -853,13 +853,71 @@ export const ronaBridge = {
       : webStudioRuntime.invokeStudioCommand<{ message: string; state: StudioState }>("run_ai_command", { prompt }),
   undo: () => (isDesktopTauri() ? invoke<StudioState>("undo") : webStudioRuntime.undo()),
   redo: () => (isDesktopTauri() ? invoke<StudioState>("redo") : webStudioRuntime.redo()),
+  addPage: (opts?: { name?: string | null; width?: number | null; height?: number | null; duplicateCurrent?: boolean }) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("add_page", {
+          name: opts?.name ?? null,
+          width: opts?.width ?? null,
+          height: opts?.height ?? null,
+          duplicateCurrent: opts?.duplicateCurrent ?? false,
+        })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("add_page", {
+          name: opts?.name ?? null,
+          width: opts?.width ?? null,
+          height: opts?.height ?? null,
+          duplicateCurrent: opts?.duplicateCurrent ?? false,
+        }),
+  selectPage: (index: number) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("select_page", { index })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("select_page", { index }),
+  duplicatePage: (index: number) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("duplicate_page", { index })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("duplicate_page", { index }),
+  deletePage: (index: number) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("delete_page", { index })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("delete_page", { index }),
+  renamePage: (index: number, name: string) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("rename_page", { index, name })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("rename_page", { index, name }),
+  movePage: (from: number, to: number) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("move_page", { from, to })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("move_page", { from, to }),
+  createMotionTrack: (sourceNodeId: string, mode: string, name?: string | null) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("create_motion_track", { sourceNodeId, mode, name: name ?? null })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("create_motion_track", { sourceNodeId, mode, name: name ?? null }),
+  renameMotionTrack: (trackId: string, name: string) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("rename_motion_track", { trackId, name })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("rename_motion_track", { trackId, name }),
+  updateMotionTrackQuad: (trackId: string, quad: { tl: [number, number]; tr: [number, number]; br: [number, number]; bl: [number, number] }, referenceTime?: number | null) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("update_motion_track_quad", { trackId, quad, referenceTime: referenceTime ?? null })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("update_motion_track_quad", { trackId, quad, referenceTime: referenceTime ?? null }),
+  deleteMotionTrack: (trackId: string) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("delete_motion_track", { trackId })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("delete_motion_track", { trackId }),
+  applyMotionTrack: (trackId: string, targetNodeId: string, applyMode: "transform" | "corner_pin", includeScale: boolean, includeRotation: boolean) =>
+    isDesktopTauri()
+      ? invoke<StudioState>("apply_motion_track", { trackId, targetNodeId, applyMode, includeScale, includeRotation })
+      : webStudioRuntime.invokeStudioCommand<StudioState>("apply_motion_track", { trackId, targetNodeId, applyMode, includeScale, includeRotation }),
+  runMotionTrack: (trackId: string, direction: "forward" | "backward") =>
+    isDesktopTauri()
+      ? invoke<StudioState>("run_motion_track", { trackId, direction })
+      : Promise.reject(new Error("Frame-sequence motion tracking is currently available on Desktop")),
   saveProject: (path: string | null) =>
     isDesktopTauri()
       ? invoke<StudioState>("save_project", { path })
       : webStudioRuntime.saveProjectToBrowser(),
-  openProject: (path: string) =>
+  openProject: (path: string, expectedMode?: string | null) =>
     isDesktopTauri()
-      ? invoke<StudioState>("open_project", { path })
+      ? invoke<StudioState>("open_project", { path, expectedMode: expectedMode ?? null })
       : webStudioRuntime.pickAndOpenProject(),
   resetDemo: () =>
     isDesktopTauri()

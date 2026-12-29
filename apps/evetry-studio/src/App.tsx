@@ -8,6 +8,7 @@ import {
   ArrowRight01Icon,
   CircleIcon,
   Download01Icon,
+  FloppyDiskIcon,
   FolderOpenIcon,
   Home01Icon,
   Image01Icon,
@@ -20,7 +21,7 @@ import {
   TextIcon,
   UndoIcon,
 } from "@hugeicons/core-free-icons";
-import { EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
+import { ContextualToolsPopup, EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
 import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
@@ -162,6 +163,8 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [activeCompoundId, setActiveCompoundId] = useState<string | null>(null);
   const [curveMode, setCurveMode] = useState(false);
+  const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
+  const [isTracking, setIsTracking] = useState(false);
   const [toolMode, setToolMode] = useState<CanvasToolMode>("select");
   const [transitionBoundary, setTransitionBoundary] = useState<{
     clipAId: string;
@@ -179,7 +182,8 @@ export default function App() {
     if (!raw.partial) return incoming;
     const prev = latestStateRef.current;
     if (!prev) return incoming;
-    const { partial: _partial, ...delta } = raw;
+    const delta = { ...raw };
+    delete delta.partial;
     return { ...prev, ...delta } as StudioState;
   }, []);
   const applyState = useCallback((seq: number, next: StudioState) => {
@@ -201,6 +205,44 @@ export default function App() {
       setStatus(String(err));
     }
   }, [applyState]);
+
+  const inferProjectMode = useCallback((next: StudioState, fallbackMode?: "forma" | "reel"): "forma" | "reel" => {
+    const explicit = (next.project_mode ?? "").trim().toLowerCase();
+    if (explicit === "forma" || explicit === "reel") return explicit;
+    if (fallbackMode) return fallbackMode;
+    const hasReelLayers = next.layers.some((l) => {
+      const k = l.kind.toLowerCase();
+      const r = (l.role ?? "").toLowerCase();
+      return k === "video" || k === "audio" || r === "video" || r === "audio" || r === "subtitle";
+    });
+    if (hasReelLayers) return "reel";
+    const hasReelMedia = (next.media ?? []).some((m) => {
+      const k = m.kind.toLowerCase();
+      return k.includes("video") || k.includes("audio");
+    });
+    return hasReelMedia ? "reel" : "forma";
+  }, []);
+
+  const handleOpenProjectPath = useCallback(
+    async (path: string, switchModeFromProject: boolean, hintedMode?: "forma" | "reel") => {
+      const seq = ++stateSeqRef.current;
+      const expectedMode =
+        !switchModeFromProject && (mode === "forma" || mode === "reel") ? mode : null;
+      try {
+        const next = await ronaBridge.openProject(path, expectedMode);
+        applyState(seq, next);
+        setActiveCompoundId(null);
+        setTransitionBoundary(null);
+        setStatus(`Opened: ${path}`);
+        if (switchModeFromProject) {
+          setMode(inferProjectMode(next, hintedMode));
+        }
+      } catch (err) {
+        setStatus(`Failed to open project: ${String(err)}`);
+      }
+    },
+    [applyState, inferProjectMode, mode]
+  );
 
   // Sistem track Reel berbasis `node.role` + `node.frame.z` (tanpa 3 Group pembungkus palsu).
   const handleAddNode = useCallback(
@@ -230,7 +272,7 @@ export default function App() {
         ? computeVideoTrackTail(videoClips, asset?.duration_secs ?? 5.0)
         : null;
       await runAction(
-        asOverlay ? "Ditambahkan sebagai overlay" : "Ditambahkan ke timeline",
+        asOverlay ? "Added as overlay" : "Added to timeline",
         async () => {
           let next = await ronaBridge.addMediaToTimeline(assetId, asOverlay, null, startTime);
           if (mode === "reel" && role && next.selected?.[0]) {
@@ -267,12 +309,12 @@ export default function App() {
       const indexMap = indexLayerTree(layers);
       const entry = indexMap.get(id);
       if (!entry || !canAssignTrackRole(entry.layer, targetRole)) {
-        setStatus("Layer tidak dapat dipindahkan ke sekat track tersebut");
+        setStatus("Layer cannot be moved to that track");
         return;
       }
       const touchesVideo =
         entry.trackRole === REEL_TRACK_VIDEO || targetRole === REEL_TRACK_VIDEO;
-      await runAction("Track & Z-order diperbarui", async () => {
+      await runAction("Track & Z-order updated", async () => {
         const mediaAsset =
           targetRole === REEL_TRACK_VIDEO && entry.layer.asset_id
             ? state?.media?.find((m) => m.id === entry.layer.asset_id)
@@ -316,14 +358,14 @@ export default function App() {
       const entry = indexMap.get(id);
       if (mode === "reel") {
         if (!entry || !canDropNode(entry.layer, targetParentId, true, indexMap)) {
-          setStatus("Layer tidak dapat dipindahkan ke lokasi tersebut");
+          setStatus("Layer cannot be moved to that location");
           return;
         }
       }
       const touchesVideoTrack =
         mode === "reel" &&
         (entry?.trackRole === REEL_TRACK_VIDEO || targetRole === REEL_TRACK_VIDEO);
-      await runAction("Layer dipindahkan", async () => {
+      await runAction("Layer moved", async () => {
         let next = await ronaBridge.moveNode(id, targetParentId, targetIndex ?? null);
         if (mode === "reel" && targetParentId === null && targetRole && entry?.layer.role !== targetRole) {
           next = await ronaBridge.updateNode(id, { role: targetRole });
@@ -464,16 +506,16 @@ export default function App() {
         total: 0,
         percent: 0,
         fps: 0,
-        stage: `Menyiapkan ekspor ${ext.toUpperCase()}...`,
+        stage: `Preparing ${ext.toUpperCase()} export...`,
         encoder: null,
       });
-      setStatus(`Mengekspor ${ext.toUpperCase()}...`);
+      setStatus(`Exporting ${ext.toUpperCase()}...`);
       try {
         const res = await ronaBridge.exportVideo(targetPath, options);
-        setExportMessage(`Selesai: ${res}`);
-        setStatus(`Ekspor selesai: ${res}`);
+        setExportMessage(`Done: ${res}`);
+        setStatus(`Export complete: ${res}`);
       } catch (err) {
-        const msg = `Gagal ekspor: ${err}`;
+        const msg = `Export failed: ${err}`;
         setExportMessage(msg);
         setStatus(msg);
       } finally {
@@ -487,18 +529,18 @@ export default function App() {
     async (options: ImageExportOptions) => {
       if (exporting) return;
       const ext = options.format === "jpeg" ? "jpg" : options.format;
-      const baseName = (state?.scene.name || "desain").replace(/[^a-zA-Z0-9_-]+/g, "_");
+      const baseName = (state?.scene.name || "design").replace(/[^a-zA-Z0-9_-]+/g, "_");
       const targetPath = await ronaBridge.pickExportFile(ext, `${baseName}.${ext}`);
       if (!targetPath) return;
       setExporting(true);
       setExportMessage("");
-      setStatus(`Mengekspor ${options.format.toUpperCase()}...`);
+      setStatus(`Exporting ${options.format.toUpperCase()}...`);
       try {
         const res = await ronaBridge.exportImage(targetPath, options);
-        setExportMessage(`Tersimpan: ${res}`);
-        setStatus(`Ekspor ${options.format.toUpperCase()}: ${res}`);
+        setExportMessage(`Saved: ${res}`);
+        setStatus(`Exported ${options.format.toUpperCase()}: ${res}`);
       } catch (err) {
-        const msg = `Gagal ekspor: ${err}`;
+        const msg = `Export failed: ${err}`;
         setExportMessage(msg);
         setStatus(msg);
       } finally {
@@ -599,7 +641,7 @@ export default function App() {
 
   useEffect(() => {
     if (!ronaBridge.isAvailable()) {
-      setStatus("Preview Mode (Tauri IPC belum terhubung)");
+      setStatus("Preview Mode (Tauri IPC not connected)");
       return;
     }
     void runAction("Ready", async () => {
@@ -628,9 +670,9 @@ export default function App() {
           .then((next) => {
             const seq = ++stateSeqRef.current;
             applyState(seq, next);
-            setStatus(`Diimpor: ${fp.split(/[\\/]/).pop()}`);
+            setStatus(`Imported: ${fp.split(/[\\/]/).pop()}`);
           })
-          .catch((err) => setStatus(`Gagal impor: ${err}`));
+          .catch((err) => setStatus(`Import failed: ${err}`));
       }
     });
     const unsubMediaProgress = ronaBridge.onMediaImportProgress((ev) => {
@@ -658,7 +700,7 @@ export default function App() {
     const unsubProgress = ronaBridge.onExportProgress((p) => {
       setExportProgress(p);
       const fpsLabel = p.fps && p.fps > 0 ? ` • ${p.fps.toFixed(1)} fps` : "";
-      const frameLabel = p.total > 0 ? ` ${p.current}/${p.total} frame` : "";
+      const frameLabel = p.total > 0 ? ` ${p.current}/${p.total} frames` : "";
       setStatus(`${p.stage}${frameLabel} (${p.percent}%)${fpsLabel}`);
     });
     const unsubProjectIo = ronaBridge.onProjectIoProgress((p) => {
@@ -687,7 +729,7 @@ export default function App() {
             const next = await ronaBridge.getState();
             const seq = ++stateSeqRef.current;
             applyState(seq, next);
-            setStatus(`Diimpor: ${paths.join(", ")}`);
+            setStatus(`Imported: ${paths.join(", ")}`);
           }
           return;
         }
@@ -728,9 +770,9 @@ export default function App() {
               }
               const seq = ++stateSeqRef.current;
               applyState(seq, next);
-              setStatus(`Diimpor: ${fp.split(/[\\/]/).pop()}`);
+              setStatus(`Imported: ${fp.split(/[\\/]/).pop()}`);
             })
-            .catch((err) => setStatus(`Gagal impor: ${err}`));
+            .catch((err) => setStatus(`Import failed: ${err}`));
         }
       } catch (err) {
         setStatus(`Import error: ${err}`);
@@ -744,7 +786,7 @@ export default function App() {
       if (!ronaBridge.isAvailable()) return;
       try {
         if (!navigator.clipboard?.read) {
-          setStatus("Tekan Ctrl+V untuk menempel gambar dari clipboard");
+          setStatus("Press Ctrl+V to paste an image from clipboard");
           return;
         }
         const clipItems = await navigator.clipboard.read();
@@ -791,12 +833,12 @@ export default function App() {
           }
           const seq = ++stateSeqRef.current;
           applyState(seq, next);
-          setStatus("Gambar dari clipboard ditempel");
+          setStatus("Image pasted from clipboard");
           return;
         }
-        setStatus("Clipboard tidak berisi gambar");
+        setStatus("Clipboard does not contain an image");
       } catch {
-        setStatus("Tekan Ctrl+V untuk menempel gambar dari clipboard");
+        setStatus("Press Ctrl+V to paste an image from clipboard");
       }
     },
     [applyState, mode, state?.layers]
@@ -850,9 +892,9 @@ export default function App() {
         }
         const seq = ++stateSeqRef.current;
         applyState(seq, next);
-        setStatus("Gambar dari clipboard ditempel");
+        setStatus("Image pasted from clipboard");
       } catch (err) {
-        setStatus(`Gagal tempel gambar: ${err}`);
+        setStatus(`Paste failed: ${err}`);
       }
     };
     window.addEventListener("paste", onPaste);
@@ -872,7 +914,7 @@ export default function App() {
   // Frame-locked atomic playback loop (1× IPC tick_and_present per frame, 0× full-App React setState di 60Hz).
   // Monotonic clock, After Effects-style frame buffering, dan GPU RAM Preview Cache dijalankan di backend.
   useEffect(() => {
-    if (!state?.clock.is_playing || !ronaBridge.isAvailable()) return;
+    if (mode === "launcher" || !state?.clock.is_playing || !ronaBridge.isAvailable()) return;
     let cancelled = false;
     let tickInFlight = false;
     let raf = 0;
@@ -911,7 +953,7 @@ export default function App() {
       cancelAnimationFrame(raf);
       playbackClockStore.update({ isBuffering: false });
     };
-  }, [state?.clock.is_playing, applyState]);
+  }, [mode, state?.clock.is_playing, applyState]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -948,8 +990,7 @@ export default function App() {
         void (async () => {
           const path = await ronaBridge.pickOpenProject();
           if (path) {
-            await runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
-            setMode("forma");
+            await handleOpenProjectPath(path, false);
           }
         })();
       } else if (mod && ev.key.toLowerCase() === "d") {
@@ -1086,7 +1127,7 @@ export default function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [state, mode, aiOpen, activeCompoundId, runAction, handleInput, handleSplitSelected, handleDuplicateSelected, handleDeleteSelected]);
+  }, [state, mode, aiOpen, activeCompoundId, runAction, handleInput, handleOpenProjectPath, handleSplitSelected, handleDuplicateSelected, handleDeleteSelected]);
 
   const curTime = state?.clock.time ?? 0;
   const totalDur = Math.max(0.1, state?.scene.duration ?? 6);
@@ -1126,8 +1167,13 @@ export default function App() {
           <Button
             size="icon"
             variant={mode === "launcher" ? "active" : "ghost"}
-            title="Launcher / Proyek Terbaru"
-            onClick={() => setMode("launcher")}
+            title="Launcher / Recent Projects"
+            onClick={() => {
+              if (state?.clock.is_playing) {
+                void handleInput({ type: "set_playing", playing: false });
+              }
+              setMode("launcher");
+            }}
           >
             <HugeiconsIcon icon={Home01Icon} size={14} strokeWidth={1.8} />
           </Button>
@@ -1162,13 +1208,12 @@ export default function App() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  title="Buka .rona (Ctrl+O)"
+                  title="Open .rona (Ctrl+O)"
                   onClick={() => {
                     void (async () => {
                       const p = await ronaBridge.pickOpenProject();
                       if (p) {
-                        await runAction(`Opened: ${p}`, () => ronaBridge.openProject(p));
-                        setMode("forma");
+                        await handleOpenProjectPath(p, false);
                       }
                     })();
                   }}
@@ -1178,7 +1223,7 @@ export default function App() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  title="Simpan .rona (Ctrl+S)"
+                  title="Save .rona (Ctrl+S)"
                   onClick={() => {
                     void (async () => {
                       const p =
@@ -1187,7 +1232,7 @@ export default function App() {
                     })();
                   }}
                 >
-                  <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={1.8} />
+                  <HugeiconsIcon icon={FloppyDiskIcon} size={14} strokeWidth={1.8} />
                 </Button>
               </div>
             </>
@@ -1196,30 +1241,32 @@ export default function App() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           {mode !== "launcher" && (
-            <button
-              type="button"
-              onClick={() => { setSettingsOpen(false); setExportPanelOpen((v) => !v); }}
-              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
-                exportPanelOpen
-                  ? "bg-white text-[#09090b] ring-1 ring-white/40"
-                  : "bg-[#f4f4f5] text-[#09090b] hover:bg-white"
-              }`}
-            >
-              <HugeiconsIcon icon={Download01Icon} size={13} strokeWidth={2} />
-              <span>{exporting ? `${exportProgress?.percent ?? 0}%` : "Ekspor"}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => { setSettingsOpen(false); setExportPanelOpen((v) => !v); }}
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                  exportPanelOpen
+                    ? "bg-white text-[#09090b] ring-1 ring-white/40"
+                    : "bg-[#f4f4f5] text-[#09090b] hover:bg-white"
+                }`}
+              >
+                <HugeiconsIcon icon={Download01Icon} size={13} strokeWidth={2} />
+                <span>{exporting ? `${exportProgress?.percent ?? 0}%` : "Export"}</span>
+              </button>
+
+              <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+
+              <Button
+                size="icon"
+                variant="ghost"
+                title={mode === "forma" ? "Canvas Settings" : "Scene Settings"}
+                onClick={() => setSceneOpen(true)}
+              >
+                <HugeiconsIcon icon={SlidersHorizontalIcon} size={14} strokeWidth={1.8} />
+              </Button>
+            </>
           )}
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
-          <Button
-            size="icon"
-            variant="ghost"
-            title="Canvas / Scene Settings"
-            onClick={() => setSceneOpen(true)}
-          >
-            <HugeiconsIcon icon={SlidersHorizontalIcon} size={14} strokeWidth={1.8} />
-          </Button>
         </div>
       </header>
 
@@ -1228,12 +1275,11 @@ export default function App() {
           recent={state?.recent_projects ?? []}
           templates={state?.templates ?? []}
           onStartMode={(m) => void switchEditorMode(m)}
-          onOpenProject={(p) => {
+          onOpenProject={(p, entryMode) => {
             void (async () => {
               const target = p ?? (await ronaBridge.pickOpenProject());
               if (target) {
-                await runAction(`Opened: ${target}`, () => ronaBridge.openProject(target));
-                setMode("forma");
+                await handleOpenProjectPath(target, true, entryMode);
               }
             })();
           }}
@@ -1301,7 +1347,7 @@ export default function App() {
               void handleAddMediaToTimeline(assetId, asOverlay)
             }
             onRemoveMediaAsset={(assetId) =>
-              void runAction("Media dihapus", () => ronaBridge.removeMediaAsset(assetId))
+              void runAction("Media removed", () => ronaBridge.removeMediaAsset(assetId))
             }
             onApplyTemplate={(tid) => {
               setActiveCompoundId(null);
@@ -1320,12 +1366,12 @@ export default function App() {
             }
             onResetDemo={() => {
               setActiveCompoundId(null);
-              void runAction("Proyek baru dibuat", () => ronaBridge.resetDemo());
+              void runAction("New project created", () => ronaBridge.resetDemo());
             }}
             onOpenProjectDialog={() => {
               void (async () => {
                 const path = await ronaBridge.pickOpenProject();
-                if (path) await runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
+                if (path) await handleOpenProjectPath(path, false);
               })();
             }}
             onSaveProject={() => {
@@ -1335,8 +1381,7 @@ export default function App() {
               })();
             }}
             onOpenRecentProject={(path) => {
-              setActiveCompoundId(null);
-              void runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
+              void handleOpenProjectPath(path, false);
             }}
           />
             );
@@ -1350,8 +1395,27 @@ export default function App() {
                 toolMode={toolMode}
                 onSelectTool={setToolMode}
                 keymap={settings.keymap}
+                activeTrack={
+                  mode === "reel"
+                    ? (state?.tracks ?? []).find((tr) => tr.id === activeTrackId) ?? null
+                    : null
+                }
+                onUpdateTrackQuad={(trackId, quad) => {
+                  void runAction("Track surface updated", () =>
+                    ronaBridge.updateMotionTrackQuad(trackId, quad)
+                  );
+                }}
                 onState={setState}
                 onInput={handleInput}
+              />
+
+              {/* Figma-style Floating Contextual Tools Popup (Crop, Shape Builder, Vector Sub-Tools) */}
+              <ContextualToolsPopup
+                state={state}
+                mode={mode === "reel" ? "reel" : "forma"}
+                isMobile={isMobile}
+                onSelectTool={setToolMode}
+                onInput={(inp) => void handleInput(inp)}
               />
 
               {/* Floating Enterprise Transport & Zoom Control Dock (Mode Reel) */}
@@ -1390,7 +1454,7 @@ export default function App() {
                         onClick={() =>
                           void handleInput({ type: "seek", time: Math.max(0, curTime - frameStep) })
                         }
-                        title="Mundur 1 frame"
+                        title="Step back 1 frame"
                         className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
                         <HugeiconsIcon icon={ArrowLeft01Icon} size={13} strokeWidth={1.9} />
@@ -1435,7 +1499,7 @@ export default function App() {
                             time: Math.min(totalDur, curTime + frameStep),
                           })
                         }
-                        title="Maju 1 frame"
+                        title="Step forward 1 frame"
                         className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
                         <HugeiconsIcon icon={ArrowRight01Icon} size={13} strokeWidth={1.9} />
@@ -1450,7 +1514,7 @@ export default function App() {
                         type="button"
                         whileTap={{ scale: 0.88 }}
                         onClick={() => zoomCanvasBy(0.85)}
-                        title="Perkecil kanvas"
+                        title="Zoom out canvas"
                         className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
                         −
@@ -1459,7 +1523,7 @@ export default function App() {
                         type="button"
                         whileTap={{ scale: 0.94 }}
                         onClick={fitCanvas}
-                        title="Pas-kan kanvas ke layar (0)"
+                        title="Fit canvas to screen (0)"
                         className="mono min-w-[42px] cursor-pointer rounded-md px-1.5 py-0.5 text-center text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] hover:text-white"
                       >
                         {canvasZoomPct}%
@@ -1468,7 +1532,7 @@ export default function App() {
                         type="button"
                         whileTap={{ scale: 0.88 }}
                         onClick={() => zoomCanvasBy(1.18)}
-                        title="Perbesar kanvas"
+                        title="Zoom in canvas"
                         className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
                         +
@@ -1506,7 +1570,7 @@ export default function App() {
                   onApplyBoundaryTransition={(transitionId, overridePair) => {
                     const pair = transitionBoundary ?? overridePair;
                     if (!pair) return;
-                    void runAction("Transisi diterapkan", () =>
+                    void runAction("Transition applied", () =>
                       ronaBridge.upsertTransition(
                         pair.clipAId,
                         pair.clipBId,
@@ -1537,10 +1601,67 @@ export default function App() {
                       ronaBridge.attachLayerEffect(parentId, effectId, name ?? null)
                     )
                   }
+                  tracks={state?.tracks ?? []}
+                  activeTrackId={activeTrackId}
+                  isTracking={isTracking}
+                  onSelectTrack={setActiveTrackId}
+                  onCreateTrack={(sourceNodeId, trackMode) => {
+                    void (async () => {
+                      const next = await runAction("Track created", () =>
+                        ronaBridge.createMotionTrack(sourceNodeId, trackMode)
+                      );
+                      const last = next?.tracks?.[next.tracks.length - 1];
+                      if (last) setActiveTrackId(last.id);
+                    })();
+                  }}
+                  onRenameTrack={(trackId, name) => {
+                    void runAction("Track renamed", () =>
+                      ronaBridge.renameMotionTrack(trackId, name)
+                    );
+                  }}
+                  onDeleteTrack={(trackId) => {
+                    void runAction("Track deleted", () => ronaBridge.deleteMotionTrack(trackId));
+                    if (activeTrackId === trackId) setActiveTrackId(null);
+                  }}
+                  onRunTrack={(trackId, direction) => {
+                    void (async () => {
+                      setIsTracking(true);
+                      setStatus(`Tracking ${direction}...`);
+                      try {
+                        await runAction(
+                          `Tracked ${direction}`,
+                          () => ronaBridge.runMotionTrack(trackId, direction)
+                        );
+                      } finally {
+                        setIsTracking(false);
+                      }
+                    })();
+                  }}
+                  onResetTrackQuad={(trackId) => {
+                    void runAction("Track quad reset", () =>
+                      ronaBridge.updateMotionTrackQuad(trackId, {
+                        tl: [0.3, 0.3],
+                        tr: [0.7, 0.3],
+                        br: [0.7, 0.7],
+                        bl: [0.3, 0.7],
+                      })
+                    );
+                  }}
+                  onApplyTrack={(trackId, targetNodeId, opts) => {
+                    void runAction("Track applied", () =>
+                      ronaBridge.applyMotionTrack(
+                        trackId,
+                        targetNodeId,
+                        opts.mode,
+                        opts.applyScale,
+                        opts.applyRotation
+                      )
+                    );
+                  }}
                   onRemoveNodeById={(nodeId) => void handleRemoveNodeById(nodeId)}
                   onApplyAnimationPreset={(nodeId, presetId, phase) =>
                     void runAction(
-                      presetId ? "Preset animasi diterapkan" : "Animasi direset",
+                      presetId ? "Animation preset applied" : "Animation reset",
                       () => ronaBridge.applyAnimationPreset(nodeId, presetId, phase ?? null)
                     )
                   }
@@ -1567,7 +1688,7 @@ export default function App() {
                     void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
                   }
                   onTogglePropKeyframe={(id, prop, value) =>
-                    void runAction("Keyframe properti diubah", () =>
+                    void runAction("Property keyframe toggled", () =>
                       ronaBridge.togglePropKeyframe(id, prop, value)
                     )
                   }
@@ -1587,13 +1708,30 @@ export default function App() {
                 isMobile={isMobile}
                 state={state}
                 toolbarSlot={
-                  <EditorToolbar
-                    state={state}
-                    toolMode={toolMode}
-                    onSelectTool={setToolMode}
-                    onFit={fitCanvas}
-                    onInput={(inp) => void handleInput(inp)}
-                  />
+                  <div className="flex items-center gap-1">
+                    <EditorToolbar
+                      mode="reel"
+                      showZoomPct={false}
+                      state={state}
+                      toolMode={toolMode}
+                      onSelectTool={setToolMode}
+                      onFit={fitCanvas}
+                      onInput={(inp) => void handleInput(inp)}
+                    />
+                    <div className="mx-0.5 h-3.5 w-px bg-zinc-800" />
+                    <Button
+                      size="icon"
+                      variant={state?.snap_enabled ? "active" : "ghost"}
+                      title="Toggle Magnet Snapping"
+                      onClick={() =>
+                        void runAction("Magnet toggled", () =>
+                          ronaBridge.setSnapEnabled(!(state?.snap_enabled ?? true))
+                        )
+                      }
+                    >
+                      <HugeiconsIcon icon={MagnetIcon} size={13} strokeWidth={1.8} />
+                    </Button>
+                  </div>
                 }
                 activeCompoundId={activeCompoundId}
                 curveMode={curveMode}
@@ -1691,14 +1829,14 @@ export default function App() {
                 }
               />
             ) : (
-              /* Forma Pages Dock (persis referensi Forma egui) */
+              /* Forma Bottom Toolbar & Zoom Dock */
               <section className="flex shrink-0 flex-col border-t border-[#1f1f25] bg-[#0e0e11] select-none">
-                <div className="no-scrollbar flex h-9 items-center justify-between gap-2 overflow-x-auto border-b border-[#1f1f25]/80 px-3">
+                <div className="no-scrollbar flex h-9 items-center justify-between gap-2 overflow-x-auto px-3">
                   <div className="flex items-center gap-1">
                     <Button
                       size="icon"
                       variant="ghost"
-                      title="Tambah Persegi"
+                      title="Add Rectangle"
                       onClick={() => void handleAddNode("rect", null, "Added Rect")}
                     >
                       <HugeiconsIcon icon={SquareIcon} size={14} strokeWidth={1.8} />
@@ -1706,7 +1844,7 @@ export default function App() {
                     <Button
                       size="icon"
                       variant="ghost"
-                      title="Tambah Lingkaran"
+                      title="Add Ellipse"
                       onClick={() =>
                         void handleAddNode("ellipse", null, "Added Ellipse")
                       }
@@ -1716,7 +1854,7 @@ export default function App() {
                     <Button
                       size="icon"
                       variant="ghost"
-                      title="Tambah Teks"
+                      title="Add Text"
                       onClick={() => void handleAddNode("text", null, "Added Text")}
                     >
                       <HugeiconsIcon icon={TextIcon} size={14} strokeWidth={1.8} />
@@ -1724,13 +1862,15 @@ export default function App() {
                     <Button
                       size="icon"
                       variant="ghost"
-                      title="Impor Media"
+                      title="Import Media"
                       onClick={() => void handleImportMedia()}
                     >
                       <HugeiconsIcon icon={Image01Icon} size={14} strokeWidth={1.8} />
                     </Button>
                     <div className="mx-1 h-4 w-px bg-zinc-800" />
                     <EditorToolbar
+                      mode="forma"
+                      showZoomPct={false}
                       state={state}
                       toolMode={toolMode}
                       onSelectTool={setToolMode}
@@ -1752,12 +1892,11 @@ export default function App() {
                     </Button>
                   </div>
 
-                  <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                    <span>1 halaman</span>
+                  <div className="flex items-center gap-1 text-[11px] text-zinc-400">
                     <button
                       type="button"
                       onClick={() => zoomCanvasBy(0.85)}
-                      title="Perkecil kanvas"
+                      title="Zoom out canvas"
                       className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                     >
                       −
@@ -1765,7 +1904,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={fitCanvas}
-                      title="Pas-kan kanvas ke layar (0)"
+                      title="Fit canvas to screen (0)"
                       className="mono min-w-[40px] cursor-pointer rounded-md px-1 py-0.5 text-center text-zinc-200 hover:bg-zinc-800"
                     >
                       {canvasZoomPct}%
@@ -1773,41 +1912,105 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => zoomCanvasBy(1.18)}
-                      title="Perbesar kanvas"
+                      title="Zoom in canvas"
                       className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                     >
                       +
                     </button>
                   </div>
                 </div>
-
-                {!isMobile && (
-                <div className="flex h-[96px] items-center gap-2.5 overflow-x-auto px-3 py-2">
-                  <button
-                    type="button"
-                    onClick={() => setSceneOpen(true)}
-                    title="Klik untuk pengaturan halaman / ukuran kanvas"
-                    className="relative flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-end rounded-lg border border-white/70 bg-[#17171b] p-1.5 transition-colors hover:bg-zinc-800/80"
-                  >
-                    <span className="absolute left-1.5 top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded bg-[#f4f4f5] px-1 text-[9.5px] font-semibold text-[#09090b]">
-                      1
-                    </span>
-                    <span className="w-full truncate text-center text-[10px] text-zinc-300">
-                      {state?.scene.name || "Halaman #1"}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSceneOpen(true)}
-                    title="Pengaturan ukuran kanvas / halaman"
-                    className="flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-[#1f1f25] bg-[#0e0e11] text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
-                  >
-                    <span className="text-base leading-none">+</span>
-                    <span className="text-[10px]">Tambah</span>
-                  </button>
+                <div className="no-scrollbar flex h-10 items-center gap-1.5 overflow-x-auto border-t border-[#1c1c22] bg-[#0b0b0e] px-3">
+                  {(() => {
+                    const pages = state?.pages ?? [
+                      {
+                        id: "page-1",
+                        name: "Page 1",
+                        width: state?.scene.width ?? 1080,
+                        height: state?.scene.height ?? 1080,
+                        bg_hex: state?.scene.bg_hex ?? "#18181C",
+                        layer_count: state?.layers.length ?? 0,
+                      },
+                    ];
+                    const activeIdx = state?.active_page_index ?? 0;
+                    return (
+                      <>
+                        {pages.map((pg, idx) => {
+                          const isActive = idx === activeIdx;
+                          return (
+                            <div
+                              key={pg.id}
+                              className={`group flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] transition-colors ${
+                                isActive
+                                  ? "border-zinc-400/70 bg-zinc-800/90 text-zinc-100"
+                                  : "border-zinc-800/80 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void runAction(`Switched to ${pg.name}`, () =>
+                                    ronaBridge.selectPage(idx)
+                                  )
+                                }
+                                className="flex cursor-pointer items-center gap-1.5"
+                                title={`${pg.name} (${pg.width}×${pg.height})`}
+                              >
+                                <span
+                                  className="h-3 w-3 rounded-[3px] border border-white/20"
+                                  style={{ backgroundColor: pg.bg_hex || "#18181C" }}
+                                />
+                                <span className="max-w-[96px] truncate font-medium">{pg.name}</span>
+                                <span className="mono text-[10px] text-zinc-500">
+                                  {pg.width}×{pg.height}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                title="Duplicate page"
+                                onClick={() =>
+                                  void runAction(`Duplicated ${pg.name}`, () =>
+                                    ronaBridge.duplicatePage(idx)
+                                  )
+                                }
+                                className="cursor-pointer rounded px-0.5 text-[10px] text-zinc-500 opacity-0 transition-opacity hover:text-zinc-100 group-hover:opacity-100"
+                              >
+                                ⧉
+                              </button>
+                              {pages.length > 1 && (
+                                <button
+                                  type="button"
+                                  title="Delete page"
+                                  onClick={() =>
+                                    void runAction(`Deleted ${pg.name}`, () =>
+                                      ronaBridge.deletePage(idx)
+                                    )
+                                  }
+                                  className="cursor-pointer rounded px-0.5 text-[10px] text-zinc-500 opacity-0 transition-opacity hover:text-rose-400 group-hover:opacity-100"
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction("Page added", () => ronaBridge.addPage())
+                          }
+                          title="Add new page"
+                          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-dashed border-zinc-700/80 px-2.5 text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-500 hover:bg-zinc-800/70 hover:text-zinc-100"
+                        >
+                          <span>+</span>
+                          <span>Add Page</span>
+                        </button>
+                        <span className="ml-auto shrink-0 pl-2 text-[10px] text-zinc-500">
+                          {pages.length} {pages.length === 1 ? "page" : "pages"}
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
-                )}
               </section>
             );
 
@@ -1863,6 +2066,7 @@ export default function App() {
       <SceneSettingsDialog
         open={sceneOpen}
         onOpenChange={setSceneOpen}
+        mode={mode === "reel" ? "reel" : "forma"}
         state={state}
         onApply={(patch) => void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))}
       />

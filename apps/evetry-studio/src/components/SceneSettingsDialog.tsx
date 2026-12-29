@@ -18,13 +18,14 @@ interface SceneSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   state: StudioState | null;
+  mode?: "forma" | "reel";
   onApply: (patch: Record<string, unknown>) => void;
 }
 
 const PRESETS = [
   { label: "16:9 FHD", w: 1920, h: 1080 },
   { label: "16:9 HD", w: 1280, h: 720 },
-  { label: "9:16 Reels", w: 1080, h: 1920 },
+  { label: "9:16 Reels", formaLabel: "9:16 Portrait", w: 1080, h: 1920 },
   { label: "1:1 Square", w: 1080, h: 1080 },
 ];
 
@@ -32,6 +33,7 @@ export function SceneSettingsDialog({
   open,
   onOpenChange,
   state,
+  mode = "reel",
   onApply,
 }: SceneSettingsDialogProps) {
   const [name, setName] = useState("Rona Scene");
@@ -59,7 +61,7 @@ export function SceneSettingsDialog({
           <DialogTitle>
             <span className="flex items-center gap-2">
               <HugeiconsIcon icon={Settings01Icon} size={15} strokeWidth={1.8} className="text-zinc-400" />
-              Scene Settings
+              {mode === "forma" ? "Canvas Settings" : "Scene Settings"}
             </span>
           </DialogTitle>
           <DialogClose className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white">
@@ -69,18 +71,21 @@ export function SceneSettingsDialog({
 
         <div className="space-y-3 p-4 text-xs">
           <div className="flex flex-wrap gap-1.5">
-            {PRESETS.map((p) => (
-              <Button
-                key={p.label}
-                size="sm"
-                onClick={() => {
-                  setWidth(p.w);
-                  setHeight(p.h);
-                }}
-              >
-                {p.label}
-              </Button>
-            ))}
+            {PRESETS.map((p) => {
+              const label = mode === "forma" && "formaLabel" in p ? p.formaLabel : p.label;
+              return (
+                <Button
+                  key={p.label}
+                  size="sm"
+                  onClick={() => {
+                    setWidth(p.w);
+                    setHeight(p.h);
+                  }}
+                >
+                  {label}
+                </Button>
+              );
+            })}
           </div>
 
           <label className="block space-y-1">
@@ -97,20 +102,24 @@ export function SceneSettingsDialog({
               <span className="text-[11px] text-zinc-400">Height</span>
               <Input type="number" className="mono" value={height} onChange={(e) => setHeight(Number(e.target.value))} />
             </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-zinc-400">FPS</span>
-              <Input type="number" className="mono" value={fps} onChange={(e) => setFps(Number(e.target.value))} />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-zinc-400">Duration (s)</span>
-              <Input
-                type="number"
-                step={0.1}
-                className="mono"
-                value={duration}
-                onChange={(e) => setDuration(Number(e.target.value))}
-              />
-            </label>
+            {mode !== "forma" && (
+              <>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-zinc-400">FPS</span>
+                  <Input type="number" className="mono" value={fps} onChange={(e) => setFps(Number(e.target.value))} />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-zinc-400">Duration (s)</span>
+                  <Input
+                    type="number"
+                    step={0.1}
+                    className="mono"
+                    value={duration}
+                    onChange={(e) => setDuration(Number(e.target.value))}
+                  />
+                </label>
+              </>
+            )}
           </div>
 
           <ColorPickerRow
@@ -127,7 +136,11 @@ export function SceneSettingsDialog({
           <Button
             variant="primary"
             onClick={() => {
-              onApply({ name, width, height, fps, duration, bg_hex: bgHex });
+              onApply(
+                mode === "forma"
+                  ? { name, width, height, bg_hex: bgHex }
+                  : { name, width, height, fps, duration, bg_hex: bgHex }
+              );
               onOpenChange(false);
             }}
           >

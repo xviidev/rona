@@ -24,6 +24,24 @@ pub enum EffectDomain {
     Audio,
 }
 
+/// Returns `true` when `pkg_mode` supports `active_mode`.
+/// Empty `pkg_mode` or `"all"` (case-insensitive) matches any mode.
+/// Comma-separated tokens (e.g. `"alpha,beta"`) match if any token matches `active_mode` case-insensitively.
+pub fn package_supports_mode(pkg_mode: &str, active_mode: &str) -> bool {
+    let pkg = pkg_mode.trim();
+    if pkg.is_empty() || pkg.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    let active = active_mode.trim();
+    if active.is_empty() {
+        return true;
+    }
+    pkg.split(',').any(|tok| {
+        let t = tok.trim();
+        t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case(active)
+    })
+}
+
 /// Format tekstur target untuk satu pass shader compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PassTargetFormat {
@@ -374,6 +392,9 @@ pub struct AnimationPresetDescriptor {
     pub label: String,
     #[serde(default = "default_anim_category")]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     pub phase: AnimationPhase,
     #[serde(default = "default_anim_duration")]
     pub default_duration: f64,
@@ -391,6 +412,9 @@ pub struct EffectDescriptor {
     pub id: String,
     pub label: String,
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     pub domain: EffectDomain,
     pub params: Vec<ParamSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -429,6 +453,9 @@ pub struct TransitionDescriptor {
     pub id: String,
     pub label: String,
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     pub params: Vec<ParamSchema>,
     /// Opsional nama file shader utama (mis. `"wipe.wgsl"`). Jika kosong, loader otomatis memakai `shader.wgsl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,6 +540,9 @@ pub struct ShapeDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub meta: String,
     #[serde(default = "default_shape_width")]
@@ -549,6 +579,9 @@ pub struct ElementDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_element_width")]
@@ -635,6 +668,9 @@ pub struct TextPresetDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_text_sample")]
@@ -686,6 +722,9 @@ pub struct SubtitlePresetDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_font_family")]
@@ -729,6 +768,9 @@ pub struct PaletteDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -755,6 +797,9 @@ pub struct FontPackageDescriptor {
     pub label: String,
     #[serde(default)]
     pub category: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -774,6 +819,9 @@ pub struct BrandDescriptor {
     pub name: String,
     #[serde(default)]
     pub tagline: String,
+    /// Optional app-defined mode tag (empty = all modes; core never hardcodes mode names).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -1424,5 +1472,46 @@ mod tests {
             desc.passes[2].inputs,
             vec![PassInput::Source, PassInput::Original]
         );
+    }
+
+    #[test]
+    fn package_supports_mode_matches_expected_tokens() {
+        assert!(package_supports_mode("", "alpha"));
+        assert!(package_supports_mode("   ", "alpha"));
+        assert!(package_supports_mode("all", "alpha"));
+        assert!(package_supports_mode("ALL", "beta"));
+        assert!(package_supports_mode("alpha", "alpha"));
+        assert!(package_supports_mode("ALPHA", "alpha"));
+        assert!(package_supports_mode("alpha, beta", "beta"));
+        assert!(package_supports_mode("alpha,all", "gamma"));
+        assert!(package_supports_mode("alpha", ""));
+        assert!(!package_supports_mode("alpha", "beta"));
+        assert!(!package_supports_mode("alpha, gamma", "beta"));
+    }
+
+    #[test]
+    fn descriptor_mode_defaults_empty_and_roundtrips() {
+        let json_without_mode = r##"{
+            "id": "vendor:palette/test",
+            "label": "Test",
+            "colors": ["#000000"]
+        }"##;
+        let pal: PaletteDescriptor = serde_json::from_str(json_without_mode).unwrap();
+        assert!(pal.mode.is_empty());
+        assert!(package_supports_mode(&pal.mode, "any"));
+        let reserialized = serde_json::to_string(&pal).unwrap();
+        assert!(!reserialized.contains("\"mode\""));
+
+        let json_with_mode = r##"{
+            "id": "vendor:palette/scoped",
+            "label": "Scoped",
+            "mode": "design, motion",
+            "colors": ["#FFFFFF"]
+        }"##;
+        let pal2: PaletteDescriptor = serde_json::from_str(json_with_mode).unwrap();
+        assert_eq!(pal2.mode, "design, motion");
+        assert!(package_supports_mode(&pal2.mode, "design"));
+        assert!(package_supports_mode(&pal2.mode, "MOTION"));
+        assert!(!package_supports_mode(&pal2.mode, "audio"));
     }
 }

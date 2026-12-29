@@ -7,7 +7,6 @@ import { ColorPickerRow } from "@/components/ui/color-picker";
 import { CompactNumberRow, Input, LabeledRow } from "@/components/ui/input";
 import { PanelSection } from "@/components/ui/panel";
 import { RonaSelect } from "@/components/ui/select";
-import { StackedSliderRow } from "@/components/ui/slider";
 import { SwitchRow } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
@@ -223,30 +222,9 @@ export function PropertiesPane({
             );
           })}
 
-          <StackedSliderRow
-            label="Speed"
-            value={Number((layer.composition_speed ?? 1).toFixed(2))}
-            min={0.25}
-            max={4}
-            step={0.05}
-            suffix="x"
-            onChange={(v) => onPatchNode(layer.id, { composition_speed: v })}
-          />
-
-          <CompactNumberRow
-            label="In Point"
-            value={Number((layer.composition_in_point ?? 0).toFixed(2))}
-            min={0}
-            step={0.1}
-            unit="s"
-            onChange={(v) => onPatchNode(layer.id, { composition_in_point: v })}
-          />
-
-          <SwitchRow
-            label="Loop Composition"
-            checked={Boolean(layer.composition_loop)}
-            onCheckedChange={(v) => onPatchNode(layer.id, { composition_loop: v })}
-          />
+          <p className="text-[10.5px] leading-relaxed text-[#71717a]">
+            Playback speed, in-point, and loop are configured in Transform → Timing.
+          </p>
         </PanelSection>
       )}
 

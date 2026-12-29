@@ -526,6 +526,294 @@ fn redo(state: State<'_, AppState>) -> Result<Value, String> {
     ctrl.redo()
 }
 
+fn invalidate_native_canvas(native: &State<'_, NativeViewportState>) {
+    if let Ok(mut rt) = native.0.lock() {
+        if let Some(presenter) = rt.presenter.as_mut() {
+            presenter.invalidate_canvas();
+        }
+    }
+}
+
+#[tauri::command]
+fn add_page(
+    name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duplicate_current: Option<bool>,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core
+        .add_page(name, width, height, duplicate_current.unwrap_or(false));
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn select_page(
+    index: usize,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.select_page(index)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn duplicate_page(
+    index: usize,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.duplicate_page(index)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn delete_page(
+    index: usize,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.delete_page(index)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn rename_page(
+    index: usize,
+    name: String,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.rename_page(index, name)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn move_page(
+    from: usize,
+    to: usize,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.move_page(from, to)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn create_motion_track(
+    source_node_id: String,
+    mode: String,
+    name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let source_id = Uuid::parse_str(&source_node_id).map_err(|e| e.to_string())?;
+    let track_mode = if mode == "point_2d" || mode == "point2_d" {
+        rona_core::TrackMode::Point2D
+    } else {
+        rona_core::TrackMode::PlanarQuad
+    };
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.create_motion_track(source_id, track_mode, name)?;
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn rename_motion_track(
+    track_id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.rename_motion_track(tid, name)?;
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn update_motion_track_quad(
+    track_id: String,
+    quad: rona_core::PlanarQuad,
+    reference_time: Option<f64>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.update_motion_track_quad(tid, quad, reference_time)?;
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn delete_motion_track(
+    track_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.delete_motion_track(tid)?;
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+fn apply_motion_track(
+    track_id: String,
+    target_node_id: String,
+    apply_mode: String,
+    include_scale: bool,
+    include_rotation: bool,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let target_id = Uuid::parse_str(&target_node_id).map_err(|e| e.to_string())?;
+    let mode = if apply_mode == "corner_pin" {
+        rona_core::TrackApplyMode::CornerPin
+    } else {
+        rona_core::TrackApplyMode::Transform
+    };
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.apply_motion_track(tid, target_id, mode, include_scale, include_rotation)?;
+    ctrl.session.mark_dirty();
+    invalidate_native_canvas(&native);
+    Ok(ctrl.snapshot())
+}
+
+#[tauri::command]
+async fn run_motion_track(
+    track_id: String,
+    direction: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let (track, video_path, clip_start, clip_end, in_point, speed, fps, scene_w, scene_h) = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
+        let tr = ctrl
+            .session
+            .scene
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .cloned()
+            .ok_or_else(|| "Track not found".to_string())?;
+        let src = ctrl
+            .session
+            .scene
+            .find_node(tr.source_node_id)
+            .ok_or_else(|| "Source layer not found".to_string())?;
+        let (path_str, in_pt, spd) = match &src.content {
+            rona_core::Content::Video(v) => (v.src.clone(), v.in_point, v.speed.max(0.05) as f64),
+            _ => return Err("Motion tracking requires a Video source layer".to_string()),
+        };
+        let resolved = ctrl
+            .media_registry
+            .resolve_path(&path_str)
+            .unwrap_or_else(|| std::path::PathBuf::from(&path_str));
+        let start = src.timing.start;
+        let dur = src
+            .timing
+            .duration
+            .or_else(|| ctrl.session.scene.effective_duration())
+            .unwrap_or(5.0);
+        let fps = ctrl.session.scene.fps.max(1) as f64;
+        (
+            tr,
+            resolved,
+            start,
+            start + dur,
+            in_pt,
+            spd,
+            fps,
+            ctrl.session.scene.width,
+            ctrl.session.scene.height,
+        )
+    };
+
+    let backward = direction.eq_ignore_ascii_case("backward");
+    let analysis_w = scene_w.min(320).max(64);
+    let analysis_h = ((analysis_w as f64 * scene_h as f64 / scene_w.max(1) as f64).round() as u32)
+        .max(64)
+        .min(320);
+
+    let samples = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<rona_core::TrackSample>, String> {
+        let dt = 1.0 / fps;
+        let ref_t = track.reference_time.clamp(clip_start, clip_end);
+        let mut times: Vec<f64> = Vec::new();
+        let max_frames = 300usize;
+        if backward {
+            let mut t = ref_t;
+            while t >= clip_start - 1e-4 && times.len() < max_frames {
+                times.push(t.max(clip_start));
+                if t <= clip_start {
+                    break;
+                }
+                t -= dt;
+            }
+        } else {
+            let mut t = ref_t;
+            while t <= clip_end + 1e-4 && times.len() < max_frames {
+                times.push(t.min(clip_end));
+                if t >= clip_end {
+                    break;
+                }
+                t += dt;
+            }
+        }
+        if times.len() < 2 {
+            return Err("Not enough frames to track in this direction".to_string());
+        }
+        let mut frames: Vec<(f64, rona_core::LumaFrame)> = Vec::with_capacity(times.len());
+        for t in times {
+            let media_t = (in_point + (t - clip_start).max(0.0) * speed).max(0.0);
+            if let Ok(rgba) = rona_media::decode_frame_at(&video_path, media_t, analysis_w, analysis_h, 2) {
+                frames.push((t, rona_core::LumaFrame::from_rgba8(analysis_w, analysis_h, &rgba)));
+            }
+        }
+        if frames.len() < 2 {
+            return Err("Could not decode enough video frames for motion tracking".to_string());
+        }
+        let mut out = rona_core::track_sequence(&frames, track.reference_quad, track.mode);
+        out.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.core.set_motion_track_samples(tid, samples)?;
+    Ok(ctrl.snapshot())
+}
+
 #[tauri::command]
 async fn save_project(
     path: Option<String>,
@@ -587,6 +875,7 @@ async fn save_project(
 #[tauri::command]
 async fn open_project(
     path: String,
+    expected_mode: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     native: State<'_, NativeViewportState>,
@@ -625,10 +914,33 @@ async fn open_project(
 
     match loaded {
         Ok(prepared) => {
-            let res = {
+            let file_mode = prepared.project_mode.clone();
+            if let Some(ref expected) = expected_mode {
+                let exp = expected.trim();
+                if !exp.is_empty()
+                    && !file_mode.is_empty()
+                    && !rona_core::catalog::package_supports_mode(&file_mode, exp)
+                {
+                    let err = format!(
+                        "Cannot open a '{}' project inside the '{}' editor. Switch to '{}' mode first.",
+                        file_mode, exp, file_mode
+                    );
+                    emit_prog("Open failed", 100, true, Some(err.clone()));
+                    return Err(err);
+                }
+            }
+            let mut res = {
                 let mut editors = state.0.lock().map_err(|e| e.to_string())?;
-                editors.active_mut().commit_opened_project(prepared)
+                if file_mode == "forma" || file_mode == "reel" {
+                    let ctrl = editors.switch(&file_mode);
+                    ctrl.commit_opened_project(prepared)
+                } else {
+                    editors.active_mut().commit_opened_project(prepared)
+                }
             };
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("project_mode".to_string(), Value::String(file_mode));
+            }
             if let Ok(mut rt) = native.0.lock() {
                 if let Some(presenter) = rt.presenter.as_mut() {
                     presenter.invalidate_canvas();
@@ -1376,6 +1688,18 @@ pub fn run() {
             export_png,
             undo,
             redo,
+            add_page,
+            select_page,
+            duplicate_page,
+            delete_page,
+            rename_page,
+            move_page,
+            create_motion_track,
+            rename_motion_track,
+            update_motion_track_quad,
+            delete_motion_track,
+            apply_motion_track,
+            run_motion_track,
             save_project,
             open_project,
             reorder_node,

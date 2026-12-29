@@ -1,9 +1,10 @@
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Delete02Icon, SwatchBookIcon, UndoIcon } from "@hugeicons/core-free-icons";
+import { Delete02Icon, SwatchBookIcon } from "@hugeicons/core-free-icons";
 import { Button, IconButton } from "@/components/ui/button";
 import {
   ColorPill,
   InspectorRow,
+  SectionResetButton,
   SegmentedControl,
   SliderWithBadge,
   UnitNumberInput,
@@ -11,7 +12,6 @@ import {
 import { PanelGroup, PanelSection } from "@/components/ui/panel";
 import { SelectRow } from "@/components/ui/select";
 import { RonaSwitch, SwitchRow } from "@/components/ui/switch";
-import { Tooltip } from "@/components/ui/tooltip";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
 
 const BLEND_MODES: Array<{ value: string; label: string }> = [
@@ -85,30 +85,6 @@ export interface ColorStylePaneProps {
   onRemoveNodeById?: (nodeId: string) => void;
 }
 
-function ResetIconButton({
-  label = "Reset",
-  disabled = false,
-  onClick,
-}: {
-  label?: string;
-  disabled?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Tooltip label={label}>
-      <IconButton
-        size="sm"
-        className="h-5 w-5"
-        aria-label={label}
-        isDisabled={disabled}
-        onPress={onClick}
-      >
-        <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
-      </IconButton>
-    </Tooltip>
-  );
-}
-
 function SwatchGrid({
   state,
   onPick,
@@ -163,7 +139,7 @@ export function ColorStylePane({
       <PanelGroup
         title="Canvas"
         headerRight={
-          <ResetIconButton
+          <SectionResetButton
             disabled={bgHex.toUpperCase() === "#0C0C0F"}
             onClick={() => onUpdateScene({ bg_hex: "#0C0C0F" })}
           />
@@ -193,7 +169,7 @@ export function ColorStylePane({
       <PanelGroup
         title="Fill"
         headerRight={
-          <ResetIconButton
+          <SectionResetButton
             disabled={isDefaultFill}
             onClick={() =>
               onPatchNode(layer.id, {
@@ -268,7 +244,7 @@ export function ColorStylePane({
           title="Stroke"
           defaultOpen
           headerRight={
-            <ResetIconButton
+            <SectionResetButton
               disabled={strokeW === 0}
               onClick={() => onPatchNode(layer.id, { stroke_width: 0 })}
             />
@@ -306,13 +282,13 @@ export function ColorStylePane({
           title="Drop Shadow"
           defaultOpen
           headerRight={
-            <ResetIconButton
+            <SectionResetButton
               label="Reset drop shadow"
               disabled={!shadowOn}
               onClick={() =>
                 onPatchNode(layer.id, {
                   shadow_enabled: false,
-                  shadow_blur: 12,
+                  shadow_blur: 16,
                   shadow_offset_x: 0,
                   shadow_offset_y: 4,
                   shadow_hex: "#00000080",
@@ -328,7 +304,7 @@ export function ColorStylePane({
           />
           <InspectorRow label="Color">
             <ColorPill
-              value={layer.shadow_hex ?? "#000000"}
+              value={layer.shadow_hex ?? "#00000080"}
               disabled={!shadowOn}
               onChange={(hex) => onPatchNode(layer.id, { shadow_hex: hex })}
             />
@@ -370,7 +346,7 @@ export function ColorStylePane({
             title="Inner Shadow"
             defaultOpen={innerShadowOn}
             headerRight={
-              <ResetIconButton
+              <SectionResetButton
                 label="Reset inner shadow"
                 disabled={!innerShadowOn}
                 onClick={() =>
@@ -455,7 +431,7 @@ export function ColorStylePane({
       <PanelGroup
         title="Blend"
         headerRight={
-          <ResetIconButton
+          <SectionResetButton
             disabled={isBlendDefault}
             onClick={() => onPatchNode(layer.id, { opacity: 1, blend_mode: "normal" })}
           />
@@ -555,7 +531,7 @@ export function ColorStylePane({
                 checked={adjustFx.visible}
                 onCheckedChange={(visible) => void onUpdateNodeDirect(adjustFx.id, { visible })}
               />
-              <ResetIconButton
+              <SectionResetButton
                 disabled={!hasNonZero}
                 onClick={() => resetParams(ALL_ADJUST_KEYS)}
               />
@@ -577,7 +553,7 @@ export function ColorStylePane({
               title="Light"
               defaultOpen
               headerRight={
-                <ResetIconButton
+                <SectionResetButton
                   disabled={LIGHT_PARAMS.every((p) => Math.abs(getVal(p.key)) <= 0.001)}
                   onClick={() => resetParams(LIGHT_PARAMS.map((p) => p.key))}
                 />
@@ -590,7 +566,7 @@ export function ColorStylePane({
               title="Color"
               defaultOpen
               headerRight={
-                <ResetIconButton
+                <SectionResetButton
                   disabled={COLOR_PARAMS.every((p) => Math.abs(getVal(p.key)) <= 0.001)}
                   onClick={() => resetParams(COLOR_PARAMS.map((p) => p.key))}
                 />
@@ -603,7 +579,7 @@ export function ColorStylePane({
               title="Detail"
               defaultOpen={false}
               headerRight={
-                <ResetIconButton
+                <SectionResetButton
                   disabled={DETAIL_PARAMS.every((p) => Math.abs(getVal(p.key)) <= 0.001)}
                   onClick={() => resetParams(DETAIL_PARAMS.map((p) => p.key))}
                 />

@@ -99,6 +99,9 @@ pub struct Manifest {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    /// Tag opsional dari aplikasi (mis. `"forma"` / `"reel"` / `"all"` / daftar koma; tidak dihardcode oleh core).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<Target>,
     pub width: u32,
@@ -128,6 +131,7 @@ impl Manifest {
             author: String::new(),
             tags: Vec::new(),
             category: String::new(),
+            mode: String::new(),
             targets: Vec::new(),
             width: scene.width,
             height: scene.height,
@@ -141,6 +145,11 @@ impl Manifest {
 
     pub fn supports_target(&self, target: &Target) -> bool {
         self.targets.is_empty() || self.targets.contains(target)
+    }
+
+    /// Returns true when this package supports `mode` (empty, `"all"`, or comma-separated match, case-insensitive).
+    pub fn supports_mode(&self, mode: &str) -> bool {
+        crate::catalog::package_supports_mode(&self.mode, mode)
     }
 
     pub fn extension<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
@@ -420,5 +429,27 @@ mod tests {
     fn missing_scene_is_invalid() {
         let bytes = zip_with(&[("manifest.json", b"{}")]);
         assert!(load_package_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn manifest_mode_roundtrip_and_supports_mode() {
+        let mut pkg = Package::from_scene(Scene::new("T", 64, 64, 30));
+        assert!(pkg.manifest.mode.is_empty());
+        assert!(pkg.manifest.supports_mode("forma"));
+        assert!(pkg.manifest.supports_mode("reel"));
+
+        // Empty mode is omitted when serialized
+        let empty_json = serde_json::to_string(&pkg.manifest).unwrap();
+        assert!(!empty_json.contains("\"mode\""));
+
+        // Comma-separated mode roundtrip
+        pkg.manifest.mode = "forma, reel".to_string();
+        assert!(pkg.manifest.supports_mode("FORMA"));
+        assert!(pkg.manifest.supports_mode("reel"));
+        assert!(!pkg.manifest.supports_mode("audio"));
+
+        let bytes = save_package_bytes(&pkg).unwrap();
+        let loaded = load_package_bytes(&bytes).unwrap();
+        assert_eq!(loaded.manifest.mode, "forma, reel");
     }
 }

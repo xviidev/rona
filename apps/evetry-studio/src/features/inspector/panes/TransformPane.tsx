@@ -401,28 +401,32 @@ export function TransformPane({
               onChange={(h) => onUpdateScene({ height: Math.round(h) })}
             />
           </InspectorRow>
-          <InspectorRow label="FPS">
-            <UnitNumberInput
-              value={sceneFps}
-              unit="fps"
-              min={1}
-              max={120}
-              step={1}
-              onChange={(fps) => onUpdateScene({ fps: Math.round(fps) })}
-            />
-          </InspectorRow>
-          <div className="grid grid-cols-3 gap-1">
-            {FPS_PRESETS.map((fps) => (
-              <PillToggle
-                key={fps}
-                active={sceneFps === fps}
-                onClick={() => onUpdateScene({ fps })}
-                className="h-6 justify-center text-[10.5px]"
-              >
-                {fps} fps
-              </PillToggle>
-            ))}
-          </div>
+          {mode === "reel" && (
+            <>
+              <InspectorRow label="FPS">
+                <UnitNumberInput
+                  value={sceneFps}
+                  unit="fps"
+                  min={1}
+                  max={120}
+                  step={1}
+                  onChange={(fps) => onUpdateScene({ fps: Math.round(fps) })}
+                />
+              </InspectorRow>
+              <div className="grid grid-cols-3 gap-1">
+                {FPS_PRESETS.map((fps) => (
+                  <PillToggle
+                    key={fps}
+                    active={sceneFps === fps}
+                    onClick={() => onUpdateScene({ fps })}
+                    className="h-6 justify-center text-[10.5px]"
+                  >
+                    {fps} fps
+                  </PillToggle>
+                ))}
+              </div>
+            </>
+          )}
           {mode === "reel" && (
             <InspectorRow label="Duration">
               <UnitNumberInput
@@ -951,6 +955,70 @@ export function TransformPane({
             {...propKfProps("transform.anchor.y", layer.anchor_y)}
           />
         </PanelSection>
+
+        {hasMediaFit && (() => {
+          const focalX = layer.focal_x ?? 0.5;
+          const focalY = layer.focal_y ?? 0.5;
+          const isFocalDefault = Math.abs(focalX - 0.5) < 0.01 && Math.abs(focalY - 0.5) < 0.01;
+          return (
+            <PanelSection
+              title="Framing"
+              defaultOpen
+              headerRight={
+                isImage ? (
+                  <Tooltip label="Reset framing">
+                    <IconButton
+                      size="sm"
+                      className="h-5 w-5"
+                      aria-label="Reset framing"
+                      isDisabled={isFocalDefault && (layer.media_fit ?? "cover") === "cover"}
+                      onPress={() =>
+                        onPatchNode(layer.id, { media_fit: "cover", focal_x: 0.5, focal_y: 0.5 })
+                      }
+                    >
+                      <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                    </IconButton>
+                  </Tooltip>
+                ) : undefined
+              }
+            >
+              <SegmentedControl
+                value={layer.media_fit ?? "cover"}
+                options={[
+                  { value: "cover", label: "Cover" },
+                  { value: "contain", label: "Contain" },
+                  { value: "fill", label: "Fill" },
+                  { value: "none", label: "None" },
+                ]}
+                onChange={(v) => onPatchNode(layer.id, { media_fit: v })}
+              />
+              {isImage && (
+                <>
+                  <InspectorRow label="Focal X">
+                    <UnitNumberInput
+                      value={Math.round(focalX * 100)}
+                      unit="%"
+                      min={0}
+                      max={100}
+                      step={1}
+                      onChange={(pct) => onPatchNode(layer.id, { focal_x: pct / 100 })}
+                    />
+                  </InspectorRow>
+                  <InspectorRow label="Focal Y">
+                    <UnitNumberInput
+                      value={Math.round(focalY * 100)}
+                      unit="%"
+                      min={0}
+                      max={100}
+                      step={1}
+                      onChange={(pct) => onPatchNode(layer.id, { focal_y: pct / 100 })}
+                    />
+                  </InspectorRow>
+                </>
+              )}
+            </PanelSection>
+          );
+        })()}
       </div>
     );
   }
@@ -1062,9 +1130,6 @@ export function TransformPane({
     );
     const currentInPoint = layer.in_point ?? layer.composition_in_point ?? 0;
     const freezeEnabled = layer.freeze_frame !== null && layer.freeze_frame !== undefined;
-    const focalX = layer.focal_x ?? 0.5;
-    const focalY = layer.focal_y ?? 0.5;
-    const isFocalDefault = Math.abs(focalX - 0.5) < 0.01 && Math.abs(focalY - 0.5) < 0.01;
 
     return (
       <div className="space-y-3">
@@ -1172,64 +1237,6 @@ export function TransformPane({
                     />
                   </InspectorRow>
                 )}
-              </>
-            )}
-          </PanelGroup>
-        )}
-
-        {hasMediaFit && (
-          <PanelGroup
-            title="Framing"
-            headerRight={
-              isImage ? (
-                <Tooltip label="Reset framing">
-                  <IconButton
-                    size="sm"
-                    className="h-5 w-5"
-                    aria-label="Reset framing"
-                    isDisabled={isFocalDefault && (layer.media_fit ?? "cover") === "cover"}
-                    onPress={() =>
-                      onPatchNode(layer.id, { media_fit: "cover", focal_x: 0.5, focal_y: 0.5 })
-                    }
-                  >
-                    <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
-                  </IconButton>
-                </Tooltip>
-              ) : undefined
-            }
-          >
-            <SegmentedControl
-              value={layer.media_fit ?? "cover"}
-              options={[
-                { value: "cover", label: "Cover" },
-                { value: "contain", label: "Contain" },
-                { value: "fill", label: "Fill" },
-                { value: "none", label: "None" },
-              ]}
-              onChange={(v) => onPatchNode(layer.id, { media_fit: v })}
-            />
-            {isImage && (
-              <>
-                <InspectorRow label="Focal X">
-                  <UnitNumberInput
-                    value={Math.round(focalX * 100)}
-                    unit="%"
-                    min={0}
-                    max={100}
-                    step={1}
-                    onChange={(pct) => onPatchNode(layer.id, { focal_x: pct / 100 })}
-                  />
-                </InspectorRow>
-                <InspectorRow label="Focal Y">
-                  <UnitNumberInput
-                    value={Math.round(focalY * 100)}
-                    unit="%"
-                    min={0}
-                    max={100}
-                    step={1}
-                    onChange={(pct) => onPatchNode(layer.id, { focal_y: pct / 100 })}
-                  />
-                </InspectorRow>
               </>
             )}
           </PanelGroup>

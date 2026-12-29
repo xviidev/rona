@@ -13,9 +13,9 @@ use rona_base::{default_catalog, PackageCatalog, EffectDomain};
 use rona_core::anim::{prop as anim_prop, EasingKind, TrackKeyframe};
 use rona_core::{
     Bindable, BlendMode, Color, Content, CornerSpec, Frame, InputDef, InputKind, Length,
-    MaskCombineMode, MaskKind, MaskSpec, MediaFit, Node, Paint, ParamValue, Scene, ShaderSource,
-    ShapeGeometry, SizeSpec, StrokeSpec, TextAlign, TransitionSpec, TextDoc, TextSpan, TextTransform,
-    VerticalAlign,
+    MaskCombineMode, MaskKind, MaskSpec, MediaFit, Node, PageSpec, Paint, ParamValue, Scene,
+    ShaderSource, ShapeGeometry, SizeSpec, StrokeSpec, TextAlign, TransitionSpec, TextDoc,
+    TextSpan, TextTransform, VerticalAlign,
 };
 use rona_viewport::{
     GizmoConfig, InteractionConfig, ViewportConfig, ViewportEvent, ViewportInput, ViewportSession,
@@ -58,21 +58,28 @@ pub struct StudioCore {
     pub redo_stack: Vec<(Scene, Vec<Uuid>)>,
     pub pre_drag_scene: Option<(Scene, Vec<Uuid>)>,
     pub bg_hex: String,
+    pub mode: String,
     pub next_item_counter: usize,
     pub proxy_quality: String,
 }
 
 impl StudioCore {
     pub fn new_forma() -> Self {
-        Self::new_with_scene(build_forma_scene(), "#18181C")
+        let mut core = Self::new_with_scene(build_forma_scene(), "#18181C");
+        core.mode = "forma".to_string();
+        core
     }
 
     pub fn new_reel() -> Self {
-        Self::new_with_scene(build_demo_scene(), "#0E131F")
+        let mut core = Self::new_with_scene(build_demo_scene(), "#0E131F");
+        core.mode = "reel".to_string();
+        core
     }
 
     pub fn new_demo() -> Self {
-        Self::new_with_scene(build_demo_scene(), "#0E131F")
+        let mut core = Self::new_with_scene(build_demo_scene(), "#0E131F");
+        core.mode = "reel".to_string();
+        core
     }
 
     pub fn new_with_scene(scene: Scene, bg_hex: &str) -> Self {
@@ -86,6 +93,7 @@ impl StudioCore {
             redo_stack: Vec::new(),
             pre_drag_scene: None,
             bg_hex: bg_hex.to_string(),
+            mode: String::new(),
             next_item_counter: 1,
             proxy_quality: "off".to_string(),
         }
@@ -146,7 +154,11 @@ impl StudioCore {
     }
 
     pub fn reset_demo(&mut self) {
-        self.replace_scene(build_demo_scene(), "#0E131F", false);
+        if self.mode.eq_ignore_ascii_case("forma") {
+            self.replace_scene(build_forma_scene(), "#18181C", false);
+        } else {
+            self.replace_scene(build_demo_scene(), "#0E131F", false);
+        }
     }
 
     pub fn apply_template(&mut self, template_id: &str) -> Result<(), String> {
@@ -166,11 +178,16 @@ impl StudioCore {
 
     /// Ekspor scene penuh (termasuk semua keyframe, rich text_spans, efek, mask, warp) ke JSON portabel.
     pub fn export_scene_json(&self) -> Result<String, String> {
-        let payload = json!({
+        let mut scene = self.session.scene.clone();
+        scene.sync_active_page(Some(self.bg_hex.clone()));
+        let mut payload = json!({
             "version": 1,
             "bg_hex": self.bg_hex,
-            "scene": self.session.scene,
+            "scene": scene,
         });
+        if !self.mode.is_empty() {
+            payload["mode"] = Value::String(self.mode.clone());
+        }
         serde_json::to_string_pretty(&payload).map_err(|e| format!("Gagal serialisasi scene: {e}"))
     }
 
@@ -178,10 +195,27 @@ impl StudioCore {
     pub fn import_scene_json(&mut self, raw: &str) -> Result<(), String> {
         let parsed: Value =
             serde_json::from_str(raw).map_err(|e| format!("JSON proyek tidak valid: {e}"))?;
+        if let Some(proj_mode) = parsed.get("mode").and_then(Value::as_str) {
+            if !proj_mode.trim().is_empty()
+                && !self.mode.trim().is_empty()
+                && !rona_core::catalog::package_supports_mode(proj_mode, &self.mode)
+            {
+                return Err(format!(
+                    "Cannot open a '{}' project inside the '{}' editor.",
+                    proj_mode.trim(),
+                    self.mode.trim()
+                ));
+            }
+        }
+        let default_bg = if self.mode.eq_ignore_ascii_case("forma") {
+            "#18181C"
+        } else {
+            "#0E131F"
+        };
         let bg = parsed
             .get("bg_hex")
             .and_then(Value::as_str)
-            .unwrap_or("#0E131F")
+            .unwrap_or(default_bg)
             .to_string();
         let scene_val = parsed.get("scene").cloned().unwrap_or(parsed);
         let scene: Scene = serde_json::from_value(scene_val)
@@ -246,14 +280,30 @@ impl StudioCore {
         }
     }
 
+    fn sync_bg_from_active_page(&mut self) {
+        if let Some(bg) = self
+            .session
+            .scene
+            .pages
+            .get(self.session.scene.active_page_index)
+            .and_then(|p| p.bg_hex.clone())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.bg_hex = bg.clone();
+            self.session.set_background_hex(Some(bg));
+        }
+    }
+
     pub fn undo(&mut self) -> Result<(), String> {
         let (prev_scene, prev_sel) = self
             .undo_stack
             .pop()
             .ok_or_else(|| "Tidak ada riwayat untuk di-undo".to_string())?;
         let current_sel = self.session.gizmo.selected.clone();
-        let current_scene = std::mem::replace(&mut self.session.scene, prev_scene);
+        let mut current_scene = std::mem::replace(&mut self.session.scene, prev_scene);
+        current_scene.sync_active_page(Some(self.bg_hex.clone()));
         self.redo_stack.push((current_scene, current_sel));
+        self.sync_bg_from_active_page();
         self.sync_timeline_duration();
         self.session.gizmo.set_selection(prev_sel);
         self.prune_missing_selection();
@@ -267,11 +317,430 @@ impl StudioCore {
             .pop()
             .ok_or_else(|| "Tidak ada riwayat untuk di-redo".to_string())?;
         let current_sel = self.session.gizmo.selected.clone();
-        let current_scene = std::mem::replace(&mut self.session.scene, next_scene);
+        let mut current_scene = std::mem::replace(&mut self.session.scene, next_scene);
+        current_scene.sync_active_page(Some(self.bg_hex.clone()));
         self.undo_stack.push((current_scene, current_sel));
+        self.sync_bg_from_active_page();
         self.sync_timeline_duration();
         self.session.gizmo.set_selection(next_sel);
         self.prune_missing_selection();
+        self.session.mark_dirty();
+        Ok(())
+    }
+
+    fn record_undo_with_page_sync(&mut self) {
+        let mut snap_scene = self.session.scene.clone();
+        snap_scene.sync_active_page(Some(self.bg_hex.clone()));
+        self.push_undo_state((snap_scene, self.session.gizmo.selected.clone()));
+    }
+
+    fn activate_page_slot(&mut self, index: usize) {
+        let page = self.session.scene.pages[index].clone();
+        self.session.scene.active_page_index = index;
+        self.session.scene.width = page.width;
+        self.session.scene.height = page.height;
+        self.session.scene.root = page.root;
+        if let Some(bg) = page.bg_hex.filter(|s| !s.trim().is_empty()) {
+            self.bg_hex = bg.clone();
+            self.session.set_background_hex(Some(bg));
+        }
+        self.session.gizmo.set_selection(Vec::new());
+        self.session.camera.fit_scene(page.width, page.height, 32.0);
+        self.sync_timeline_duration();
+        self.session.mark_dirty();
+    }
+
+    /// Menambah halaman baru (kosong atau duplikat halaman aktif) dan mengaktifkannya.
+    pub fn add_page(
+        &mut self,
+        name: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        duplicate_current: bool,
+    ) -> usize {
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .ensure_pages_initialized(Some(self.bg_hex.clone()));
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+
+        let next_num = self.session.scene.pages.len() + 1;
+        let page_name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Page {next_num}"));
+        let page_w = width.filter(|&w| w > 0).unwrap_or(self.session.scene.width);
+        let page_h = height.filter(|&h| h > 0).unwrap_or(self.session.scene.height);
+        let page_root = if duplicate_current {
+            let mut r = Scene::clone_node_with_new_ids(&self.session.scene.root);
+            r.name = page_name.clone();
+            r.frame = Frame::sized(page_w as f32, page_h as f32);
+            r.style.clip_content = true;
+            r
+        } else {
+            let mut r = Node::empty(page_name.clone());
+            r.frame = Frame::sized(page_w as f32, page_h as f32);
+            r.style.clip_content = true;
+            r
+        };
+
+        self.session.scene.pages.push(PageSpec {
+            id: Uuid::new_v4(),
+            name: page_name,
+            width: page_w,
+            height: page_h,
+            bg_hex: Some(self.bg_hex.clone()),
+            root: page_root,
+        });
+        let new_index = self.session.scene.pages.len() - 1;
+        self.activate_page_slot(new_index);
+        new_index
+    }
+
+    /// Berpindah ke halaman `index`, menyinkronkan halaman aktif sebelumnya terlebih dahulu.
+    pub fn select_page(&mut self, index: usize) -> Result<(), String> {
+        let len = if self.session.scene.pages.is_empty() {
+            1
+        } else {
+            self.session.scene.pages.len()
+        };
+        if index >= len {
+            return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
+        }
+        if self.session.scene.pages.is_empty() {
+            self.record_undo_with_page_sync();
+            self.session
+                .scene
+                .ensure_pages_initialized(Some(self.bg_hex.clone()));
+            self.session.mark_dirty();
+            return Ok(());
+        }
+        if index == self.session.scene.active_page_index {
+            return Ok(());
+        }
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+        self.activate_page_slot(index);
+        Ok(())
+    }
+
+    /// Menduplikasi halaman pada `index` dengan UUID baru untuk seluruh node & anaknya.
+    pub fn duplicate_page(&mut self, index: usize) -> Result<usize, String> {
+        let len = if self.session.scene.pages.is_empty() {
+            1
+        } else {
+            self.session.scene.pages.len()
+        };
+        if index >= len {
+            return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
+        }
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .ensure_pages_initialized(Some(self.bg_hex.clone()));
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+
+        let src = self.session.scene.pages[index].clone();
+        let dup_name = format!("{} Copy", src.name);
+        let mut dup_root = Scene::clone_node_with_new_ids(&src.root);
+        dup_root.name = dup_name.clone();
+        let new_index = index + 1;
+        self.session.scene.pages.insert(
+            new_index,
+            PageSpec {
+                id: Uuid::new_v4(),
+                name: dup_name,
+                width: src.width,
+                height: src.height,
+                bg_hex: src.bg_hex,
+                root: dup_root,
+            },
+        );
+        self.activate_page_slot(new_index);
+        Ok(new_index)
+    }
+
+    /// Menghapus halaman pada `index`. Mengembalikan error bila hanya tersisa 1 halaman.
+    pub fn delete_page(&mut self, index: usize) -> Result<usize, String> {
+        if self.session.scene.pages.len() <= 1 {
+            return Err("Tidak dapat menghapus halaman terakhir".to_string());
+        }
+        if index >= self.session.scene.pages.len() {
+            return Err(format!(
+                "Indeks halaman {index} di luar batas (0..{})",
+                self.session.scene.pages.len()
+            ));
+        }
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+
+        let old_active = self.session.scene.active_page_index;
+        self.session.scene.pages.remove(index);
+        let next_active = if old_active > index {
+            old_active - 1
+        } else if old_active >= self.session.scene.pages.len() {
+            self.session.scene.pages.len() - 1
+        } else {
+            old_active
+        };
+        self.activate_page_slot(next_active);
+        Ok(next_active)
+    }
+
+    /// Mengubah nama halaman pada `index`.
+    pub fn rename_page(&mut self, index: usize, name: String) -> Result<(), String> {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Nama halaman tidak boleh kosong".to_string());
+        }
+        let len = if self.session.scene.pages.is_empty() {
+            1
+        } else {
+            self.session.scene.pages.len()
+        };
+        if index >= len {
+            return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
+        }
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .ensure_pages_initialized(Some(self.bg_hex.clone()));
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+        self.session.scene.pages[index].name = trimmed;
+        self.session.mark_dirty();
+        Ok(())
+    }
+
+    /// Memindahkan urutan halaman dari `from` ke `to` sambil menjaga halaman aktif tetap konsisten.
+    pub fn move_page(&mut self, from: usize, to: usize) -> Result<(), String> {
+        let len = if self.session.scene.pages.is_empty() {
+            1
+        } else {
+            self.session.scene.pages.len()
+        };
+        if from >= len || to >= len {
+            return Err(format!(
+                "Indeks halaman di luar batas: from={from}, to={to}, len={len}"
+            ));
+        }
+        if from == to {
+            return Ok(());
+        }
+        self.record_undo_with_page_sync();
+        self.session
+            .scene
+            .ensure_pages_initialized(Some(self.bg_hex.clone()));
+        self.session
+            .scene
+            .sync_active_page(Some(self.bg_hex.clone()));
+
+        let moved = self.session.scene.pages.remove(from);
+        self.session.scene.pages.insert(to, moved);
+
+        let cur = self.session.scene.active_page_index;
+        let new_active = if cur == from {
+            to
+        } else if from < cur && to >= cur {
+            cur - 1
+        } else if from > cur && to <= cur {
+            cur + 1
+        } else {
+            cur
+        };
+        self.session.scene.active_page_index = new_active;
+        self.session.mark_dirty();
+        Ok(())
+    }
+
+    fn tracks_snapshot_json(&self) -> Vec<Value> {
+        let t = self.session.clock.time;
+        self.session
+            .scene
+            .tracks
+            .iter()
+            .map(|tr| {
+                let sample_count = tr.samples.len();
+                let avg_confidence = if sample_count == 0 {
+                    0.0
+                } else {
+                    tr.samples.iter().map(|s| s.confidence).sum::<f32>() / sample_count as f32
+                };
+                let active_quad = tr
+                    .samples
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.time - t)
+                            .abs()
+                            .partial_cmp(&(b.time - t).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|s| s.quad)
+                    .unwrap_or(tr.reference_quad);
+                let mode_str = match tr.mode {
+                    rona_core::TrackMode::PlanarQuad => "planar_quad",
+                    rona_core::TrackMode::Point2D => "point_2d",
+                };
+                json!({
+                    "id": tr.id.to_string(),
+                    "name": tr.name,
+                    "source_node_id": tr.source_node_id.to_string(),
+                    "mode": mode_str,
+                    "reference_time": tr.reference_time,
+                    "reference_quad": active_quad,
+                    "sample_count": sample_count,
+                    "avg_confidence": avg_confidence,
+                    "attached_target_ids": tr.attached_target_ids.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn create_motion_track(
+        &mut self,
+        source_node_id: Uuid,
+        mode: rona_core::TrackMode,
+        name: Option<String>,
+    ) -> Result<Uuid, String> {
+        if self.session.scene.find_node(source_node_id).is_none() {
+            return Err("Source layer not found".to_string());
+        }
+        self.record_undo();
+        let id = Uuid::new_v4();
+        let next_num = self.session.scene.tracks.len() + 1;
+        let label = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| match mode {
+                rona_core::TrackMode::PlanarQuad => format!("Planar Track {next_num}"),
+                rona_core::TrackMode::Point2D => format!("Point Track {next_num}"),
+            });
+        self.session.scene.tracks.push(rona_core::MotionTrack {
+            id,
+            name: label,
+            source_node_id,
+            mode,
+            reference_time: self.session.clock.time,
+            reference_quad: rona_core::PlanarQuad::default_centered(),
+            samples: Vec::new(),
+            attached_target_ids: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn rename_motion_track(&mut self, track_id: Uuid, name: String) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Track name cannot be empty".to_string());
+        }
+        self.record_undo();
+        let tr = self
+            .session
+            .scene
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| "Track not found".to_string())?;
+        tr.name = trimmed.to_string();
+        Ok(())
+    }
+
+    pub fn update_motion_track_quad(
+        &mut self,
+        track_id: Uuid,
+        quad: rona_core::PlanarQuad,
+        reference_time: Option<f64>,
+    ) -> Result<(), String> {
+        self.record_undo();
+        let tr = self
+            .session
+            .scene
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| "Track not found".to_string())?;
+        tr.reference_quad = quad;
+        tr.reference_time = reference_time.unwrap_or(self.session.clock.time);
+        tr.samples.clear();
+        Ok(())
+    }
+
+    pub fn delete_motion_track(&mut self, track_id: Uuid) -> Result<(), String> {
+        let before = self.session.scene.tracks.len();
+        self.record_undo();
+        self.session.scene.tracks.retain(|t| t.id != track_id);
+        if self.session.scene.tracks.len() == before {
+            return Err("Track not found".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn set_motion_track_samples(
+        &mut self,
+        track_id: Uuid,
+        samples: Vec<rona_core::TrackSample>,
+    ) -> Result<(), String> {
+        self.record_undo();
+        let tr = self
+            .session
+            .scene
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| "Track not found".to_string())?;
+        tr.samples = samples;
+        Ok(())
+    }
+
+    pub fn apply_motion_track(
+        &mut self,
+        track_id: Uuid,
+        target_node_id: Uuid,
+        apply_mode: rona_core::TrackApplyMode,
+        include_scale: bool,
+        include_rotation: bool,
+    ) -> Result<(), String> {
+        let track = self
+            .session
+            .scene
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .cloned()
+            .ok_or_else(|| "Track not found".to_string())?;
+        let sw = self.session.scene.width as f32;
+        let sh = self.session.scene.height as f32;
+        self.record_undo();
+        {
+            let target = self
+                .session
+                .scene
+                .find_node_mut(target_node_id)
+                .ok_or_else(|| "Target layer not found".to_string())?;
+            rona_core::apply_track_to_node(
+                &track,
+                target,
+                sw,
+                sh,
+                apply_mode,
+                include_scale,
+                include_rotation,
+            )?;
+        }
+        if let Some(tr) = self.session.scene.tracks.iter_mut().find(|t| t.id == track_id) {
+            if !tr.attached_target_ids.contains(&target_node_id) {
+                tr.attached_target_ids.push(target_node_id);
+            }
+        }
         self.session.mark_dirty();
         Ok(())
     }
@@ -365,6 +834,7 @@ impl StudioCore {
                     "id": e.id,
                     "label": e.label,
                     "category": e.category,
+                    "mode": e.mode,
                     "params": e.params,
                 })
             })
@@ -380,6 +850,7 @@ impl StudioCore {
                     "id": e.id,
                     "label": e.label,
                     "category": e.category,
+                    "mode": e.mode,
                     "params": e.params,
                 })
             })
@@ -394,6 +865,7 @@ impl StudioCore {
                     "id": t.id,
                     "label": t.label,
                     "category": t.category,
+                    "mode": t.mode,
                     "params": t.params,
                 })
             })
@@ -408,6 +880,7 @@ impl StudioCore {
                     "id": a.id,
                     "label": a.label,
                     "category": a.category,
+                    "mode": a.mode,
                     "phase": a.phase,
                     "default_duration": a.default_duration,
                     "params": a.params,
@@ -424,6 +897,7 @@ impl StudioCore {
                     "id": s.id,
                     "label": s.label,
                     "category": s.category,
+                    "mode": s.mode,
                     "meta": s.meta,
                     "width": s.width,
                     "height": s.height,
@@ -446,6 +920,7 @@ impl StudioCore {
                     "id": e.id,
                     "label": e.label,
                     "category": e.category,
+                    "mode": e.mode,
                     "description": e.description,
                     "width": e.width,
                     "height": e.height,
@@ -515,6 +990,45 @@ impl StudioCore {
                 })
             })
             .collect();
+        let pages: Vec<Value> = if self.session.scene.pages.is_empty() {
+            vec![json!({
+                "id": self.session.scene.root.id,
+                "name": "Page 1",
+                "width": self.session.scene.width,
+                "height": self.session.scene.height,
+                "bg_hex": self.bg_hex,
+                "layer_count": self.session.scene.root.children.len(),
+            })]
+        } else {
+            let active_idx = self.session.scene.active_page_index;
+            self.session
+                .scene
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    if idx == active_idx {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "width": self.session.scene.width,
+                            "height": self.session.scene.height,
+                            "bg_hex": self.bg_hex,
+                            "layer_count": self.session.scene.root.children.len(),
+                        })
+                    } else {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "width": p.width,
+                            "height": p.height,
+                            "bg_hex": p.bg_hex,
+                            "layer_count": p.root.children.len(),
+                        })
+                    }
+                })
+                .collect()
+        };
         json!({
             "scene": {
                 "name": self.session.scene.root.name,
@@ -527,6 +1041,9 @@ impl StudioCore {
                 "inputs": self.session.scene.inputs,
                 "proxy_quality": self.proxy_quality,
             },
+            "pages": pages,
+            "active_page_index": if self.session.scene.pages.is_empty() { 0 } else { self.session.scene.active_page_index },
+            "tracks": self.tracks_snapshot_json(),
             "clock": {
                 "time": self.session.clock.time,
                 "duration": self.session.clock.duration,
@@ -1061,6 +1578,214 @@ impl StudioCore {
             }
             "undo" => Some(self.undo().map(|()| self.snapshot_with_meta(meta))),
             "redo" => Some(self.redo().map(|()| self.snapshot_with_meta(meta))),
+            "add_page" => {
+                let name = args.get("name").and_then(Value::as_str).map(String::from);
+                let width = args.get("width").and_then(Value::as_u64).map(|v| v as u32);
+                let height = args.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                let duplicate_current = args
+                    .get("duplicateCurrent")
+                    .or_else(|| args.get("duplicate_current"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.add_page(name, width, height, duplicate_current);
+                Some(Ok(self.snapshot_with_meta(meta)))
+            }
+            "select_page" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                Some(self.select_page(index).map(|()| self.snapshot_with_meta(meta)))
+            }
+            "duplicate_page" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    as usize;
+                Some(
+                    self.duplicate_page(index)
+                        .map(|_| self.snapshot_with_meta(meta)),
+                )
+            }
+            "delete_page" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    as usize;
+                Some(
+                    self.delete_page(index)
+                        .map(|_| self.snapshot_with_meta(meta)),
+                )
+            }
+            "rename_page" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    as usize;
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Some(
+                    self.rename_page(index, name)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
+            "move_page" => {
+                let from = args.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let to = args.get("to").and_then(Value::as_u64).unwrap_or(0) as usize;
+                Some(
+                    self.move_page(from, to)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
+            "create_motion_track" => {
+                let source_str = match args
+                    .get("sourceNodeId")
+                    .or_else(|| args.get("source_node_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing source_node_id".to_string())),
+                };
+                let source_id = match Uuid::parse_str(source_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("planar_quad");
+                let mode = if mode_str == "point_2d" || mode_str == "point2_d" {
+                    rona_core::TrackMode::Point2D
+                } else {
+                    rona_core::TrackMode::PlanarQuad
+                };
+                let name = args.get("name").and_then(Value::as_str).map(String::from);
+                Some(
+                    self.create_motion_track(source_id, mode, name)
+                        .map(|_| self.snapshot_with_meta(meta)),
+                )
+            }
+            "rename_motion_track" => {
+                let id_str = match args
+                    .get("trackId")
+                    .or_else(|| args.get("track_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing track_id".to_string())),
+                };
+                let track_id = match Uuid::parse_str(id_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                Some(
+                    self.rename_motion_track(track_id, name)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
+            "update_motion_track_quad" => {
+                let id_str = match args
+                    .get("trackId")
+                    .or_else(|| args.get("track_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing track_id".to_string())),
+                };
+                let track_id = match Uuid::parse_str(id_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let quad: rona_core::PlanarQuad = match args
+                    .get("quad")
+                    .cloned()
+                    .ok_or_else(|| "Missing quad".to_string())
+                    .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+                {
+                    Ok(q) => q,
+                    Err(e) => return Some(Err(e)),
+                };
+                let ref_time = args
+                    .get("referenceTime")
+                    .or_else(|| args.get("reference_time"))
+                    .and_then(Value::as_f64);
+                Some(
+                    self.update_motion_track_quad(track_id, quad, ref_time)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
+            "delete_motion_track" => {
+                let id_str = match args
+                    .get("trackId")
+                    .or_else(|| args.get("track_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing track_id".to_string())),
+                };
+                let track_id = match Uuid::parse_str(id_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                Some(
+                    self.delete_motion_track(track_id)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
+            "apply_motion_track" => {
+                let id_str = match args
+                    .get("trackId")
+                    .or_else(|| args.get("track_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing track_id".to_string())),
+                };
+                let target_str = match args
+                    .get("targetNodeId")
+                    .or_else(|| args.get("target_node_id"))
+                    .and_then(Value::as_str)
+                {
+                    Some(v) => v,
+                    None => return Some(Err("Missing target_node_id".to_string())),
+                };
+                let track_id = match Uuid::parse_str(id_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let target_id = match Uuid::parse_str(target_str) {
+                    Ok(u) => u,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let apply_str = args
+                    .get("applyMode")
+                    .or_else(|| args.get("apply_mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("transform");
+                let apply_mode = if apply_str == "corner_pin" {
+                    rona_core::TrackApplyMode::CornerPin
+                } else {
+                    rona_core::TrackApplyMode::Transform
+                };
+                let include_scale = args
+                    .get("includeScale")
+                    .or_else(|| args.get("include_scale"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let include_rotation = args
+                    .get("includeRotation")
+                    .or_else(|| args.get("include_rotation"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some(
+                    self.apply_motion_track(track_id, target_id, apply_mode, include_scale, include_rotation)
+                        .map(|()| self.snapshot_with_meta(meta)),
+                )
+            }
             "export_scene_json" => Some(self.export_scene_json().map(Value::String)),
             "import_scene_json" => {
                 let raw = args.get("json").and_then(Value::as_str).unwrap_or("");
@@ -5165,5 +5890,86 @@ mod transition_tests {
         } else {
             panic!("Harus berupa Content::Transition");
         }
+    }
+}
+
+#[cfg(test)]
+mod multipage_studio_tests {
+    use super::*;
+
+    #[test]
+    fn multipage_add_switch_duplicate_rename_delete_and_undo() {
+        let mut studio = StudioCore::new_forma();
+        // Initially synthesized as 1 page in snapshot
+        let snap0 = studio.snapshot_with_meta(StudioSnapshotMeta::default());
+        assert_eq!(snap0["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(snap0["active_page_index"], 0);
+
+        // Cannot delete last page
+        assert!(studio.delete_page(0).is_err());
+
+        // Add unique marker layer on Page 1
+        let p1_node = Node::empty("P1 Marker");
+        let p1_node_id = p1_node.id;
+        studio.session.scene.root.children.clear();
+        studio.session.scene.root.children.push(p1_node);
+
+        // Add blank Page 2 (1920x1080)
+        let idx2 = studio.add_page(Some("Banner".to_string()), Some(1920), Some(1080), false);
+        assert_eq!(idx2, 1);
+        assert_eq!(studio.session.scene.pages.len(), 2);
+        assert_eq!(studio.session.scene.active_page_index, 1);
+        assert_eq!(studio.session.scene.width, 1920);
+        assert_eq!(studio.session.scene.height, 1080);
+        assert!(studio.session.scene.root.children.is_empty());
+
+        // Add unique marker layer on Page 2
+        let p2_node = Node::empty("P2 Only");
+        let p2_node_id = p2_node.id;
+        studio.session.scene.root.children.push(p2_node);
+
+        // Switch back to Page 1 -> layers stay isolated
+        studio.select_page(0).expect("select page 0");
+        assert_eq!(studio.session.scene.width, 1080);
+        assert_eq!(studio.session.scene.root.children.len(), 1);
+        assert_eq!(studio.session.scene.root.children[0].id, p1_node_id);
+
+        // Duplicate Page 1 -> independent UUIDs
+        let dup_idx = studio.duplicate_page(0).expect("duplicate page 0");
+        assert_eq!(dup_idx, 1);
+        assert_eq!(studio.session.scene.pages.len(), 3);
+        assert_eq!(studio.session.scene.root.children.len(), 1);
+        assert_ne!(studio.session.scene.root.children[0].id, p1_node_id);
+
+        // Rename duplicated page
+        studio
+            .rename_page(1, "Cover Alt".to_string())
+            .expect("rename page 1");
+        assert_eq!(studio.session.scene.pages[1].name, "Cover Alt");
+
+        // Move Banner (now at index 2) to index 0
+        studio.move_page(2, 0).expect("move page 2 -> 0");
+        assert_eq!(studio.session.scene.pages[0].name, "Banner");
+        assert_eq!(studio.session.scene.active_page_index, 2);
+
+        // Export JSON syncs active page
+        let json_str = studio.export_scene_json().expect("export_scene_json");
+        let parsed: Value = serde_json::from_str(&json_str).expect("parse exported json");
+        assert_eq!(parsed["scene"]["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed["scene"]["pages"][0]["root"]["children"][0]["id"], p2_node_id.to_string());
+
+        // Delete Banner at index 0
+        let next_active = studio.delete_page(0).expect("delete page 0");
+        assert_eq!(studio.session.scene.pages.len(), 2);
+        assert_eq!(next_active, 1);
+
+        // Undo restores Banner
+        studio.undo().expect("undo delete_page");
+        assert_eq!(studio.session.scene.pages.len(), 3);
+        assert_eq!(studio.session.scene.pages[0].name, "Banner");
+
+        // Redo deletes Banner again
+        studio.redo().expect("redo delete_page");
+        assert_eq!(studio.session.scene.pages.len(), 2);
     }
 }

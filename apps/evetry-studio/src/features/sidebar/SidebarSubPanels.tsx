@@ -10,7 +10,6 @@ import {
   SparklesIcon,
   TextAlignLeftIcon,
   TextWrapIcon,
-  UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
 import { formatJavaScript } from "@/lib/format-js";
@@ -27,15 +26,16 @@ import type { BrandKit, ScriptCatalog, ScriptRunResult, StudioState } from "@/li
 
 const CANVAS_PRESETS = [
   { label: "16:9 HD", w: 1920, h: 1080 },
-  { label: "9:16 Reels", w: 1080, h: 1920 },
+  { label: "9:16 Reels", formaLabel: "9:16 Portrait", w: 1080, h: 1920 },
   { label: "1:1 Square", w: 1080, h: 1080 },
   { label: "4:5 Feed", w: 1080, h: 1350 },
 ];
 
-const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
+const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string; reelOnly?: boolean }> = [
   {
     label: "Log Scene",
     desc: "Inspect current time, resolution, and child count",
+    reelOnly: true,
     code: [
       "// Inspect scene metrics at current playhead",
       'console.log("time:", t.toFixed(2), "size:", scene.width + "x" + scene.height);',
@@ -45,6 +45,7 @@ const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
   {
     label: "Pulse Scale",
     desc: "Animate the first layer with a smooth sine pulse",
+    reelOnly: true,
     code: [
       "// Smooth scale pulse on first layer",
       "const target = scene.children[0];",
@@ -57,6 +58,7 @@ const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
   {
     label: "Smooth Rotate",
     desc: "Rotate a queried layer continuously over time",
+    reelOnly: true,
     code: [
       "// Rotate layer by name or fallback to first child",
       'const el = scene.querySelector("#Title") || scene.children[0];',
@@ -68,6 +70,7 @@ const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
   {
     label: "Fade In",
     desc: "Ease opacity from 0 to 1 over the first second",
+    reelOnly: true,
     code: [
       "// Ease-out fade in over 1.0s",
       "const el = scene.children[0];",
@@ -549,14 +552,21 @@ export function DataInputsPanel({
 type ScriptDrawerTab = "none" | "snippets" | "docs";
 
 export function ScriptPanel({
+  mode,
   state,
   onUpdateScene,
   onStateSync,
 }: {
+  mode?: "forma" | "reel";
   state: StudioState | null;
   onUpdateScene?: (patch: Record<string, unknown>) => void;
   onStateSync?: (next: StudioState, statusText?: string) => void;
 }) {
+  const visibleSnippets = useMemo(
+    () =>
+      mode === "forma" ? SCRIPT_SNIPPETS.filter((s) => !s.reelOnly) : SCRIPT_SNIPPETS,
+    [mode]
+  );
   const savedScript = state?.scene.root_script ?? "";
   const [scriptDraft, setScriptDraft] = useState(savedScript);
   const [drawerTab, setDrawerTab] = useState<ScriptDrawerTab>("none");
@@ -730,7 +740,7 @@ export function ScriptPanel({
                   setRunResult(null);
                 }}
               >
-                <HugeiconsIcon icon={UndoIcon} size={13} strokeWidth={1.8} />
+                <HugeiconsIcon icon={Delete02Icon} size={13} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           )}
@@ -787,7 +797,7 @@ export function ScriptPanel({
             <SubtleButton onClick={() => setDrawerTab("none")}>Close</SubtleButton>
           </div>
           <div className="grid grid-cols-2 gap-1">
-            {SCRIPT_SNIPPETS.map((sn) => (
+            {visibleSnippets.map((sn) => (
               <Tooltip key={sn.label} label={sn.desc}>
                 <Button
                   size="sm"
@@ -1078,6 +1088,7 @@ export function ProjectsPanel({
           <div className="grid grid-cols-2 gap-1">
             {CANVAS_PRESETS.map((pr) => {
               const active = state.scene.width === pr.w && state.scene.height === pr.h;
+              const label = mode === "forma" && "formaLabel" in pr ? pr.formaLabel : pr.label;
               return (
                 <PillToggle
                   key={pr.label}
@@ -1085,24 +1096,24 @@ export function ProjectsPanel({
                   onClick={() => onUpdateScene?.({ width: pr.w, height: pr.h })}
                   className="h-6 text-[10px]"
                 >
-                  {pr.label}
+                  {label}
                 </PillToggle>
               );
             })}
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
-            <label className="space-y-0.5">
-              <span className="text-[10px] text-[#7e7e88]">FPS</span>
-              <Input
-                type="number"
-                min={1}
-                max={120}
-                value={String(state.scene.fps)}
-                onChange={(e) => onUpdateScene?.({ fps: Number(e.target.value) })}
-                className="mono h-7"
-              />
-            </label>
-            {mode === "reel" && (
+          {mode === "reel" && (
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-[#7e7e88]">FPS</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={String(state.scene.fps)}
+                  onChange={(e) => onUpdateScene?.({ fps: Number(e.target.value) })}
+                  className="mono h-7"
+                />
+              </label>
               <label className="space-y-0.5">
                 <span className="text-[10px] text-[#7e7e88]">Duration (s)</span>
                 <Input
@@ -1114,8 +1125,8 @@ export function ProjectsPanel({
                   className="mono h-7"
                 />
               </label>
-            )}
-          </div>
+            </div>
+          )}
           <ColorPickerRow
             label="Background"
             value={state.scene.bg_hex ?? "#0E131F"}

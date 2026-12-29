@@ -246,6 +246,7 @@ fn script_catalog_includes_base_and_third_party_effects() {
         id: "vendor:crt_glitch".to_string(),
         label: "CRT Glitch".to_string(),
         category: "Retro".to_string(),
+        mode: String::new(),
         domain: rona_base::EffectDomain::Visual,
         params: vec![rona_base::ParamSchema::float("scanlines", "Scanlines", 0.5, 0.0, 1.0, 0.05)],
         requires: Vec::new(),

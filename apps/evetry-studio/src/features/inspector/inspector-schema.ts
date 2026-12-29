@@ -1,7 +1,7 @@
 import type { LayerSummary } from "@/lib/rona-types";
 
 /**
- * 10 Fixed Domain Panels in the Inspector Right Rail.
+ * 11 Fixed Domain Panels in the Inspector Right Rail.
  * Ordering is always consistent; panels irrelevant to the active selection are filtered out
  * by the rail with synchronous auto-focus fallback.
  */
@@ -11,6 +11,7 @@ export type InspectorRailPanelId =
   | "shape"
   | "color"
   | "mask_warp"
+  | "track"
   | "effects"
   | "audio"
   | "animation"
@@ -98,6 +99,13 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
       { id: "crop", label: "Crop" },
       { id: "mask", label: "Mask" },
     ],
+  },
+  {
+    id: "track",
+    label: "Track",
+    shortLabel: "Track",
+    title: "Motion Tracker",
+    tabs: [{ id: "tracker", label: "Tracker" }],
   },
   {
     id: "effects",
@@ -244,17 +252,31 @@ export function getPanelAvailability(
       return c.isVisual
         ? { enabled: true }
         : { enabled: false, reason: "Mask & Crop only applies to visual layers." };
+    case "track":
+      if (ctx.mode === "forma") {
+        return { enabled: false, reason: "Motion Tracker is available in Reel mode." };
+      }
+      return { enabled: true };
     case "effects":
       return c.isVisual || c.isEffect || c.isTransition
         ? { enabled: true }
         : { enabled: false, reason: "Use the Audio panel for audio-only effects." };
     case "audio":
+      if (ctx.mode === "forma") {
+        return { enabled: false, reason: "Audio is available in Reel mode." };
+      }
       return c.isAudio || c.isVideo || c.isComposition
         ? { enabled: true }
         : { enabled: false, reason: "Audio panel is only active for Video, Audio, or Composition." };
     case "animation":
+      if (ctx.mode === "forma") {
+        return { enabled: false, reason: "Animation is available in Reel mode." };
+      }
       return { enabled: true };
     case "curve":
+      if (ctx.mode === "forma") {
+        return { enabled: false, reason: "Curve is available in Reel mode." };
+      }
       return { enabled: true };
     case "properties":
       return { enabled: true };
@@ -318,14 +340,17 @@ export function getTabAvailability(
           : { enabled: false, reason: "Warp only applies to Shape and Text layers." };
       }
       if (tabId === "timing") {
-        if (ctx.mode === "forma" && !c.isImage && !c.isVideo && !c.isAudio && !c.isComposition) {
-          return { enabled: false, reason: "Timing is active for media or Reel mode." };
+        if (ctx.mode === "forma") {
+          return { enabled: false, reason: "Timing is available in Reel mode." };
         }
         return { enabled: true };
       }
       return { enabled: true };
 
     case "text":
+      if (tabId === "subtitle" && ctx.mode === "forma") {
+        return { enabled: false, reason: "Word timings are available in Reel mode." };
+      }
       return c.isText
         ? { enabled: true }
         : { enabled: false, reason: "Only active for Text layers." };
@@ -426,9 +451,7 @@ export function getTabAvailability(
         return { enabled: true };
       }
       if (tabId === "speed") {
-        return c.isVideo || c.isAudio || c.isComposition
-          ? { enabled: true }
-          : { enabled: false, reason: "Speed curve is active for Video, Audio, or Composition." };
+        return { enabled: false, reason: "Speed and reverse are configured in Transform → Timing." };
       }
       if (tabId === "loop") {
         return (layer?.keyframes?.length ?? 0) > 0

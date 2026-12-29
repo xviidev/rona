@@ -160,6 +160,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             id: "vendor:acme/green_fill".to_string(),
             label: "Green Fill".to_string(),
             category: "Vendor".to_string(),
+            mode: String::new(),
             domain: EffectDomain::Visual,
             params: vec![ParamSchema::float("mix", "Mix", 1.0, 0.0, 1.0, 0.05)],
             requires: vec![],

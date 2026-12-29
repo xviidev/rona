@@ -1492,7 +1492,7 @@ export function TimelineDock({
           key={`${layer.id}-kf-${idx}`}
           type="button"
           style={{ left: xPx }}
-          title={`Keyframe ${displayT.toFixed(2)}s (${kf.easing}) — klik untuk seek, geser untuk pindah`}
+          title={`Keyframe ${displayT.toFixed(2)}s (${kf.easing}) — click to seek, drag to move`}
           onPointerDown={(e) => startKeyframeDrag(e, layer, kf, clipAbsStart, clipDur)}
           className="group/kf absolute top-1/2 z-30 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center focus:outline-none"
         >
@@ -1594,15 +1594,15 @@ export function TimelineDock({
       {/* Top Vertical Resize Handle */}
       <div
         onPointerDown={startDockResize}
-        title="Geser untuk mengubah tinggi Timeline"
+        title="Drag to resize timeline height"
         className="group absolute inset-x-0 -top-1 z-40 flex h-2 cursor-ns-resize items-center justify-center"
       >
         <div className="h-[2px] w-10 rounded-full bg-transparent transition-colors group-hover:bg-zinc-500" />
       </div>
 
-      {/* Header Toolbar — Minimal 2-Cluster ala egui + shadcn/ui (Transport ada di Floating Pill Viewport) */}
+      {/* Header Toolbar */}
       <div className="no-scrollbar flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-white/[0.07] bg-[#0b0c10]/95 px-2.5 backdrop-blur-md">
-        {/* Kiri: Aksi Klip, Keyframe, Easing, Grup & Breadcrumb */}
+        {/* Left: Clip Actions, Keyframe, Easing, Group & Breadcrumb */}
         <div className="flex shrink-0 items-center gap-0.5">
           {activeCompoundLayer ? (
             <div className="flex items-center gap-1.5 rounded-md border border-white/25 bg-white/[0.06] px-2 py-0.5 text-xs">
@@ -1626,7 +1626,7 @@ export function TimelineDock({
               <button
                 type="button"
                 onClick={exitCompoundEdit}
-                title="Keluar mode edit grup (Esc)"
+                title="Exit group edit mode (Esc)"
                 className="ml-1 inline-flex cursor-pointer items-center rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-700 hover:text-white"
               >
                 Esc
@@ -1637,14 +1637,14 @@ export function TimelineDock({
               <ToolButton
                 onClick={onSplitSelected}
                 disabled={selectedIds.length !== 1}
-                title="Potong klip di playhead (S)"
+                title="Split clip at playhead (Ctrl+B)"
               >
                 <HugeiconsIcon icon={Scissor01Icon} size={14} strokeWidth={1.75} />
               </ToolButton>
               <ToolButton
                 onClick={onDuplicateSelected}
                 disabled={selectedIds.length === 0}
-                title="Duplikat klip terpilih (Ctrl+D)"
+                title="Duplicate selected clip (Ctrl+D)"
               >
                 <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={1.75} />
               </ToolButton>
@@ -1652,7 +1652,7 @@ export function TimelineDock({
                 onClick={onDeleteSelected}
                 disabled={selectedIds.length === 0}
                 danger
-                title="Hapus klip terpilih (Del)"
+                title="Delete selected clip (Del)"
               >
                 <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.75} />
               </ToolButton>
@@ -1667,10 +1667,10 @@ export function TimelineDock({
                 }}
                 title={
                   !isVisualSelected
-                    ? "Pilih layer visual untuk keyframe"
+                    ? "Select a visual layer for keyframes"
                     : hasKeyframeAtPlayhead
-                      ? "Hapus keyframe di playhead"
-                      : "Tambah keyframe di playhead"
+                      ? "Remove keyframe at playhead"
+                      : "Add keyframe at playhead"
                 }
                 className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35 ${
                   hasKeyframeAtPlayhead
@@ -1692,15 +1692,15 @@ export function TimelineDock({
                 active={canEase && curveMode}
                 title={
                   curveTarget?.kind === "transition"
-                    ? "Pilih kurva easing transisi di panel kanan"
+                    ? "Choose transition easing curve in the right panel"
                     : curveTarget?.kind === "keyframe"
-                      ? "Pilih kurva easing keyframe di panel kanan"
-                      : "Arahkan playhead ke keyframe, segmen animasi, atau transisi untuk mengatur kurva"
+                      ? "Choose keyframe easing curve in the right panel"
+                      : "Move playhead to a keyframe, animation segment, or transition to adjust curve"
                 }
               >
                 <HugeiconsIcon icon={EaseInOutIcon} size={14} strokeWidth={1.8} />
               </ToolButton>
-              <ToolButton onClick={onAddAdjustment} title="Tambah Adjustment / Effect Layer">
+              <ToolButton onClick={onAddAdjustment} title="Add Adjustment / Effect Layer">
                 <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.75} />
               </ToolButton>
 
@@ -1709,21 +1709,21 @@ export function TimelineDock({
               <ToolButton
                 onClick={onGroupSelected}
                 disabled={selectedIds.length < 2}
-                title="Buat Compound Clip / Grup (Ctrl+G)"
+                title="Create Compound Clip / Group (Ctrl+G)"
               >
                 <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.75} />
               </ToolButton>
               <ToolButton
                 onClick={onUngroupSelected}
                 disabled={selectedIds.length !== 1 || !isSelectedGroup}
-                title="Pisahkan Grup (Ctrl+Shift+G)"
+                title="Ungroup (Ctrl+Shift+G)"
               >
                 <HugeiconsIcon icon={UngroupItemsIcon} size={14} strokeWidth={1.75} />
               </ToolButton>
               {isSelectedGroup && selectedLayer && (
                 <ToolButton
                   onClick={() => enterCompoundEdit(selectedLayer)}
-                  title="Masuk mode edit isi grup (Double-click)"
+                  title="Edit group contents (Double-click)"
                 >
                   <span className="text-[11px] font-medium text-zinc-100">Edit Group</span>
                 </ToolButton>
@@ -1738,13 +1738,15 @@ export function TimelineDock({
           )}
         </div>
 
-        {/* Kanan: Jumlah Klip & Zoom Timeline */}
+        {/* Right: Clip Count & Timeline Zoom */}
         <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-zinc-400">
-          <span className="mr-1 text-zinc-500">{layers.length} klip</span>
+          <span className="mr-1 text-zinc-500">
+            {layers.length} {layers.length === 1 ? "clip" : "clips"}
+          </span>
           <button
             type="button"
             onClick={() => setPxPerSec((z) => Math.max(MIN_ZOOM, z / 1.25))}
-            title="Perkecil timeline"
+            title="Zoom out timeline"
             className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
             −
@@ -1752,7 +1754,7 @@ export function TimelineDock({
           <button
             type="button"
             onClick={fitTimelineToView}
-            title="Pas-kan durasi ke lebar layar"
+            title="Fit timeline duration to view"
             className="mono min-w-[40px] cursor-pointer rounded-md px-1 py-0.5 text-center text-zinc-200 transition-colors hover:bg-zinc-800 hover:text-white"
           >
             {zoomPct}%
@@ -1760,7 +1762,7 @@ export function TimelineDock({
           <button
             type="button"
             onClick={() => setPxPerSec((z) => Math.min(MAX_ZOOM, z * 1.25))}
-            title="Perbesar timeline"
+            title="Zoom in timeline"
             className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
             +
@@ -1825,7 +1827,7 @@ export function TimelineDock({
               <button
                 type="button"
                 onClick={() => onCurveModeChange(false)}
-                title="Tutup panel kurva"
+                title="Close curve panel"
                 className="ml-auto shrink-0 cursor-pointer rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
               >
                 <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.8} />
@@ -1886,11 +1888,11 @@ export function TimelineDock({
                       title={
                         isAudio
                           ? allVisible
-                            ? "Bisukan track audio"
-                            : "Aktifkan track audio"
+                            ? "Mute audio track"
+                            : "Unmute audio track"
                           : allVisible
-                            ? "Sembunyikan track"
-                            : "Tampilkan track"
+                            ? "Hide track"
+                            : "Show track"
                       }
                       className={`cursor-pointer rounded p-1 transition-colors hover:bg-zinc-800 disabled:pointer-events-none disabled:opacity-30 ${
                         allVisible
@@ -1918,7 +1920,7 @@ export function TimelineDock({
                       onClick={() => {
                         for (const c of tr.clips) onToggleLock(c.id, !allLocked);
                       }}
-                      title={allLocked ? "Buka kunci track" : "Kunci track"}
+                      title={allLocked ? "Unlock track" : "Lock track"}
                       className={`cursor-pointer rounded p-1 transition-colors hover:bg-zinc-800 disabled:pointer-events-none disabled:opacity-30 ${
                         allLocked
                           ? "text-amber-400"
@@ -1949,13 +1951,13 @@ export function TimelineDock({
           className="no-scrollbar relative flex-1 overflow-auto bg-zinc-950"
         >
           <div style={{ width: contentW }} className="relative min-h-full">
-            {/* Time Ruler (sticky di atas, full-width, scroll = zoom, playhead cap sticky di sini) */}
+            {/* Time Ruler (sticky top, full-width, scroll = zoom, playhead cap sticky here) */}
             <div
               ref={rulerRef}
               style={{ height: RULER_H }}
               onPointerDown={startRulerScrub}
               onDoubleClick={fitTimelineToView}
-              title="Klik/geser untuk scrub • Scroll untuk zoom • Double-click untuk Fit"
+              title="Click/drag to scrub • Scroll to zoom • Double-click to Fit"
               className={`sticky top-0 z-40 border-b border-zinc-800 bg-zinc-900/95 backdrop-blur-xs ${
                 scrubbing ? "cursor-grabbing" : "cursor-ew-resize"
               }`}
@@ -2286,8 +2288,8 @@ export function TimelineDock({
                               }}
                               title={
                                 isActiveCompound
-                                  ? `Mode Edit Grup: ${layer.name} (Esc untuk keluar)`
-                                  : `Grup ${layer.name} (${groupChildren.length} klip) — double-click untuk edit isi`
+                                  ? `Group Edit Mode: ${layer.name} (Esc to exit)`
+                                  : `Group ${layer.name} (${groupChildren.length} ${groupChildren.length === 1 ? "clip" : "clips"}) — double-click to edit`
                               }
                               className={`group/clip absolute overflow-hidden rounded-md border-[1.5px] transition-colors ${
                                 isActiveCompound
@@ -2642,8 +2644,8 @@ export function TimelineDock({
                             }}
                             title={
                               existingTr
-                                ? `Ubah transisi antar klip (${clipA.name} → ${clipB.name})`
-                                : `Tambah transisi antar klip (${clipA.name} → ${clipB.name})`
+                                ? `Edit transition between clips (${clipA.name} → ${clipB.name})`
+                                : `Add transition between clips (${clipA.name} → ${clipB.name})`
                             }
                             className={`absolute z-30 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-[5px] border shadow-sm transition-transform hover:scale-110 ${
                               seamSelected

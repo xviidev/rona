@@ -41,6 +41,8 @@ pub struct SaveProjectSnapshot {
     pub target: PathBuf,
     pub scene: Scene,
     pub assets: Vec<(Uuid, String, PathBuf)>,
+    pub editor_mode: String,
+    pub bg_hex: String,
 }
 
 /// Hasil pemuatan paket `.rona` beserta aset media dari thread latar, siap dipasang ke `StudioController`.
@@ -48,6 +50,8 @@ pub struct PreparedOpenProject {
     pub target: PathBuf,
     pub scene: Scene,
     pub restored_media: StudioMediaStore,
+    pub project_mode: String,
+    pub bg_hex: String,
 }
 
 pub struct StudioController {
@@ -75,17 +79,21 @@ impl DerefMut for StudioController {
 
 impl StudioController {
     pub fn new_demo() -> Self {
-        Self::new_with_scene(build_demo_scene(), "#0E131F")
+        Self::new_reel()
     }
 
     /// Workspace terisolasi khusus editor grafis Forma (1080x1080, tidak berbagi data dengan Reel).
     pub fn new_forma() -> Self {
-        Self::new_with_scene(build_forma_scene(), "#18181C")
+        let mut ctrl = Self::new_with_scene(build_forma_scene(), "#18181C");
+        ctrl.core.mode = "forma".to_string();
+        ctrl
     }
 
     /// Workspace terisolasi khusus editor video Reel (1280x720 30fps, tidak berbagi data dengan Forma).
     pub fn new_reel() -> Self {
-        Self::new_with_scene(build_demo_scene(), "#0E131F")
+        let mut ctrl = Self::new_with_scene(build_demo_scene(), "#0E131F");
+        ctrl.core.mode = "reel".to_string();
+        ctrl
     }
 
     fn new_with_scene(scene: Scene, bg_hex: &str) -> Self {
@@ -622,10 +630,14 @@ impl StudioController {
             .values()
             .map(|info| (info.id, info.name.clone(), info.path.clone()))
             .collect();
+        let mut scene = self.core.session.scene.clone();
+        scene.sync_active_page(Some(self.core.bg_hex.clone()));
         Ok(SaveProjectSnapshot {
             target,
-            scene: self.core.session.scene.clone(),
+            scene,
             assets,
+            editor_mode: self.core.mode.clone(),
+            bg_hex: self.core.bg_hex.clone(),
         })
     }
 
@@ -639,6 +651,13 @@ impl StudioController {
     {
         on_progress("Preparing project package...", 10);
         let mut pkg = Package::from_scene(snap.scene.clone());
+        let mode_norm = snap.editor_mode.trim().to_ascii_lowercase();
+        pkg.manifest.mode = mode_norm.clone();
+        if !snap.bg_hex.trim().is_empty() {
+            pkg.manifest
+                .extensions
+                .insert("bg_hex".to_string(), json!(snap.bg_hex.trim()));
+        }
         let total = snap.assets.len();
         for (idx, (id, name, path)) in snap.assets.iter().enumerate() {
             let pct = if total > 0 {
@@ -668,6 +687,7 @@ impl StudioController {
             &snap.target.to_string_lossy(),
             snap.scene.width,
             snap.scene.height,
+            &mode_norm,
         );
         on_progress("Project saved", 100);
         Ok(snap.target)
@@ -701,6 +721,17 @@ impl StudioController {
             Some(&[rona_core::RONA_EXTENSION]),
         )?;
         let mut pkg = load_package(&target).map_err(|e| e.to_string())?;
+        let project_mode = pkg.manifest.mode.trim().to_ascii_lowercase();
+        let default_bg = if project_mode == "forma" {
+            "#18181C"
+        } else {
+            "#0E131F"
+        };
+        let bg_hex = pkg
+            .manifest
+            .extension::<String>("bg_hex")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_bg.to_string());
 
         // Pulihkan aset media terbundel ke direktori unik per sesi buka agar tidak pernah bentrok
         // dengan handle FFmpeg lama di Windows (`ERROR_SHARING_VIOLATION`).
@@ -758,6 +789,8 @@ impl StudioController {
             target,
             scene: pkg.scene,
             restored_media,
+            project_mode,
+            bg_hex,
         })
     }
 
@@ -770,11 +803,22 @@ impl StudioController {
         self.stop_playback();
         self.media.clear();
 
+        let fallback_bg = if self.core.mode.eq_ignore_ascii_case("forma") {
+            "#18181C"
+        } else {
+            "#0E131F"
+        };
+        let resolved_bg = if prepared.bg_hex.trim().is_empty() {
+            fallback_bg.to_string()
+        } else {
+            prepared.bg_hex.clone()
+        };
+
         let prev_renderer = self.core.session.take_renderer();
         let mut session = ViewportSession::new(prepared.scene, vw, vh)
             .with_script_runtime(Arc::new(BoaScriptRuntime::new()));
         session.apply_config(vp_config);
-        session.set_background_hex(Some("#0E131F".to_string()));
+        session.set_background_hex(Some(resolved_bg.clone()));
         if let Some(r) = prev_renderer {
             session.attach_renderer(r);
         }
@@ -782,14 +826,21 @@ impl StudioController {
             .camera
             .fit_scene(session.scene.width, session.scene.height, 32.0);
 
+        let recorded_mode = if prepared.project_mode.is_empty() {
+            self.core.mode.as_str()
+        } else {
+            prepared.project_mode.as_str()
+        };
         studio_extra::record_recent_project(
             &session.scene.root.name,
             &prepared.target.to_string_lossy(),
             session.scene.width,
             session.scene.height,
+            recorded_mode,
         );
         self.media = prepared.restored_media;
         self.core.session = session;
+        self.core.bg_hex = resolved_bg;
         self.sync_timeline_duration();
         self.current_path = Some(prepared.target);
         self.core.undo_stack.clear();

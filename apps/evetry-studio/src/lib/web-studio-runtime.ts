@@ -118,7 +118,11 @@ const DEFAULT_WEB_CATALOG: EffectDescriptor[] = [
 ];
 
 const WEB_SETTINGS_KEY = "evetry_studio_web_settings_v1";
-const WEB_PROJECT_KEY = "evetry_studio_web_project_v1";
+const WEB_PROJECT_KEY_PREFIX = "evetry_studio_web_project_v1";
+
+function webProjectKey(mode: "forma" | "reel"): string {
+  return `${WEB_PROJECT_KEY_PREFIX}_${mode}`;
+}
 
 function inferMediaKind(file: File): "video" | "audio" | "image" {
   if (file.type.startsWith("video/")) return "video";
@@ -175,8 +179,8 @@ function fitCameraToScene(st: StudioState, padding = 48) {
 
 function createInitialState(mode: "forma" | "reel"): StudioState {
   const isReel = mode === "reel";
-  const width = isReel ? 1080 : 1280;
-  const height = isReel ? 1920 : 720;
+  const width = isReel ? 1280 : 1080;
+  const height = isReel ? 720 : 1080;
   const duration = isReel ? 8 : 5;
   const bgId = newId();
   const titleId = newId();
@@ -187,7 +191,7 @@ function createInitialState(mode: "forma" | "reel"): StudioState {
       height,
       fps: 30,
       duration,
-      bg_hex: "#0E0E12",
+      bg_hex: isReel ? "#0E131F" : "#18181C",
       root_script: null,
       inputs: [],
     },
@@ -742,25 +746,41 @@ export const webStudioRuntime = {
     const files = await pickBrowserFiles(".rona,.json,application/json", false);
     const f = files[0];
     if (!f) return cloneState(bucket().state);
+    const txt = await f.text();
+    let parsed: Record<string, unknown>;
     try {
-      const txt = await f.text();
-      const parsed = JSON.parse(txt) as StudioState;
-      if (parsed?.scene && Array.isArray(parsed.layers)) {
-        pushUndo();
-        bucket().state = parsed;
-      }
-    } catch {
-      // Abaikan file tidak valid
+      parsed = JSON.parse(txt) as Record<string, unknown>;
+    } catch (err) {
+      throw new Error(`Invalid project file JSON: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return cloneState(bucket().state);
+    const projMode = typeof parsed.mode === "string" ? parsed.mode.trim().toLowerCase() : "";
+    if (projMode && projMode !== "all" && projMode !== activeMode) {
+      throw new Error(
+        `Cannot open a '${projMode}' project inside the '${activeMode}' editor. Switch to '${projMode}' mode first.`
+      );
+    }
+    if (registeredWasmEngine) {
+      const nextState = await registeredWasmEngine.invoke<StudioState>("import_scene_json", {
+        json: txt,
+      });
+      bucket().state = nextState;
+      return cloneState(nextState);
+    }
+    if (parsed?.scene && Array.isArray(parsed.layers)) {
+      pushUndo();
+      bucket().state = parsed as unknown as StudioState;
+      return cloneState(bucket().state);
+    }
+    throw new Error("Unsupported project file format. Expected a .rona.json export.");
   },
 
   async saveProjectToBrowser(): Promise<StudioState> {
+    const key = webProjectKey(activeMode);
     if (registeredWasmEngine) {
       const latest = await this.getState();
       const json = await registeredWasmEngine.invoke<string>("export_scene_json");
       try {
-        localStorage.setItem(WEB_PROJECT_KEY, json);
+        localStorage.setItem(key, json);
       } catch {
         // Storage quota penuh
       }
@@ -770,9 +790,9 @@ export const webStudioRuntime = {
       return latest;
     }
     const st = bucket().state;
-    const json = JSON.stringify(st, null, 2);
+    const json = JSON.stringify({ ...st, mode: activeMode }, null, 2);
     try {
-      localStorage.setItem(WEB_PROJECT_KEY, json);
+      localStorage.setItem(key, json);
     } catch {
       // Storage quota penuh
     }

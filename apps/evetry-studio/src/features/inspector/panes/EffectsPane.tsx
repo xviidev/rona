@@ -1,8 +1,6 @@
 import { useMemo, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
   Delete02Icon,
   SparklesIcon,
   UndoIcon,
@@ -23,9 +21,10 @@ import {
   EffectParamsEditor,
 } from "@/features/inspector/EffectParamsEditor";
 import { TransitionPanel } from "@/features/inspector/TransitionPanel";
-import type { AttachedEffectSummary, EffectDescriptor, LayerSummary, StudioState } from "@/lib/rona-types";
+import { packageSupportsMode, type AttachedEffectSummary, type EffectDescriptor, type LayerSummary, type StudioState } from "@/lib/rona-types";
 
 export interface EffectsPaneProps {
+  mode?: "forma" | "reel";
   activeTab: string;
   layer?: LayerSummary;
   trLayer: LayerSummary | null;
@@ -40,6 +39,7 @@ export interface EffectsPaneProps {
 }
 
 export function EffectsPane({
+  mode = "reel",
   activeTab,
   layer,
   trLayer,
@@ -54,11 +54,10 @@ export function EffectsPane({
 }: EffectsPaneProps) {
   const [hoveredEffectId, setHoveredEffectId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
 
   const visualCatalog = useMemo<EffectDescriptor[]>(
-    () => state?.catalog ?? [],
-    [state?.catalog]
+    () => (state?.catalog ?? []).filter((fx) => packageSupportsMode(fx.mode, mode)),
+    [state?.catalog, mode]
   );
 
   const audioIds = useMemo(
@@ -88,10 +87,6 @@ export function EffectsPane({
         fx.id.toLowerCase().includes(q)
     );
   }, [visualCatalog, searchQuery]);
-
-  const toggleCollapsed = (id: string) => {
-    setCollapsedIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
 
   const resetEffectParams = (nodeId: string, desc?: EffectDescriptor) => {
     const defaults = buildEffectDefaultParams(desc);
@@ -231,98 +226,71 @@ export function EffectsPane({
             <div className="space-y-2">
               {attachedVisualEffects.map((fx) => {
                 const fxDesc = visualCatalog.find((c) => c.id === fx.effect_id);
-                const isCollapsed = Boolean(collapsedIds[fx.id]);
                 const hasParams = (fxDesc?.params?.length ?? 0) > 0;
                 return (
                   <div
                     key={fx.id}
-                    className="space-y-2 rounded-[7px] border border-[#23232a] bg-[#141418] p-2.5"
+                    className="flex items-center justify-between gap-1.5 rounded-[7px] border border-[#23232a] bg-[#141418] px-2.5 py-2"
                   >
-                    <div
-                      className={`flex items-center justify-between gap-1.5 ${
-                        !isCollapsed ? "border-b border-[#1f1f25] pb-1.5" : ""
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-1">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <HugeiconsIcon
+                        icon={SparklesIcon}
+                        size={12}
+                        strokeWidth={1.8}
+                        className={fx.visible ? "shrink-0 text-[#fafafa]" : "shrink-0 text-[#52525b]"}
+                      />
+                      <span
+                        className={`truncate text-[11.5px] font-medium ${
+                          fx.visible ? "text-[#fafafa]" : "text-[#71717a] line-through"
+                        }`}
+                      >
+                        {fxDesc?.label ?? fx.name}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {hasParams && (
+                        <Tooltip label="Reset effect parameters">
+                          <IconButton
+                            size="sm"
+                            className="h-5 w-5"
+                            aria-label="Reset effect parameters"
+                            onPress={() => resetEffectParams(fx.id, fxDesc)}
+                          >
+                            <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+                      <Tooltip label={fx.visible ? "Disable effect" : "Enable effect"}>
                         <IconButton
-                          size="sm" className="h-5 w-5"
-                          aria-label={isCollapsed ? "Expand parameters" : "Collapse parameters"}
-                          onPress={() => toggleCollapsed(fx.id)}
+                          size="sm"
+                          className="h-5 w-5"
+                          aria-label={fx.visible ? "Disable effect" : "Enable effect"}
+                          onPress={() => onPatchNode(fx.id, { visible: !fx.visible })}
                         >
                           <HugeiconsIcon
-                            icon={isCollapsed ? ArrowRight01Icon : ArrowDown01Icon}
-                            size={11}
-                            strokeWidth={2}
+                            icon={fx.visible ? ViewIcon : ViewOffIcon}
+                            size={12}
+                            strokeWidth={1.8}
                           />
                         </IconButton>
-                        <HugeiconsIcon
-                          icon={SparklesIcon}
-                          size={12}
-                          strokeWidth={1.8}
-                          className={fx.visible ? "shrink-0 text-[#fafafa]" : "shrink-0 text-[#52525b]"}
-                        />
-                        <span
-                          className={`truncate text-[11.5px] font-medium ${
-                            fx.visible ? "text-[#fafafa]" : "text-[#71717a] line-through"
-                          }`}
-                        >
-                          {fxDesc?.label ?? fx.name}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        {hasParams && (
-                          <Tooltip label="Reset effect parameters">
-                            <IconButton
-                              size="sm"
-                              className="h-5 w-5"
-                              aria-label="Reset effect parameters"
-                              onPress={() => resetEffectParams(fx.id, fxDesc)}
-                            >
-                              <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
-                            </IconButton>
-                          </Tooltip>
-                        )}
-                        <Tooltip label={fx.visible ? "Disable effect" : "Enable effect"}>
+                      </Tooltip>
+                      {onRemoveNodeById && (
+                        <Tooltip label="Remove effect">
                           <IconButton
-                            size="sm" className="h-5 w-5"
-                            aria-label={fx.visible ? "Disable effect" : "Enable effect"}
-                            onPress={() => onPatchNode(fx.id, { visible: !fx.visible })}
+                            size="sm"
+                            aria-label="Remove effect"
+                            className="h-5 w-5 hover:bg-rose-500/15 hover:text-rose-400"
+                            onPress={() => onRemoveNodeById(fx.id)}
                           >
                             <HugeiconsIcon
-                              icon={fx.visible ? ViewIcon : ViewOffIcon}
+                              icon={Delete02Icon}
                               size={12}
                               strokeWidth={1.8}
                             />
                           </IconButton>
                         </Tooltip>
-                        {onRemoveNodeById && (
-                          <Tooltip label="Remove effect">
-                            <IconButton
-                              size="sm"
-                              aria-label="Remove effect"
-                              className="h-5 w-5 hover:bg-rose-500/15 hover:text-rose-400"
-                              onPress={() => onRemoveNodeById(fx.id)}
-                            >
-                              <HugeiconsIcon
-                                icon={Delete02Icon}
-                                size={12}
-                                strokeWidth={1.8}
-                              />
-                            </IconButton>
-                          </Tooltip>
-                        )}
-                      </div>
+                      )}
                     </div>
-                    {!isCollapsed && (
-                      <EffectParamsEditor
-                        effectId={fx.effect_id}
-                        descriptor={fxDesc}
-                        params={(fx.effect_params ?? {}) as Record<string, unknown>}
-                        onChangeParam={(key, val) =>
-                          onPatchNode(fx.id, { effect_params: { [key]: val } })
-                        }
-                      />
-                    )}
                   </div>
                 );
               })}

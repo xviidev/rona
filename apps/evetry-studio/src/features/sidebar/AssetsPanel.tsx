@@ -9,7 +9,7 @@ import {
   PanelTabs,
 } from "@/components/ui/panel";
 import { PreviewGridCard } from "@/components/ui/preview-card";
-import type { MediaImportProgress, StudioState } from "@/lib/rona-types";
+import { packageSupportsMode, type MediaImportProgress, type StudioState } from "@/lib/rona-types";
 import { MediaPanel } from "./MediaPanel";
 
 export interface AssetsPanelProps {
@@ -52,7 +52,7 @@ export function AssetsPanel({
   const [effectCategory, setEffectCategory] = useState("all");
   const [hoveredEffectId, setHoveredEffectId] = useState<string | null>(null);
 
-  const shapes = state?.shapes ?? [];
+  const shapes = useMemo(() => (state?.shapes ?? []).filter((s) => packageSupportsMode(s.mode, mode)), [state?.shapes, mode]);
   const shapeCategories = useMemo(() => {
     const cats = new Set<string>();
     for (const s of shapes) {
@@ -78,7 +78,7 @@ export function AssetsPanel({
   }, [shapes, shapeQuery, shapeCategory]);
 
   const elements = useMemo(() => {
-    const all = state?.elements ?? [];
+    const all = (state?.elements ?? []).filter((el) => packageSupportsMode(el.mode, mode));
     if (mode === "forma") {
       return all.filter((el) => el.duration == null || el.duration <= 0);
     }
@@ -109,7 +109,7 @@ export function AssetsPanel({
     });
   }, [elements, elementQuery, elementCategory]);
 
-  const catalog = state?.catalog ?? [];
+  const catalog = useMemo(() => (state?.catalog ?? []).filter((fx) => packageSupportsMode(fx.mode, mode)), [state?.catalog, mode]);
   const effectCategories = useMemo(() => {
     const cats = new Set<string>();
     for (const fx of catalog) {
