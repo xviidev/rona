@@ -409,7 +409,16 @@ pub(super) fn eval_node(
     // 7. Selesaikan Content & AudioMixItem.
     let resolved_content = match &node.content {
         Content::Empty => Some(ResolvedContent::Empty),
-        Content::Shape(geom) => Some(ResolvedContent::Shape(resolve_shape(geom, &anim, inputs))),
+        Content::Shape(geom) => Some(ResolvedContent::Shape(resolve_shape(
+            geom,
+            node.morph.as_ref(),
+            width,
+            height,
+            resolved_style.corners.radius[0],
+            scene,
+            &anim,
+            inputs,
+        ))),
         Content::Text(doc) => {
             let node_sctx = base_script_ctx.map(|b| {
                 let mut c = b.clone();

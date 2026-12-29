@@ -14,7 +14,7 @@ ffmpeg = ["rona-media/ffmpeg"]
 
 [lib]
 name = "evetry_studio_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -37,3 +37,10 @@ rona-media = { path = "../../../crates/rona-media", default-features = false }
 rona-export = { path = "../../../crates/rona-export" }
 rona-ai = { path = "../../../crates/rona-ai" }
 rona-mcp = { path = "../../../crates/rona-mcp" }
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0

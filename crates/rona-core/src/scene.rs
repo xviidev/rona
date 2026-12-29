@@ -415,6 +415,8 @@ pub struct Node {
     #[serde(default)]
     pub content: Content,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<crate::morph::ShapeMorph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Node>,
@@ -438,6 +440,7 @@ impl Node {
             audio: Audio::default(),
             anim: Animation::default(),
             content,
+            morph: None,
             script: None,
             children: Vec::new(),
             extras: HashMap::new(),

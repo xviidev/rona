@@ -99,9 +99,105 @@ fn resolve_stroke(
 
 pub(super) fn resolve_shape(
     geom: &ShapeGeometry,
+    morph: Option<&crate::morph::ShapeMorph>,
+    frame_w: f32,
+    frame_h: f32,
+    corner_radius: f32,
+    scene: &Scene,
     anim: &EvalAnimation,
     inputs: &HashMap<String, Value>,
 ) -> ResolvedShapeGeometry {
+    if let Some(m) = morph {
+        if m.enabled && !m.targets.is_empty() {
+            let progress = sanitize_f32(
+                anim.get_f32(prop::SHAPE_MORPH_PROGRESS)
+                    .unwrap_or(m.progress),
+            )
+            .clamp(0.0, 1.0);
+            if progress > 1e-4 {
+                let (base_d, base_vb, trim_start, trim_end, trim_offset, fill_rule) = match geom {
+                    ShapeGeometry::Path {
+                        d,
+                        view_box,
+                        trim_start,
+                        trim_end,
+                        trim_offset,
+                        fill_rule,
+                        ..
+                    } => (
+                        d.resolve(inputs),
+                        *view_box,
+                        sanitize_f32(anim.get_f32(prop::PATH_TRIM_START).unwrap_or(*trim_start))
+                            .clamp(0.0, 1.0),
+                        sanitize_f32(anim.get_f32(prop::PATH_TRIM_END).unwrap_or(*trim_end))
+                            .clamp(0.0, 1.0),
+                        sanitize_f32(*trim_offset),
+                        *fill_rule,
+                    ),
+                    other => (
+                        other.to_svg_path(frame_w, frame_h, corner_radius),
+                        None,
+                        sanitize_f32(anim.get_f32(prop::PATH_TRIM_START).unwrap_or(0.0))
+                            .clamp(0.0, 1.0),
+                        sanitize_f32(anim.get_f32(prop::PATH_TRIM_END).unwrap_or(1.0))
+                            .clamp(0.0, 1.0),
+                        0.0,
+                        crate::content::FillRule::NonZero,
+                    ),
+                };
+
+                let mut owned_stages: Vec<(String, Option<[f32; 4]>)> =
+                    Vec::with_capacity(1 + m.targets.len());
+                owned_stages.push((base_d, base_vb));
+
+                for tgt in &m.targets {
+                    if let Some(src_id) = tgt.source_node_id {
+                        if let Some(ref_node) = scene.find_node(src_id) {
+                            if let crate::content::Content::Shape(ref_geom) = &ref_node.content {
+                                let (td, tvb) = match ref_geom {
+                                    ShapeGeometry::Path { d, view_box, .. } => {
+                                        (d.resolve(inputs), *view_box)
+                                    }
+                                    other => {
+                                        let rw = frame_w.max(2.0);
+                                        let rh = frame_h.max(2.0);
+                                        let rc = ref_node.style.corners.radius[0];
+                                        (other.to_svg_path(rw, rh, rc), None)
+                                    }
+                                };
+                                owned_stages.push((td, tvb));
+                                continue;
+                            }
+                        }
+                    }
+                    owned_stages.push((tgt.d.clone(), tgt.view_box));
+                }
+
+                let stage_refs: Vec<(&str, Option<[f32; 4]>)> = owned_stages
+                    .iter()
+                    .map(|(d, vb)| (d.as_str(), *vb))
+                    .collect();
+                if let Some(morphed_d) = crate::morph::evaluate_shape_morph(
+                    &stage_refs,
+                    progress,
+                    m,
+                    frame_w.max(2.0),
+                    frame_h.max(2.0),
+                ) {
+                    return ResolvedShapeGeometry::Path {
+                        d: morphed_d,
+                        view_box: Some([0.0, 0.0, frame_w.max(2.0), frame_h.max(2.0)]),
+                        trim_start,
+                        trim_end,
+                        trim_offset,
+                        fill_rule,
+                        network: None,
+                    };
+                }
+            }
+        }
+    }
+
     match geom {
         ShapeGeometry::Rect => ResolvedShapeGeometry::Rect,
         ShapeGeometry::Ellipse => ResolvedShapeGeometry::Ellipse,

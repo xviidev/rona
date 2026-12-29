@@ -680,6 +680,10 @@ export function InspectorPanel({
                     activeTab={resolvedTab}
                     layer={layer}
                     state={state}
+                    mode={mode}
+                    absStart={absStart}
+                    onSeek={onSeek}
+                    onTogglePropKeyframe={onTogglePropKeyframe}
                     onPatchNode={patchNode}
                     onEnterVectorEdit={onEnterVectorEdit}
                     onSetSelectedVertexRadius={onSetSelectedVertexRadius}

@@ -9,6 +9,10 @@ pub use crate::content::{
     SpanTiming, TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextPathAlign, TextPathEffect, TextPathSide, TextPathSpec, TextOverflow, TextSpan,
     TextTransform, TransitionSpec, VerticalAlign,
 };
+pub use crate::morph::{
+    evaluate_shape_morph, CubicSeg, CubicSubpath, MorphAlgorithm, MorphSubpathPolicy,
+    MorphTarget, MorphWaveDirection, ShapeMorph,
+};
 pub use crate::ops::{
     apply_flat_patch, build_parent_index, insert_node, json_deep_merge, move_node, remove_node,
 };

@@ -3462,6 +3462,20 @@ impl StudioCore {
             }
         }
 
+        if let Some(morph_val) = obj.get("shape_morph") {
+            if morph_val.is_null() {
+                node.morph = None;
+            } else if let Ok(m) = serde_json::from_value::<rona_core::ShapeMorph>(morph_val.clone()) {
+                node.morph = Some(m);
+            }
+        }
+        if let Some(mp) = obj.get("shape_morph_progress").and_then(Value::as_f64) {
+            let clamped = (mp as f32).clamp(0.0, 1.0);
+            if let Some(ref mut m) = node.morph {
+                m.progress = clamped;
+            }
+        }
+
         if let Content::Effect(ref mut fx) = node.content {
             if let Some(params) = obj.get("effect_params").and_then(Value::as_object) {
                 for (k, v) in params {
@@ -5334,6 +5348,9 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                     );
                 }
                 _ => {}
+            }
+            if let Some(ref morph) = node.morph {
+                map.insert("shape_morph".to_string(), json!(morph));
             }
         }
         if let Content::Text(ref doc) = node.content {

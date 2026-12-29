@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  Add01Icon,
   BendToolIcon,
+  Delete02Icon,
+  LinkIcon,
   RadiusIcon,
 } from "@hugeicons/core-free-icons";
 import { Button, IconButton, PillToggle } from "@/components/ui/button";
@@ -17,7 +20,16 @@ import { PanelGroup, PanelSection } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
 import { StackedSliderRow } from "@/components/ui/slider";
 import { SwitchRow } from "@/components/ui/switch";
-import type { HandleMirroring, LayerSummary, StudioState } from "@/lib/rona-types";
+import type {
+  HandleMirroring,
+  LayerSummary,
+  MorphAlgorithm,
+  MorphSubpathPolicy,
+  MorphTarget,
+  MorphWaveDirection,
+  ShapeMorph,
+  StudioState,
+} from "@/lib/rona-types";
 
 const PATH_PRESETS = [
   { id: "none", label: "None" },
@@ -28,17 +40,113 @@ const PATH_PRESETS = [
   { id: "spiral", label: "Spiral" },
 ];
 
+const MORPH_PRESET_SHAPES: Array<{ id: string; label: string; d: string; view_box: [number, number, number, number] }> = [
+  {
+    id: "circle",
+    label: "Circle",
+    d: "M 50 4 A 46 46 0 1 1 50 96 A 46 46 0 1 1 50 4 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "squircle",
+    label: "Squircle",
+    d: "M 22 4 L 78 4 C 90 4 96 10 96 22 L 96 78 C 96 90 90 96 78 96 L 22 96 C 10 96 4 90 4 78 L 4 22 C 4 10 10 4 22 4 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "star",
+    label: "Star",
+    d: "M 50 4 L 63 34 L 96 37 L 71 59 L 79 92 L 50 75 L 21 92 L 29 59 L 4 37 L 37 34 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "sparkle",
+    label: "Sparkle",
+    d: "M 50 2 C 53 33 67 47 98 50 C 67 53 53 67 50 98 C 47 67 33 53 2 50 C 33 47 47 33 50 2 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "hexagon",
+    label: "Hexagon",
+    d: "M 50 4 L 90 27 L 90 73 L 50 96 L 10 73 L 10 27 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "heart",
+    label: "Heart",
+    d: "M 50 88 C 22 68 6 52 6 33 C 6 17 18 6 33 6 C 42 6 48 11 50 18 C 52 11 58 6 67 6 C 82 6 94 17 94 33 C 94 52 78 68 50 88 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "bolt",
+    label: "Bolt",
+    d: "M 56 4 L 14 54 L 46 54 L 38 96 L 86 42 L 54 42 Z",
+    view_box: [0, 0, 100, 100],
+  },
+  {
+    id: "play",
+    label: "Play",
+    d: "M 22 10 L 88 50 L 22 90 Z",
+    view_box: [0, 0, 100, 100],
+  },
+];
+
+const DEFAULT_SHAPE_MORPH: ShapeMorph = {
+  enabled: true,
+  targets: [],
+  progress: 0,
+  algorithm: "organic",
+  wave_direction: "none",
+  stagger: 0,
+  overshoot: 0,
+  phase_offset: 0,
+  reverse_winding: false,
+  subpath_policy: "centroid",
+};
+
+const SHAPE_KINDS = new Set(["rect", "ellipse", "polygon", "star", "line", "path"]);
+
+function collectShapeLayers(nodes: LayerSummary[], excludeId: string): LayerSummary[] {
+  const out: LayerSummary[] = [];
+  const walk = (list: LayerSummary[]) => {
+    for (const n of list) {
+      if (n.id !== excludeId && SHAPE_KINDS.has((n.kind || "").toLowerCase())) {
+        out.push(n);
+      }
+      if (n.children?.length) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
 export interface ShapePaneProps {
   activeTab: string;
   layer: LayerSummary;
   state: StudioState | null;
+  mode?: "forma" | "reel";
+  absStart?: number;
+  onSeek?: (t: number) => void;
+  onTogglePropKeyframe?: (nodeId: string, propPath: string, value: number) => void;
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
   onEnterVectorEdit?: (nodeId: string) => void;
   onSetSelectedVertexRadius?: (radius: number) => void;
   onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
 }
 
-export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorEdit, onSetSelectedVertexRadius, onSetSelectedVertexMirroring }: ShapePaneProps) {
+export function ShapePane({
+  activeTab,
+  layer,
+  state,
+  mode = "forma",
+  absStart = 0,
+  onSeek,
+  onTogglePropKeyframe,
+  onPatchNode,
+  onEnterVectorEdit,
+  onSetSelectedVertexRadius,
+  onSetSelectedVertexMirroring,
+}: ShapePaneProps) {
   const [perCorner, setPerCorner] = useState<boolean>(() => {
     const r = layer.corner_radii;
     if (r && r.length === 4) {
@@ -625,6 +733,329 @@ export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorE
             step={1}
             unit="%"
             onChange={(pct) => onPatchNode(layer.id, { path_trim_offset: pct / 100 })}
+          />
+        </PanelSection>
+      </div>
+    );
+  }
+
+  // ==================== TAB 4: ORGANIC SHAPE MORPH ====================
+  if (activeTab === "morph") {
+    const morph: ShapeMorph = {
+      ...DEFAULT_SHAPE_MORPH,
+      ...(layer.shape_morph ?? {}),
+      targets: layer.shape_morph?.targets ?? [],
+    };
+    const commitMorph = (next: ShapeMorph) => {
+      onPatchNode(layer.id, { shape_morph: next });
+    };
+    const updateMorph = (partial: Partial<ShapeMorph>) => {
+      commitMorph({ ...morph, ...partial });
+    };
+
+    const otherShapeLayers = collectShapeLayers(state?.layers ?? [], layer.id);
+    const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
+    const morphKfTimes = layer.prop_keyframes?.["content.morph_progress"] ?? [];
+    const hasKfAtPlayhead = morphKfTimes.some((t) => Math.abs(t - localT) <= 0.05);
+    let prevKfT: number | undefined;
+    let nextKfT: number | undefined;
+    for (const t of morphKfTimes) {
+      if (t < localT - 0.05) prevKfT = t;
+      else if (t > localT + 0.05 && nextKfT === undefined) nextKfT = t;
+    }
+    const showKf = mode === "reel" && Boolean(onTogglePropKeyframe);
+
+    const addPresetTarget = (presetId: string) => {
+      const preset = MORPH_PRESET_SHAPES.find((p) => p.id === presetId);
+      if (!preset) return;
+      const nextTarget: MorphTarget = {
+        id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label: preset.label,
+        d: preset.d,
+        view_box: preset.view_box,
+        source_node_id: null,
+      };
+      updateMorph({
+        enabled: true,
+        targets: [...morph.targets, nextTarget],
+      });
+    };
+
+    const addLayerTarget = (nodeId: string) => {
+      const refLayer = otherShapeLayers.find((l) => l.id === nodeId);
+      if (!refLayer) return;
+      const nextTarget: MorphTarget = {
+        id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label: refLayer.name || "Shape Layer",
+        d: refLayer.path_d ?? "M 0 0 L 100 0 L 100 100 L 0 100 Z",
+        view_box: refLayer.path_d ? null : [0, 0, 100, 100],
+        source_node_id: refLayer.id,
+      };
+      updateMorph({
+        enabled: true,
+        targets: [...morph.targets, nextTarget],
+      });
+    };
+
+    const removeTarget = (targetId: string) => {
+      updateMorph({
+        targets: morph.targets.filter((t) => t.id !== targetId),
+      });
+    };
+
+    const patchTarget = (targetId: string, patch: Partial<MorphTarget>) => {
+      updateMorph({
+        targets: morph.targets.map((t) => (t.id === targetId ? { ...t, ...patch } : t)),
+      });
+    };
+
+    return (
+      <div className="space-y-3">
+        <PanelGroup
+          title="Shape Morph"
+          headerRight={
+            <SectionResetButton
+              disabled={!layer.shape_morph || morph.targets.length === 0}
+              onClick={() => onPatchNode(layer.id, { shape_morph: null })}
+            />
+          }
+        >
+          <SwitchRow
+            label="Enable Morph"
+            checked={morph.enabled}
+            onCheckedChange={(enabled) => updateMorph({ enabled })}
+          />
+          <SliderWithBadge
+            label="Progress"
+            value={Math.round(morph.progress * 100)}
+            min={0}
+            max={100}
+            step={1}
+            unit="%"
+            onChange={(pct) => updateMorph({ progress: pct / 100 })}
+          />
+          {showKf && (
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <span className="text-[11px] text-[#8a8a93]">Morph Keyframe</span>
+              <div className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={prevKfT === undefined || !onSeek}
+                  onClick={() => prevKfT !== undefined && onSeek?.(Math.max(0, absStart + prevKfT))}
+                  className="h-[22px] px-1.5 text-[10.5px]"
+                  title="Previous Keyframe"
+                >
+                  ‹
+                </Button>
+                <Button
+                  size="sm"
+                  variant={hasKfAtPlayhead ? "primary" : "secondary"}
+                  onClick={() => onTogglePropKeyframe?.(layer.id, "content.morph_progress", morph.progress)}
+                  className="h-[22px] px-2 text-[10.5px]"
+                  title={hasKfAtPlayhead ? "Remove Morph Keyframe" : "Add Morph Keyframe"}
+                >
+                  {hasKfAtPlayhead ? "◆ Keyed" : "◇ Keyframe"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={nextKfT === undefined || !onSeek}
+                  onClick={() => nextKfT !== undefined && onSeek?.(Math.max(0, absStart + nextKfT))}
+                  className="h-[22px] px-1.5 text-[10.5px]"
+                  title="Next Keyframe"
+                >
+                  ›
+                </Button>
+              </div>
+            </div>
+          )}
+        </PanelGroup>
+
+        <PanelSection title={`Targets (${morph.targets.length})`} defaultOpen>
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <RonaSelect
+                value=""
+                placeholder="+ Preset"
+                options={MORPH_PRESET_SHAPES.map((p) => ({ value: p.id, label: p.label }))}
+                onChange={(id) => {
+                  if (id) addPresetTarget(id);
+                }}
+              />
+              <RonaSelect
+                value=""
+                placeholder={otherShapeLayers.length > 0 ? "+ Pick Layer" : "No Shapes"}
+                disabled={otherShapeLayers.length === 0}
+                options={otherShapeLayers.map((l) => ({
+                  value: l.id,
+                  label: l.name || l.kind,
+                }))}
+                onChange={(id) => {
+                  if (id) addLayerTarget(id);
+                }}
+              />
+            </div>
+
+            {morph.targets.length === 0 ? (
+              <div className="rounded-[6px] border border-dashed border-[#2c2c34] bg-[#141418] px-2.5 py-2.5 text-[11px] leading-relaxed text-[#8a8a93]">
+                Add one or more target shapes (preset, scene layer, or custom SVG path) to morph from this shape.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {morph.targets.map((tgt, idx) => (
+                  <div
+                    key={tgt.id}
+                    className="space-y-1.5 rounded-[6px] border border-[#23232a] bg-[#141418] p-2"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] bg-[#23232a] text-[10px] font-medium text-[#b4b4bd]">
+                          {idx + 1}
+                        </span>
+                        <span className="truncate text-[11.5px] font-medium text-[#e4e4ea]">
+                          {tgt.label || `Target ${idx + 1}`}
+                        </span>
+                        {tgt.source_node_id && (
+                          <span
+                            className="inline-flex items-center gap-0.5 rounded-[4px] bg-[#23232a] px-1 py-0.5 text-[9.5px] text-[#9c9ca6]"
+                            title="Live-linked to scene shape layer"
+                          >
+                            <HugeiconsIcon icon={LinkIcon} size={10} strokeWidth={1.9} />
+                            Live
+                          </span>
+                        )}
+                      </div>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        title="Remove Target"
+                        onClick={() => removeTarget(tgt.id)}
+                      >
+                        <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                      </IconButton>
+                    </div>
+                    {!tgt.source_node_id && (
+                      <Input
+                        value={tgt.d}
+                        onChange={(e) => patchTarget(tgt.id, { d: e.target.value })}
+                        placeholder="M 0 0 L 100 0 L 100 100 Z"
+                        className="h-[26px] font-mono text-[10px]"
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <Button
+              variant="secondary"
+              size="sm"
+              className="h-[28px] w-full justify-center gap-1.5"
+              onClick={() =>
+                updateMorph({
+                  enabled: true,
+                  targets: [
+                    ...morph.targets,
+                    {
+                      id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                      label: `Custom SVG ${morph.targets.length + 1}`,
+                      d: "M 50 4 L 96 50 L 50 96 L 4 50 Z",
+                      view_box: [0, 0, 100, 100],
+                      source_node_id: null,
+                    },
+                  ],
+                })
+              }
+            >
+              <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
+              <span>Add Custom SVG Target</span>
+            </Button>
+          </div>
+        </PanelSection>
+
+        <PanelSection title="Organic Engine" defaultOpen>
+          <div className="space-y-1">
+            <span className="text-[11px] text-[#8a8a93]">Interpolation</span>
+            <SegmentedControl
+              value={morph.algorithm}
+              options={[
+                { value: "organic", label: "Organic" },
+                { value: "linear", label: "Linear" },
+                { value: "elastic", label: "Elastic" },
+              ]}
+              onChange={(v) => updateMorph({ algorithm: v as MorphAlgorithm })}
+            />
+          </div>
+
+          <SelectRow
+            label="Liquid Wave"
+            value={morph.wave_direction}
+            options={[
+              { value: "none", label: "None" },
+              { value: "left_to_right", label: "Left → Right" },
+              { value: "right_to_left", label: "Right → Left" },
+              { value: "top_to_bottom", label: "Top → Bottom" },
+              { value: "radial_out", label: "Radial Out" },
+              { value: "clockwise", label: "Clockwise" },
+            ]}
+            onChange={(v) =>
+              updateMorph({
+                wave_direction: v as MorphWaveDirection,
+                stagger: v !== "none" && morph.stagger < 0.05 ? 0.35 : morph.stagger,
+              })
+            }
+          />
+
+          {morph.wave_direction !== "none" && (
+            <SliderWithBadge
+              label="Wave Stagger"
+              value={Math.round(morph.stagger * 100)}
+              min={0}
+              max={85}
+              step={1}
+              unit="%"
+              onChange={(pct) => updateMorph({ stagger: pct / 100 })}
+            />
+          )}
+
+          <SliderWithBadge
+            label="Overshoot"
+            value={Math.round(morph.overshoot * 100)}
+            min={0}
+            max={50}
+            step={1}
+            unit="%"
+            onChange={(pct) => updateMorph({ overshoot: pct / 100 })}
+          />
+
+          <SliderWithBadge
+            label="Phase Offset"
+            value={Math.round(morph.phase_offset * 100)}
+            min={0}
+            max={100}
+            step={1}
+            unit="%"
+            onChange={(pct) => updateMorph({ phase_offset: pct / 100 })}
+          />
+
+          <div className="space-y-1">
+            <span className="text-[11px] text-[#8a8a93]">Multi-Part Policy</span>
+            <SegmentedControl
+              value={morph.subpath_policy}
+              options={[
+                { value: "centroid", label: "Centroid" },
+                { value: "nearest_edge", label: "Edge" },
+                { value: "split", label: "Split" },
+              ]}
+              onChange={(v) => updateMorph({ subpath_policy: v as MorphSubpathPolicy })}
+            />
+          </div>
+
+          <SwitchRow
+            label="Reverse Winding"
+            checked={morph.reverse_winding}
+            onCheckedChange={(reverse_winding) => updateMorph({ reverse_winding })}
           />
         </PanelSection>
       </div>

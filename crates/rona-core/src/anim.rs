@@ -36,6 +36,7 @@ pub mod prop {
     pub const MEDIA_SPEED: &str = "content.speed";
     pub const PATH_TRIM_START: &str = "content.trim_start";
     pub const PATH_TRIM_END: &str = "content.trim_end";
+    pub const SHAPE_MORPH_PROGRESS: &str = "content.morph_progress";
     pub const TEXT_FONT_SIZE: &str = "content.font_size";
     pub const TEXT_LETTER_SPACING: &str = "content.letter_spacing";
     pub const TEXT_REVEAL: &str = "content.text_reveal";

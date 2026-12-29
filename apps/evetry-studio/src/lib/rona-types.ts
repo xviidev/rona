@@ -276,6 +276,39 @@ export interface WidthProfilePoint {
   right_width: number;
 }
 
+export type MorphAlgorithm = "organic" | "linear" | "elastic";
+
+export type MorphWaveDirection =
+  | "none"
+  | "left_to_right"
+  | "right_to_left"
+  | "top_to_bottom"
+  | "radial_out"
+  | "clockwise";
+
+export type MorphSubpathPolicy = "centroid" | "nearest_edge" | "split";
+
+export interface MorphTarget {
+  id: string;
+  label: string;
+  d: string;
+  view_box?: [number, number, number, number] | null;
+  source_node_id?: string | null;
+}
+
+export interface ShapeMorph {
+  enabled: boolean;
+  targets: MorphTarget[];
+  progress: number;
+  algorithm: MorphAlgorithm;
+  wave_direction: MorphWaveDirection;
+  stagger: number;
+  overshoot: number;
+  phase_offset: number;
+  reverse_winding: boolean;
+  subpath_policy: MorphSubpathPolicy;
+}
+
 export interface VectorNetwork {
   vertices: VectorVertex[];
   segments: VectorSegment[];
@@ -319,6 +352,7 @@ export interface LayerSummary {
   path_trim_offset?: number | null;
   path_fill_rule?: "non_zero" | "even_odd" | null;
   vector_network?: VectorNetwork | null;
+  shape_morph?: ShapeMorph | null;
   fill_kind?: "solid" | "linear" | "radial" | "conic";
   fill_hex?: string | null;
   fill_hex_2?: string | null;

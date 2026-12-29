@@ -76,6 +76,7 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
       { id: "geometry", label: "Geometry" },
       { id: "corners", label: "Corners" },
       { id: "path", label: "Path" },
+      { id: "morph", label: "Morph" },
     ],
   },
   {
@@ -374,6 +375,11 @@ export function getTabAvailability(
         return c.isText || c.isShape
           ? { enabled: true }
           : { enabled: false, reason: "Path is active for Text on Path or Shape layers." };
+      }
+      if (tabId === "morph") {
+        return c.isShape
+          ? { enabled: true }
+          : { enabled: false, reason: "Shape Morph is active for Shape layers." };
       }
       return { enabled: true };
 

@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod content;
 pub mod catalog;
+pub mod morph;
 pub mod ops;
 pub mod package;
 pub mod prelude;

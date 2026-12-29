@@ -631,7 +631,7 @@ fn create_motion_track(
     name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let source_id = Uuid::parse_str(&source_node_id).map_err(|e| e.to_string())?;
+    let source_id = uuid::Uuid::parse_str(&source_node_id).map_err(|e| e.to_string())?;
     let track_mode = if mode == "point_2d" || mode == "point2_d" {
         rona_core::TrackMode::Point2D
     } else {
@@ -649,7 +649,7 @@ fn rename_motion_track(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
     ctrl.core.rename_motion_track(tid, name)?;
@@ -663,7 +663,7 @@ fn update_motion_track_quad(
     reference_time: Option<f64>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
     ctrl.core.update_motion_track_quad(tid, quad, reference_time)?;
@@ -675,7 +675,7 @@ fn delete_motion_track(
     track_id: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
     ctrl.core.delete_motion_track(tid)?;
@@ -692,8 +692,8 @@ fn apply_motion_track(
     state: State<'_, AppState>,
     native: State<'_, NativeViewportState>,
 ) -> Result<Value, String> {
-    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
-    let target_id = Uuid::parse_str(&target_node_id).map_err(|e| e.to_string())?;
+    let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let target_id = uuid::Uuid::parse_str(&target_node_id).map_err(|e| e.to_string())?;
     let mode = if apply_mode == "corner_pin" {
         rona_core::TrackApplyMode::CornerPin
     } else {
@@ -713,7 +713,7 @@ async fn run_motion_track(
     direction: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let tid = Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
+    let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
     let (track, video_path, clip_start, clip_end, in_point, speed, fps, scene_w, scene_h) = {
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         let ctrl = editors.active();
@@ -730,13 +730,23 @@ async fn run_motion_track(
             .scene
             .find_node(tr.source_node_id)
             .ok_or_else(|| "Source layer not found".to_string())?;
-        let (path_str, in_pt, spd) = match &src.content {
-            rona_core::Content::Video(v) => (v.src.clone(), v.in_point, v.speed.max(0.05) as f64),
+        let (asset_id, path_str, in_pt, spd) = match &src.content {
+            rona_core::Content::Video {
+                asset_id,
+                src,
+                in_point,
+                speed,
+                ..
+            } => (
+                *asset_id,
+                src.fallback().clone(),
+                *in_point,
+                speed.max(0.05),
+            ),
             _ => return Err("Motion tracking requires a Video source layer".to_string()),
         };
-        let resolved = ctrl
-            .media_registry
-            .resolve_path(&path_str)
+        let resolved = asset_id
+            .and_then(|aid| ctrl.media.asset_paths.get(&aid).cloned())
             .unwrap_or_else(|| std::path::PathBuf::from(&path_str));
         let start = src.timing.start;
         let dur = src
@@ -791,10 +801,12 @@ async fn run_motion_track(
         if times.len() < 2 {
             return Err("Not enough frames to track in this direction".to_string());
         }
+        let backend = rona_media::active_backend()
+            .ok_or_else(|| "No active video decoder backend available".to_string())?;
         let mut frames: Vec<(f64, rona_core::LumaFrame)> = Vec::with_capacity(times.len());
         for t in times {
             let media_t = (in_point + (t - clip_start).max(0.0) * speed).max(0.0);
-            if let Ok(rgba) = rona_media::decode_frame_at(&video_path, media_t, analysis_w, analysis_h, 2) {
+            if let Ok(rgba) = backend.decode_frame_at(&video_path, media_t, analysis_w, analysis_h) {
                 frames.push((t, rona_core::LumaFrame::from_rgba8(analysis_w, analysis_h, &rgba)));
             }
         }
