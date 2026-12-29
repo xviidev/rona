@@ -68,7 +68,7 @@ export function RonaSelect<T extends string = string>({
         className="z-50 min-w-[var(--trigger-width)] rounded-[7px] border border-[#26262e] bg-[#16161b] p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] outline-none"
       >
         <ListBox className="max-h-60 overflow-y-auto outline-none">
-          {options.map((opt) => (
+          {(options ?? []).map((opt) => (
             <ListBoxItem
               key={opt.value}
               id={opt.value}

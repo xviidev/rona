@@ -12,7 +12,7 @@ import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { PanelEmptyState, PanelSection } from "@/components/ui/panel";
-import { RonaSelect, SelectRow } from "@/components/ui/select";
+import { SelectRow } from "@/components/ui/select";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
 
 export type MotionTrackMode = "planar_quad" | "point2_d" | "point_2d";
@@ -104,10 +104,6 @@ function collectTargetLayerOptions(
   return options;
 }
 
-function formatTrackModeLabel(mode: MotionTrackMode): string {
-  return mode === "planar_quad" ? "Planar Quad" : "2D Point";
-}
-
 function formatConfidencePct(confidence: number): string {
   const pct = confidence <= 1 ? confidence * 100 : confidence;
   return `${Math.round(Math.max(0, Math.min(100, pct)))}%`;
@@ -130,13 +126,11 @@ export function TrackPane({
   const layerKind = (layer.kind || "").toLowerCase();
   const canCreateSourceTrack = layerKind === "video" || layerKind === "image";
 
-  const [newTrackMode, setNewTrackMode] = useState<MotionTrackMode>("planar_quad");
   const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [targetNodeId, setTargetNodeId] = useState<string>("");
-  const [applyMode, setApplyMode] = useState<TrackApplyMode>("transform");
-  const [applyScale, setApplyScale] = useState<boolean>(true);
-  const [applyRotation, setApplyRotation] = useState<boolean>(true);
+  const [applyScale, setApplyScale] = useState<boolean>(false);
+  const [applyRotation, setApplyRotation] = useState<boolean>(false);
 
   const activeTrack = useMemo(
     () => tracks.find((t) => t.id === activeTrackId) ?? tracks[0] ?? null,
@@ -175,46 +169,30 @@ export function TrackPane({
 
   return (
     <div className="space-y-3">
-      <PanelSection title="Create Track">
+      <PanelSection title="1. Source Track">
         {canCreateSourceTrack ? (
-          <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-1.5">
-              <PillToggle
-                active={newTrackMode === "planar_quad"}
-                onClick={() => setNewTrackMode("planar_quad")}
-                disabled={isTracking}
-              >
-                Planar Quad (Mocha)
-              </PillToggle>
-              <PillToggle
-                active={newTrackMode === "point2_d" || newTrackMode === "point_2d"}
-                onClick={() => setNewTrackMode("point2_d")}
-                disabled={isTracking}
-              >
-                2D Point
-              </PillToggle>
-            </div>
-            <Button
-              variant="default"
-              size="sm"
-              disabled={isTracking || !onCreateTrack}
-              onClick={() => onCreateTrack?.(layer.id, newTrackMode)}
-              className="h-7 w-full justify-center text-[11px]"
-            >
-              <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
-              <span>New Track</span>
-            </Button>
-          </div>
+          <Button
+            variant="default"
+            size="sm"
+            disabled={isTracking || !onCreateTrack}
+            onClick={() => onCreateTrack?.(layer.id, "point_2d")}
+            className="h-7 w-full justify-center text-[11px]"
+          >
+            <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
+            <span>New Track on {layer.name || "Clip"}</span>
+          </Button>
         ) : (
-          <div className="rounded-[5px] border border-[#23232a] bg-[#141418] px-2.5 py-2 text-[11px] text-[#8a8a93]">
-            Select a Video or Image layer to create a new motion track.
+          <div className="rounded-[5px] border border-[#23232a] bg-[#141418] px-2.5 py-2 text-[11px] leading-relaxed text-[#8a8a93]">
+            {tracks.length > 0
+              ? "Select a track below and click Apply Track to attach motion to this layer."
+              : "Select a Video or Image layer first to create a motion track."}
           </div>
         )}
       </PanelSection>
 
       <PanelSection
         title="Active Tracks"
-        right={
+        headerRight={
           tracks.length > 0 ? (
             <span className="font-mono text-[10px] text-[#7e7e88]">{tracks.length}</span>
           ) : undefined
@@ -223,7 +201,7 @@ export function TrackPane({
         {tracks.length === 0 ? (
           <PanelEmptyState
             title="No tracks yet"
-            subtitle="Create a Planar Quad or 2D Point track on a video or image layer to start analyzing motion."
+            subtitle="Create a motion track on a video or image layer to follow an object."
           />
         ) : (
           <div className="space-y-1.5">
@@ -278,7 +256,7 @@ export function TrackPane({
                     )}
                     <div className="flex shrink-0 items-center gap-1">
                       <span className="rounded-[3px] border border-[#2a2a33] bg-[#111115] px-1 py-0.5 text-[9.5px] text-[#a1a1aa]">
-                        {formatTrackModeLabel(track.mode)}
+                        2D Track
                       </span>
                       {onDeleteTrack && (
                         <IconButton
@@ -312,8 +290,24 @@ export function TrackPane({
 
       {activeTrack && (
         <>
-          <PanelSection title="Analyze Motion">
+          <PanelSection title="2. Position & Track">
             <div className="space-y-2">
+              <div className="rounded-[5px] border border-[#23232a] bg-[#141418] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-[#a1a1aa]">
+                {activeTrack.sample_count > 0 ? (
+                  <span>
+                    Tracked <strong className="font-mono text-[#f4f4f5]">{activeTrack.sample_count}</strong> frames
+                    {" · "}
+                    <span className="font-mono text-[#d4d4d8]">
+                      {formatConfidencePct(activeTrack.avg_confidence)}
+                    </span>{" "}
+                    ready to apply.
+                  </span>
+                ) : (
+                  <span>
+                    Drag the box or corners on the video over the object, then click Track Forward/Backward.
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <Button
                   size="sm"
@@ -344,7 +338,7 @@ export function TrackPane({
                 className="h-6 w-full justify-center text-[11px]"
               >
                 <HugeiconsIcon icon={UndoIcon} size={11} strokeWidth={1.9} />
-                <span>Reset Quad</span>
+                <span>Reset Box</span>
               </Button>
               {isTracking && (
                 <div className="space-y-1 rounded-[5px] border border-[#2a2a33] bg-[#141418] px-2.5 py-2">
@@ -362,76 +356,50 @@ export function TrackPane({
             </div>
           </PanelSection>
 
-          <PanelSection title="Attach & Apply to Layer">
+          <PanelSection title="3. Attach to Layer">
             <div className="space-y-2">
-              <SelectRow label="Target">
-                <RonaSelect
-                  value={targetNodeId}
-                  options={
-                    targetOptions.length > 0
-                      ? targetOptions
-                      : [{ value: "", label: "No eligible layers" }]
-                  }
-                  disabled={isTracking || targetOptions.length === 0}
-                  placeholder="Select layer..."
-                  onChange={setTargetNodeId}
+              <SelectRow
+                label="Target"
+                value={targetNodeId}
+                options={
+                  targetOptions.length > 0
+                    ? targetOptions
+                    : [{ value: "", label: "No eligible layers" }]
+                }
+                disabled={isTracking || targetOptions.length === 0}
+                onChange={setTargetNodeId}
+              />
+
+              <div className="flex items-center gap-4 pt-0.5">
+                <RonaCheckbox
+                  label="Scale"
+                  checked={applyScale}
+                  onCheckedChange={setApplyScale}
+                  disabled={isTracking}
                 />
-              </SelectRow>
-
-              <div className="space-y-1">
-                <span className="block text-[10.5px] text-[#8a8a93]">Apply Mode</span>
-                <div className="grid grid-cols-1 gap-1">
-                  <PillToggle
-                    active={applyMode === "transform"}
-                    onClick={() => setApplyMode("transform")}
-                    disabled={isTracking}
-                    className="justify-start px-2 text-[11px]"
-                  >
-                    Transform (Pos / Scale / Rot)
-                  </PillToggle>
-                  <PillToggle
-                    active={applyMode === "corner_pin"}
-                    onClick={() => setApplyMode("corner_pin")}
-                    disabled={isTracking}
-                    className="justify-start px-2 text-[11px]"
-                  >
-                    Corner Pin (Planar Warp)
-                  </PillToggle>
-                </div>
+                <RonaCheckbox
+                  label="Rotation"
+                  checked={applyRotation}
+                  onCheckedChange={setApplyRotation}
+                  disabled={isTracking}
+                />
               </div>
-
-              {applyMode === "transform" && (
-                <div className="flex items-center gap-4 pt-0.5">
-                  <RonaCheckbox
-                    label="Scale"
-                    checked={applyScale}
-                    onCheckedChange={setApplyScale}
-                    disabled={isTracking}
-                  />
-                  <RonaCheckbox
-                    label="Rotation"
-                    checked={applyRotation}
-                    onCheckedChange={setApplyRotation}
-                    disabled={isTracking}
-                  />
-                </div>
-              )}
 
               <Button
                 variant="primary"
                 size="sm"
-                disabled={isTracking || !targetNodeId || !onApplyTrack}
+                disabled={isTracking || !targetNodeId || !onApplyTrack || activeTrack.sample_count === 0}
                 onClick={() =>
                   onApplyTrack?.(activeTrack.id, targetNodeId, {
-                    mode: applyMode,
-                    applyScale: applyMode === "transform" ? applyScale : false,
-                    applyRotation: applyMode === "transform" ? applyRotation : false,
+                    mode: "transform",
+                    applyScale,
+                    applyRotation,
                   })
                 }
                 className="h-7 w-full justify-center text-[11px]"
               >
                 <HugeiconsIcon icon={LinkIcon} size={12} strokeWidth={2} />
-                <span>Apply Track</span>
+                <span>{activeTrack.sample_count > 0 ? "Apply Track" : "Track Motion First"}</span>
               </Button>
             </div>
           </PanelSection>

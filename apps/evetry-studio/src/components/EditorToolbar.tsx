@@ -168,29 +168,35 @@ export function EditorToolbar({
       {/* Microsoft Fluent-style Split Tool Button (Active Tool | Divider | Chevron) */}
       <div
         ref={triggerRef}
-        className={`inline-flex h-7 items-center overflow-hidden rounded-md border transition-colors ${
-          penActive || directActive
-            ? "border-zinc-300/40 bg-zinc-100/12 text-zinc-100"
-            : "border-zinc-700/70 bg-zinc-900/70 text-zinc-200"
+        className={`group inline-flex h-7 shrink-0 items-center overflow-hidden rounded-[6px] border transition-colors duration-100 ${
+          penActive || directActive || dropdownOpen
+            ? "border-[#32323b] bg-[#25252c] text-[#f4f4f5]"
+            : "border-transparent bg-transparent text-[#a1a1aa] hover:border-[#23232a] hover:bg-[#1d1d22]/50"
         }`}
       >
         <Tooltip label={activeTool.label} shortcut={activeTool.shortcut}>
           <button
             type="button"
             onClick={() => activateTool(activeTool.id)}
-            className="inline-flex h-full cursor-pointer items-center justify-center px-2 transition-colors hover:bg-white/[0.08]"
+            className="inline-flex h-full w-7 cursor-pointer items-center justify-center transition-colors hover:bg-[#1d1d22] hover:text-[#f4f4f5]"
           >
             <HugeiconsIcon icon={activeTool.icon} size={14} strokeWidth={1.8} />
           </button>
         </Tooltip>
-        <div className="h-4 w-px bg-zinc-700/80" />
+        <div
+          className={`h-3.5 w-px shrink-0 transition-colors ${
+            penActive || directActive || dropdownOpen
+              ? "bg-[#3a3a45]"
+              : "bg-zinc-800 group-hover:bg-[#32323b]"
+          }`}
+        />
         <Tooltip label="Switch Tool">
           <button
             type="button"
             onClick={toggleDropdown}
             aria-label="Open tool menu"
             aria-expanded={dropdownOpen}
-            className="inline-flex h-full cursor-pointer items-center justify-center px-1 text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            className="inline-flex h-full w-[18px] cursor-pointer items-center justify-center text-[#7e7e88] transition-colors hover:bg-[#1d1d22] hover:text-[#f4f4f5]"
           >
             <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.9} />
           </button>

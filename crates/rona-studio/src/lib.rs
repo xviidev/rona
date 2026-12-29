@@ -620,15 +620,13 @@ impl StudioCore {
         let label = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| match mode {
-                rona_core::TrackMode::PlanarQuad => format!("Planar Track {next_num}"),
-                rona_core::TrackMode::Point2D => format!("Point Track {next_num}"),
-            });
+            .unwrap_or_else(|| format!("Motion Track {next_num}"));
+        let _ = mode;
         self.session.scene.tracks.push(rona_core::MotionTrack {
             id,
             name: label,
             source_node_id,
-            mode,
+            mode: rona_core::TrackMode::Point2D,
             reference_time: self.session.clock.time,
             reference_quad: rona_core::PlanarQuad::default_centered(),
             samples: Vec::new(),
@@ -661,6 +659,8 @@ impl StudioCore {
         reference_time: Option<f64>,
     ) -> Result<(), String> {
         self.record_undo();
+        let target_time = reference_time.unwrap_or(self.session.clock.time);
+        let frame_tol = (0.5 / self.session.scene.fps.max(1) as f64).max(0.015);
         let tr = self
             .session
             .scene
@@ -669,8 +669,51 @@ impl StudioCore {
             .find(|t| t.id == track_id)
             .ok_or_else(|| "Track not found".to_string())?;
         tr.reference_quad = quad;
-        tr.reference_time = reference_time.unwrap_or(self.session.clock.time);
-        tr.samples.clear();
+        tr.reference_time = target_time;
+
+        // If the track already has solved samples, preserve them and record this edit
+        // as a manual keyframe correction at `target_time` instead of wiping the track.
+        if !tr.samples.is_empty() {
+            let anchor_quad = tr.samples[0].quad;
+            let ref_w = anchor_quad.avg_width().max(1e-6);
+            let ref_h = anchor_quad.avg_height().max(1e-6);
+            let ref_angle = anchor_quad.top_angle_deg();
+            let mut rot = (quad.top_angle_deg() - ref_angle) % 360.0;
+            if rot > 180.0 {
+                rot -= 360.0;
+            } else if rot <= -180.0 {
+                rot += 360.0;
+            }
+            let corrected = rona_core::TrackSample {
+                time: target_time,
+                quad,
+                center: quad.center(),
+                scale: [quad.avg_width() / ref_w, quad.avg_height() / ref_h],
+                rotation_deg: rot,
+                confidence: 1.0,
+            };
+            if let Some(existing) = tr.samples.iter_mut().min_by(|a, b| {
+                (a.time - target_time)
+                    .abs()
+                    .partial_cmp(&(b.time - target_time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if (existing.time - target_time).abs() <= frame_tol {
+                    let preserved_time = existing.time;
+                    *existing = rona_core::TrackSample {
+                        time: preserved_time,
+                        ..corrected
+                    };
+                } else {
+                    tr.samples.push(corrected);
+                    tr.samples.sort_by(|a, b| {
+                        a.time
+                            .partial_cmp(&b.time)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -697,7 +740,34 @@ impl StudioCore {
             .iter_mut()
             .find(|t| t.id == track_id)
             .ok_or_else(|| "Track not found".to_string())?;
-        tr.samples = samples;
+        if samples.is_empty() {
+            tr.samples.clear();
+            return Ok(());
+        }
+        if tr.samples.is_empty() {
+            tr.samples = samples;
+        } else {
+            // Merge new tracked range [min_t..=max_t] while preserving already-tracked samples
+            // outside that range (e.g. after manually correcting a drifted frame and re-tracking forward).
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            for s in &samples {
+                if s.time < min_t {
+                    min_t = s.time;
+                }
+                if s.time > max_t {
+                    max_t = s.time;
+                }
+            }
+            let eps = 0.005;
+            tr.samples.retain(|s| s.time < min_t - eps || s.time > max_t + eps);
+            tr.samples.extend(samples);
+        }
+        tr.samples.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         Ok(())
     }
 
@@ -3465,8 +3535,11 @@ impl StudioCore {
         if let Some(morph_val) = obj.get("shape_morph") {
             if morph_val.is_null() {
                 node.morph = None;
+                node.anim.tracks.remove(anim_prop::SHAPE_MORPH_PROGRESS);
             } else if let Ok(m) = serde_json::from_value::<rona_core::ShapeMorph>(morph_val.clone()) {
+                let p = m.progress.clamp(0.0, 1.0);
                 node.morph = Some(m);
+                upsert_if_keyframed(node, anim_prop::SHAPE_MORPH_PROGRESS, clamped_t, node_dur, p);
             }
         }
         if let Some(mp) = obj.get("shape_morph_progress").and_then(Value::as_f64) {
@@ -3474,6 +3547,7 @@ impl StudioCore {
             if let Some(ref mut m) = node.morph {
                 m.progress = clamped;
             }
+            upsert_if_keyframed(node, anim_prop::SHAPE_MORPH_PROGRESS, clamped_t, node_dur, clamped);
         }
 
         if let Content::Effect(ref mut fx) = node.content {
@@ -5519,6 +5593,7 @@ fn read_node_prop_value(node: &Node, prop: &str) -> f32 {
         anim_prop::STYLE_OPACITY => node.style.opacity,
         anim_prop::STYLE_CORNER_RADIUS => node.style.corners.radius[0],
         anim_prop::STYLE_STROKE_WIDTH => node.style.strokes.first().map(|s| s.width).unwrap_or(0.0),
+        anim_prop::SHAPE_MORPH_PROGRESS => node.morph.as_ref().map(|m| m.progress).unwrap_or(0.0),
         _ => 0.0,
     }
 }

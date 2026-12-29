@@ -60,10 +60,16 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
   const [toastIsError, setToastIsError] = useState(false);
   const [draftQuad, setDraftQuad] = useState<MotionTrackQuad | null>(null);
   const draggingCornerRef = useRef<keyof MotionTrackQuad | null>(null);
+  const draggingBodyRef = useRef<{
+    startNx: number;
+    startNy: number;
+    origin: MotionTrackQuad;
+  } | null>(null);
 
   useEffect(() => {
     setDraftQuad(null);
     draggingCornerRef.current = null;
+    draggingBodyRef.current = null;
   }, [activeTrack?.id, activeTrack?.reference_quad]);
 
   useEffect(() => {
@@ -1142,26 +1148,137 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           { key: "br", pos: br, label: "BR" },
           { key: "bl", pos: bl, label: "BL" },
         ];
-        const updateCornerFromEvent = (key: keyof MotionTrackQuad, ev: React.PointerEvent) => {
+        const cx = (tl[0] + tr[0] + br[0] + bl[0]) * 0.25;
+        const cy = (tl[1] + tr[1] + br[1] + bl[1]) * 0.25;
+        const eventToNorm = (ev: React.PointerEvent): [number, number] | null => {
           const rect = containerRef.current?.getBoundingClientRect();
-          if (!rect || sw <= 0 || sh <= 0 || cam.zoom <= 0) return quad;
+          if (!rect || sw <= 0 || sh <= 0 || cam.zoom <= 0) return null;
           const sx = ev.clientX - rect.left;
           const sy = ev.clientY - rect.top;
-          const nx = Math.max(0, Math.min(1, (sx - cam.pan.x) / (sw * cam.zoom)));
-          const ny = Math.max(0, Math.min(1, (sy - cam.pan.y) / (sh * cam.zoom)));
-          return { ...quad, [key]: [nx, ny] as [number, number] };
+          return [
+            (sx - cam.pan.x) / (sw * cam.zoom),
+            (sy - cam.pan.y) / (sh * cam.zoom),
+          ];
         };
+        const updateCornerFromEvent = (key: keyof MotionTrackQuad, ev: React.PointerEvent): MotionTrackQuad => {
+          const pt = eventToNorm(ev);
+          if (!pt) return quad;
+          const nx = Math.max(0, Math.min(1, pt[0]));
+          const ny = Math.max(0, Math.min(1, pt[1]));
+          const minSpan = 0.03;
+          let left = Math.min(quad.tl[0], quad.bl[0]);
+          let right = Math.max(quad.tr[0], quad.br[0]);
+          let top = Math.min(quad.tl[1], quad.tr[1]);
+          let bottom = Math.max(quad.bl[1], quad.br[1]);
+          if (key === "tl") {
+            left = Math.min(nx, right - minSpan);
+            top = Math.min(ny, bottom - minSpan);
+          } else if (key === "tr") {
+            right = Math.max(nx, left + minSpan);
+            top = Math.min(ny, bottom - minSpan);
+          } else if (key === "br") {
+            right = Math.max(nx, left + minSpan);
+            bottom = Math.max(ny, top + minSpan);
+          } else if (key === "bl") {
+            left = Math.min(nx, right - minSpan);
+            bottom = Math.max(ny, top + minSpan);
+          }
+          return {
+            tl: [left, top],
+            tr: [right, top],
+            br: [right, bottom],
+            bl: [left, bottom],
+          };
+        };
+        const translateQuadFromEvent = (ev: React.PointerEvent): MotionTrackQuad => {
+          const drag = draggingBodyRef.current;
+          const pt = eventToNorm(ev);
+          if (!drag || !pt) return quad;
+          const orig = drag.origin;
+          const xs = [orig.tl[0], orig.tr[0], orig.br[0], orig.bl[0]];
+          const ys = [orig.tl[1], orig.tr[1], orig.br[1], orig.bl[1]];
+          const minDx = -Math.min(...xs);
+          const maxDx = 1 - Math.max(...xs);
+          const minDy = -Math.min(...ys);
+          const maxDy = 1 - Math.max(...ys);
+          const dx = Math.max(minDx, Math.min(maxDx, pt[0] - drag.startNx));
+          const dy = Math.max(minDy, Math.min(maxDy, pt[1] - drag.startNy));
+          return {
+            tl: [orig.tl[0] + dx, orig.tl[1] + dy],
+            tr: [orig.tr[0] + dx, orig.tr[1] + dy],
+            br: [orig.br[0] + dx, orig.br[1] + dy],
+            bl: [orig.bl[0] + dx, orig.bl[1] + dy],
+          };
+        };
+        const beginBodyDrag = (ev: React.PointerEvent) => {
+          const pt = eventToNorm(ev);
+          if (!pt) return;
+          ev.stopPropagation();
+          ev.currentTarget.setPointerCapture(ev.pointerId);
+          draggingBodyRef.current = { startNx: pt[0], startNy: pt[1], origin: quad };
+          setDraftQuad(quad);
+        };
+        const moveBodyDrag = (ev: React.PointerEvent) => {
+          if (!draggingBodyRef.current) return;
+          ev.stopPropagation();
+          setDraftQuad(translateQuadFromEvent(ev));
+        };
+        const endBodyDrag = (ev: React.PointerEvent) => {
+          if (!draggingBodyRef.current) return;
+          ev.stopPropagation();
+          const nextQuad = translateQuadFromEvent(ev);
+          draggingBodyRef.current = null;
+          setDraftQuad(null);
+          onUpdateTrackQuad?.(activeTrack.id, nextQuad);
+        };
+        const topY = Math.min(tl[1], tr[1], br[1], bl[1]);
+        const leftX = Math.min(tl[0], tr[0], br[0], bl[0]);
         return (
           <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
             <svg className="h-full w-full">
               <polygon
                 points={`${tl[0]},${tl[1]} ${tr[0]},${tr[1]} ${br[0]},${br[1]} ${bl[0]},${bl[1]}`}
-                fill="rgba(34, 211, 238, 0.12)"
-                stroke="#22d3ee"
-                strokeWidth={1.75}
+                fill="rgba(244, 244, 245, 0.08)"
+                stroke="#f4f4f5"
+                strokeWidth={1.5}
                 strokeDasharray="4 3"
+                className="pointer-events-auto cursor-move"
+                onPointerDown={beginBodyDrag}
+                onPointerMove={moveBodyDrag}
+                onPointerUp={endBodyDrag}
               />
+              <line x1={cx - 8} y1={cy} x2={cx + 8} y2={cy} stroke="#f4f4f5" strokeWidth={1.25} />
+              <line x1={cx} y1={cy - 8} x2={cx} y2={cy + 8} stroke="#f4f4f5" strokeWidth={1.25} />
             </svg>
+
+            {/* Compact status pill above track box */}
+            <div
+              style={{ left: Math.max(8, leftX), top: Math.max(8, topY - 26) }}
+              className="pointer-events-none absolute flex items-center gap-1.5 rounded-[5px] border border-[#2a2a33] bg-[#141418]/92 px-2 py-0.5 text-[10px] font-medium text-[#e4e4e7] shadow-lg backdrop-blur-sm"
+            >
+              <span>{activeTrack.name}</span>
+              <span className="text-[#7e7e88]">·</span>
+              <span className="font-mono text-[#a1a1aa]">
+                {activeTrack.sample_count > 0
+                  ? `${activeTrack.sample_count}f tracked`
+                  : "Drag box to target"}
+              </span>
+            </div>
+
+            {/* Center move handle */}
+            <div
+              role="button"
+              aria-label="Move track region"
+              style={{ left: cx, top: cy }}
+              onPointerDown={beginBodyDrag}
+              onPointerMove={moveBodyDrag}
+              onPointerUp={endBodyDrag}
+              className="pointer-events-auto absolute -ml-2.5 -mt-2.5 flex h-5 w-5 cursor-move items-center justify-center rounded-full border border-[#f4f4f5]/80 bg-[#141418]/80 shadow-md"
+              title="Drag to move tracking region"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#f4f4f5]" />
+            </div>
+
             {corners.map(({ key, pos, label }) => (
               <div
                 key={key}
@@ -1187,11 +1304,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
                   setDraftQuad(null);
                   onUpdateTrackQuad?.(activeTrack.id, nextQuad);
                 }}
-                className="pointer-events-auto absolute -ml-2 -mt-2 flex h-4 w-4 cursor-grab items-center justify-center rounded-full border-2 border-cyan-300 bg-zinc-950/90 shadow-md active:cursor-grabbing"
+                className="pointer-events-auto absolute -ml-1.5 -mt-1.5 flex h-3 w-3 cursor-grab items-center justify-center rounded-[3px] border border-[#09090b] bg-[#f4f4f5] shadow-md active:cursor-grabbing"
                 title={`Drag ${label} corner`}
-              >
-                <span className="h-1 w-1 rounded-full bg-cyan-300" />
-              </div>
+              />
             ))}
           </div>
         );

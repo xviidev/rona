@@ -714,7 +714,7 @@ async fn run_motion_track(
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let tid = uuid::Uuid::parse_str(&track_id).map_err(|e| e.to_string())?;
-    let (track, video_path, clip_start, clip_end, in_point, speed, fps, scene_w, scene_h) = {
+    let (track, video_path, video_fit, clip_start, clip_end, in_point, speed, fps, scene_w, scene_h) = {
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         let ctrl = editors.active();
         let tr = ctrl
@@ -730,16 +730,18 @@ async fn run_motion_track(
             .scene
             .find_node(tr.source_node_id)
             .ok_or_else(|| "Source layer not found".to_string())?;
-        let (asset_id, path_str, in_pt, spd) = match &src.content {
+        let (asset_id, path_str, fit, in_pt, spd) = match &src.content {
             rona_core::Content::Video {
                 asset_id,
                 src,
+                fit,
                 in_point,
                 speed,
                 ..
             } => (
                 *asset_id,
                 src.fallback().clone(),
+                *fit,
                 *in_point,
                 speed.max(0.05),
             ),
@@ -758,6 +760,7 @@ async fn run_motion_track(
         (
             tr,
             resolved,
+            fit,
             start,
             start + dur,
             in_pt,
@@ -769,10 +772,12 @@ async fn run_motion_track(
     };
 
     let backward = direction.eq_ignore_ascii_case("backward");
-    let analysis_w = scene_w.min(320).max(64);
-    let analysis_h = ((analysis_w as f64 * scene_h as f64 / scene_w.max(1) as f64).round() as u32)
+    let analysis_w = (scene_w.min(480).max(64) & !1).max(64);
+    let analysis_h = (((analysis_w as f64 * scene_h as f64 / scene_w.max(1) as f64).round() as u32)
         .max(64)
-        .min(320);
+        .min(480)
+        & !1)
+        .max(64);
 
     let samples = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<rona_core::TrackSample>, String> {
         let dt = 1.0 / fps;
@@ -804,10 +809,49 @@ async fn run_motion_track(
         let backend = rona_media::active_backend()
             .ok_or_else(|| "No active video decoder backend available".to_string())?;
         let mut frames: Vec<(f64, rona_core::LumaFrame)> = Vec::with_capacity(times.len());
-        for t in times {
-            let media_t = (in_point + (t - clip_start).max(0.0) * speed).max(0.0);
-            if let Ok(rgba) = backend.decode_frame_at(&video_path, media_t, analysis_w, analysis_h) {
-                frames.push((t, rona_core::LumaFrame::from_rgba8(analysis_w, analysis_h, &rgba)));
+
+        // Fast path: open ONE sequential decode stream instead of reopening/seeking per frame.
+        let decode_times: Vec<f64> = if backward {
+            times.iter().copied().rev().collect()
+        } else {
+            times.clone()
+        };
+        let start_media_t = (in_point + (decode_times[0] - clip_start).max(0.0) * speed).max(0.0);
+        let fps_u32 = (fps.round() as u32).max(1);
+        let req = rona_media::VideoDecodeRequest::new(
+            &video_path,
+            analysis_w,
+            analysis_h,
+            fps_u32,
+        )
+        .with_start_time(start_media_t)
+        .with_speed(speed)
+        .with_fit(video_fit);
+
+        if let Ok(mut stream) = backend.open_decode_stream(&req) {
+            for &t in &decode_times {
+                let Some(frame) = stream.next_frame() else {
+                    break;
+                };
+                let fw = frame.width;
+                let fh = frame.height;
+                if let Some(rgba) = frame.into_rgba8() {
+                    frames.push((t, rona_core::LumaFrame::from_rgba8(fw, fh, rgba.as_slice())));
+                }
+            }
+            if backward {
+                frames.reverse();
+            }
+        }
+
+        // Fallback if backend does not support streaming decode.
+        if frames.len() < 2 {
+            frames.clear();
+            for t in times {
+                let media_t = (in_point + (t - clip_start).max(0.0) * speed).max(0.0);
+                if let Ok(rgba) = backend.decode_frame_at(&video_path, media_t, analysis_w, analysis_h) {
+                    frames.push((t, rona_core::LumaFrame::from_rgba8(analysis_w, analysis_h, &rgba)));
+                }
             }
         }
         if frames.len() < 2 {

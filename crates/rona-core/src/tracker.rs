@@ -22,11 +22,12 @@ use crate::primitives::{Length, SizeSpec, Vec2};
 use crate::scene::Node;
 use crate::style::{Bindable, WarpMesh};
 
-const DEFAULT_PYRAMID_LEVELS: usize = 3;
-const DEFAULT_LK_WINDOW_RADIUS: i32 = 4;
-const DEFAULT_LK_ITERS: usize = 10;
+const DEFAULT_PYRAMID_LEVELS: usize = 4;
+const DEFAULT_LK_WINDOW_RADIUS: i32 = 5;
+const DEFAULT_LK_ITERS: usize = 14;
 const DEFAULT_FB_MAX_ERR_PX: f32 = 1.5;
-const DEFAULT_GRID_SAMPLES: usize = 7;
+const DEFAULT_GRID_SAMPLES: usize = 11;
+const MAX_FEATURE_POINTS: usize = 48;
 
 /// Planar 4-corner quad in normalized `[0..1] × [0..1]` image coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -126,15 +127,15 @@ impl PlanarQuad {
         true
     }
 
-    fn avg_width(&self) -> f32 {
+    pub fn avg_width(&self) -> f32 {
         0.5 * (dist2(self.tl, self.tr) + dist2(self.bl, self.br))
     }
 
-    fn avg_height(&self) -> f32 {
+    pub fn avg_height(&self) -> f32 {
         0.5 * (dist2(self.tl, self.bl) + dist2(self.tr, self.br))
     }
 
-    fn top_angle_deg(&self) -> f32 {
+    pub fn top_angle_deg(&self) -> f32 {
         let dx = self.tr[0] - self.tl[0];
         let dy = self.tr[1] - self.tl[1];
         dy.atan2(dx).to_degrees()
@@ -303,17 +304,6 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
 }
 
 #[inline]
-fn wrap_angle_deg(deg: f32) -> f32 {
-    let mut a = deg % 360.0;
-    if a > 180.0 {
-        a -= 360.0;
-    } else if a <= -180.0 {
-        a += 360.0;
-    }
-    a
-}
-
-#[inline]
 fn bilinear_quad(quad_px: [[f32; 2]; 4], u: f32, v: f32) -> [f32; 2] {
     let [tl, tr, br, bl] = quad_px;
     let top_x = tl[0] + (tr[0] - tl[0]) * u;
@@ -429,13 +419,18 @@ pub fn sample_feature_points(frame: &LumaFrame, quad: &PlanarQuad, grid_n: usize
     }
 
     if scored.len() >= 8 {
-        // Keep the strongest corners (up to all scored if modest count).
+        // Keep the strongest corners so flat/low-texture pixels do not pollute the solver.
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let keep = scored.len().min(n * n);
+        let keep = scored.len().min(MAX_FEATURE_POINTS);
         scored.truncate(keep);
         scored.into_iter().map(|(_, p)| p).collect()
     } else {
-        uniform
+        if uniform.len() > MAX_FEATURE_POINTS {
+            let step = (uniform.len() / MAX_FEATURE_POINTS).max(1);
+            uniform.into_iter().step_by(step).take(MAX_FEATURE_POINTS).collect()
+        } else {
+            uniform
+        }
     }
 }
 
@@ -488,6 +483,7 @@ pub fn track_point_lk(
         let mut gxx = 0.0f64;
         let mut gyy = 0.0f64;
         let mut gxy = 0.0f64;
+        let mut tpl_sum = 0.0f64;
 
         for dy in -r..=r {
             for dx in -r..=r {
@@ -496,6 +492,7 @@ pub fn track_point_lk(
                 let val = p_img.sample_bilinear(sx, sy);
                 let (gx, gy) = p_img.grad_bilinear(sx, sy);
                 tpl.push(val);
+                tpl_sum += val as f64;
                 gx_buf.push(gx);
                 gy_buf.push(gy);
                 let gxf = gx as f64;
@@ -505,6 +502,7 @@ pub fn track_point_lk(
                 gxy += gxf * gyf;
             }
         }
+        let tpl_mean = tpl_sum / (patch_len as f64);
 
         let det = gxx * gyy - gxy * gxy;
         if det < 1e-6 {
@@ -515,6 +513,7 @@ pub fn track_point_lk(
             continue;
         }
         let inv_det = 1.0 / det;
+        let mut next_buf = vec![0.0f32; patch_len];
 
         for _ in 0..iters {
             if nx < 1.0
@@ -525,17 +524,25 @@ pub fn track_point_lk(
                 return None;
             }
 
-            let mut bx = 0.0f64;
-            let mut by = 0.0f64;
+            let mut next_sum = 0.0f64;
             let mut idx = 0usize;
             for dy in -r..=r {
                 for dx in -r..=r {
                     let next_val = n_img.sample_bilinear(nx + dx as f32, ny + dy as f32);
-                    let diff = (tpl[idx] - next_val) as f64;
-                    bx += diff * gx_buf[idx] as f64;
-                    by += diff * gy_buf[idx] as f64;
+                    next_buf[idx] = next_val;
+                    next_sum += next_val as f64;
                     idx += 1;
                 }
+            }
+            let next_mean = next_sum / (patch_len as f64);
+
+            // Zero-mean brightness-normalized residual for illumination robustness.
+            let mut bx = 0.0f64;
+            let mut by = 0.0f64;
+            for i in 0..patch_len {
+                let diff = (tpl[i] as f64 - tpl_mean) - (next_buf[i] as f64 - next_mean);
+                bx += diff * gx_buf[i] as f64;
+                by += diff * gy_buf[i] as f64;
             }
 
             let step_x = (gyy * bx - gxy * by) * inv_det;
@@ -1070,48 +1077,346 @@ pub fn track_frame_pair(
     let h = prev.height as f32;
     let corners_px = prev_quad.to_pixels(w, h);
 
+    let median_translate = |pts_src: &[[f32; 2]], pts_dst: &[[f32; 2]]| -> [[f32; 2]; 4] {
+        let mut dxs: Vec<f32> = pts_src.iter().zip(pts_dst.iter()).map(|(s, d)| d[0] - s[0]).collect();
+        let mut dys: Vec<f32> = pts_src.iter().zip(pts_dst.iter()).map(|(s, d)| d[1] - s[1]).collect();
+        dxs.sort_by(|a, b| a.total_cmp(b));
+        dys.sort_by(|a, b| a.total_cmp(b));
+        let mdx = dxs[dxs.len() / 2];
+        let mdy = dys[dys.len() / 2];
+        [
+            [corners_px[0][0] + mdx, corners_px[0][1] + mdy],
+            [corners_px[1][0] + mdx, corners_px[1][1] + mdy],
+            [corners_px[2][0] + mdx, corners_px[2][1] + mdy],
+            [corners_px[3][0] + mdx, corners_px[3][1] + mdy],
+        ]
+    };
+
     match mode {
         TrackMode::PlanarQuad => {
-            if let Some((hom, inliers)) = estimate_homography_ransac(&src_ok, &dst_ok, 180, 2.0) {
-                let mut next_px = [[0.0f32; 2]; 4];
-                for i in 0..4 {
-                    match apply_homography(&hom, corners_px[i]) {
-                        Some(p) => next_px[i] = p,
-                        None => return (*prev_quad, 0.0),
+            if let Some((hom, inliers)) = estimate_homography_ransac(&src_ok, &dst_ok, 180, 1.5) {
+                if inliers.len() >= 6 {
+                    let mut next_px = [[0.0f32; 2]; 4];
+                    let mut ok = true;
+                    for i in 0..4 {
+                        match apply_homography(&hom, corners_px[i]) {
+                            Some(p) => next_px[i] = p,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && is_valid_quad_step(&corners_px, &next_px, w, h) {
+                        let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0);
+                        return (PlanarQuad::from_pixels(next_px, w, h), confidence);
                     }
                 }
-                let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0);
-                (PlanarQuad::from_pixels(next_px, w, h), confidence)
-            } else if let Some((sim, inliers)) = estimate_similarity_ransac(&src_ok, &dst_ok, 120, 2.0)
-            {
-                // Graceful fallback when scene motion is too degenerate for full homography.
+            }
+            if let Some((sim, inliers)) = estimate_similarity_ransac(&src_ok, &dst_ok, 140, 1.5) {
+                // Graceful fallback when homography is noisy/degenerate: rigid similarity cannot shear or collapse.
                 let next_px = [
                     apply_similarity(&sim, corners_px[0]),
                     apply_similarity(&sim, corners_px[1]),
                     apply_similarity(&sim, corners_px[2]),
                     apply_similarity(&sim, corners_px[3]),
                 ];
-                let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0) * 0.7;
-                (PlanarQuad::from_pixels(next_px, w, h), confidence)
-            } else {
-                (*prev_quad, 0.0)
+                if is_valid_quad_step(&corners_px, &next_px, w, h) {
+                    let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0) * 0.85;
+                    return (PlanarQuad::from_pixels(next_px, w, h), confidence);
+                }
             }
+            let next_px = median_translate(&src_ok, &dst_ok);
+            let confidence = (src_ok.len() as f32 / attempted).clamp(0.0, 1.0) * 0.5;
+            (PlanarQuad::from_pixels(next_px, w, h), confidence)
         }
         TrackMode::Point2D => {
-            if let Some((sim, inliers)) = estimate_similarity_ransac(&src_ok, &dst_ok, 150, 2.0) {
+            if let Some((sim, inliers)) = estimate_similarity_ransac(&src_ok, &dst_ok, 150, 1.5) {
                 let next_px = [
                     apply_similarity(&sim, corners_px[0]),
                     apply_similarity(&sim, corners_px[1]),
                     apply_similarity(&sim, corners_px[2]),
                     apply_similarity(&sim, corners_px[3]),
                 ];
-                let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0);
-                (PlanarQuad::from_pixels(next_px, w, h), confidence)
-            } else {
-                (*prev_quad, 0.0)
+                if is_valid_quad_step(&corners_px, &next_px, w, h) {
+                    let confidence = (inliers.len() as f32 / attempted).clamp(0.0, 1.0);
+                    return (PlanarQuad::from_pixels(next_px, w, h), confidence);
+                }
+            }
+            let next_px = median_translate(&src_ok, &dst_ok);
+            let confidence = (src_ok.len() as f32 / attempted).clamp(0.0, 1.0) * 0.6;
+            (PlanarQuad::from_pixels(next_px, w, h), confidence)
+        }
+    }
+}
+
+fn quad_area_px(q: &[[f32; 2]; 4]) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
+}
+
+fn is_convex_quad_px(q: &[[f32; 2]; 4]) -> bool {
+    let mut sign = 0.0f32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let c = q[(i + 2) % 4];
+        let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if cross.abs() < 1e-3 {
+            return false;
+        }
+        if sign == 0.0 {
+            sign = cross;
+        } else if (cross > 0.0) != (sign > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rejects physically implausible single-frame quad explosions, flips, or collapses.
+fn is_valid_quad_step(prev: &[[f32; 2]; 4], next: &[[f32; 2]; 4], w: f32, h: f32) -> bool {
+    if !is_convex_quad_px(next) {
+        return false;
+    }
+    let prev_area = quad_area_px(prev).max(1.0);
+    let next_area = quad_area_px(next);
+    let ratio = next_area / prev_area;
+    if !(0.75..=1.35).contains(&ratio) {
+        return false;
+    }
+    let max_step = (w * w + h * h).sqrt() * 0.25;
+    for i in 0..4 {
+        if !next[i][0].is_finite() || !next[i][1].is_finite() {
+            return false;
+        }
+        if dist2(prev[i], next[i]) > max_step {
+            return false;
+        }
+    }
+    true
+}
+
+
+const NCC_GRID: usize = 20;
+const NCC_COARSE_STRIDE: i32 = 3;
+
+struct NccTemplate {
+    /// Zero-mean, unit-norm template samples (`NCC_GRID * NCC_GRID`).
+    norm_vals: Vec<f32>,
+    /// Box width and height in pixels.
+    box_w: f32,
+    box_h: f32,
+    valid: bool,
+}
+
+fn extract_ncc_template(frame: &LumaFrame, quad: &PlanarQuad) -> NccTemplate {
+    let w = frame.width as f32;
+    let h = frame.height as f32;
+    let (min_n, max_n) = quad.bounding_box();
+    let x0 = min_n[0] * w;
+    let y0 = min_n[1] * h;
+    let box_w = ((max_n[0] - min_n[0]) * w).max(4.0);
+    let box_h = ((max_n[1] - min_n[1]) * h).max(4.0);
+
+    let count = NCC_GRID * NCC_GRID;
+    let mut vals = Vec::with_capacity(count);
+    let mut sum = 0.0f64;
+    let denom = (NCC_GRID - 1) as f32;
+    for j in 0..NCC_GRID {
+        let v = j as f32 / denom;
+        let py = y0 + v * box_h;
+        for i in 0..NCC_GRID {
+            let u = i as f32 / denom;
+            let px = x0 + u * box_w;
+            let val = frame.sample_bilinear(px, py);
+            vals.push(val);
+            sum += val as f64;
+        }
+    }
+    let mean = (sum / count as f64) as f32;
+    let mut sq_sum = 0.0f64;
+    for v in &mut vals {
+        *v -= mean;
+        sq_sum += (*v as f64) * (*v as f64);
+    }
+    let norm = sq_sum.sqrt();
+    if norm < 1e-4 {
+        return NccTemplate {
+            norm_vals: vec![0.0; count],
+            box_w,
+            box_h,
+            valid: false,
+        };
+    }
+    let inv_norm = (1.0 / norm) as f32;
+    for v in &mut vals {
+        *v *= inv_norm;
+    }
+    NccTemplate {
+        norm_vals: vals,
+        box_w,
+        box_h,
+        valid: true,
+    }
+}
+
+fn eval_ncc_at(
+    frame: &LumaFrame,
+    tpl: &NccTemplate,
+    x0: f32,
+    y0: f32,
+    grid_step: usize,
+) -> f32 {
+    let denom = (NCC_GRID - 1) as f32;
+    let mut sum_i = 0.0f64;
+    let mut sum_i2 = 0.0f64;
+    let mut sum_ti = 0.0f64;
+    let mut sum_t = 0.0f64;
+    let mut sum_t2 = 0.0f64;
+    let mut n = 0usize;
+
+    let mut j = 0usize;
+    while j < NCC_GRID {
+        let py = y0 + (j as f32 / denom) * tpl.box_h;
+        let row = j * NCC_GRID;
+        let mut i = 0usize;
+        while i < NCC_GRID {
+            let px = x0 + (i as f32 / denom) * tpl.box_w;
+            let iv = frame.sample_bilinear(px, py) as f64;
+            let tv = tpl.norm_vals[row + i] as f64;
+            sum_i += iv;
+            sum_i2 += iv * iv;
+            sum_ti += tv * iv;
+            sum_t += tv;
+            sum_t2 += tv * tv;
+            n += 1;
+            i += grid_step;
+        }
+        j += grid_step;
+    }
+    if n < 4 {
+        return -1.0;
+    }
+    let nf = n as f64;
+    let num = sum_ti - (sum_t * sum_i) / nf;
+    let var_i = (sum_i2 - (sum_i * sum_i) / nf).max(0.0);
+    let var_t = (sum_t2 - (sum_t * sum_t) / nf).max(0.0);
+    let den = (var_i * var_t).sqrt();
+    if den < 1e-6 {
+        return -1.0;
+    }
+    (num / den).clamp(-1.0, 1.0) as f32
+}
+
+/// CapCut / After Effects-style 2D template tracker using coarse-to-fine Zero-Mean NCC
+/// with sub-pixel parabolic refinement. Pure rigid translation: never twists or collapses.
+fn track_box_ncc(
+    next: &LumaFrame,
+    prev_quad: &PlanarQuad,
+    tpl: &NccTemplate,
+) -> (PlanarQuad, f32) {
+    if !tpl.valid || next.width < 8 || next.height < 8 {
+        return (*prev_quad, 0.0);
+    }
+    let w = next.width as f32;
+    let h = next.height as f32;
+    let (min_n, _) = prev_quad.bounding_box();
+    let base_x0 = min_n[0] * w;
+    let base_y0 = min_n[1] * h;
+
+    let search_r = ((w.min(h) * 0.14).round() as i32).clamp(16, 44);
+    let min_dx = (-base_x0).ceil() as i32;
+    let max_dx = (w - tpl.box_w - base_x0).floor() as i32;
+    let min_dy = (-base_y0).ceil() as i32;
+    let max_dy = (h - tpl.box_h - base_y0).floor() as i32;
+
+    let lo_x = (-search_r).max(min_dx);
+    let hi_x = search_r.min(max_dx);
+    let lo_y = (-search_r).max(min_dy);
+    let hi_y = search_r.min(max_dy);
+    if lo_x > hi_x || lo_y > hi_y {
+        return (*prev_quad, 0.0);
+    }
+
+    // Pass 1: coarse search (stride 3px, 10x10 sub-grid).
+    let mut best_cx = 0i32;
+    let mut best_cy = 0i32;
+    let mut best_coarse = -2.0f32;
+    let mut dy = lo_y;
+    while dy <= hi_y {
+        let mut dx = lo_x;
+        while dx <= hi_x {
+            let score = eval_ncc_at(next, tpl, base_x0 + dx as f32, base_y0 + dy as f32, 2);
+            if score > best_coarse {
+                best_coarse = score;
+                best_cx = dx;
+                best_cy = dy;
+            }
+            dx += NCC_COARSE_STRIDE;
+        }
+        dy += NCC_COARSE_STRIDE;
+    }
+
+    // Pass 2: fine 1px search around coarse peak using full 20x20 template.
+    let f_lo_x = (best_cx - NCC_COARSE_STRIDE).max(lo_x);
+    let f_hi_x = (best_cx + NCC_COARSE_STRIDE).min(hi_x);
+    let f_lo_y = (best_cy - NCC_COARSE_STRIDE).max(lo_y);
+    let f_hi_y = (best_cy + NCC_COARSE_STRIDE).min(hi_y);
+
+    let mut best_fx = best_cx;
+    let mut best_fy = best_cy;
+    let mut best_score = -2.0f32;
+    for y in f_lo_y..=f_hi_y {
+        for x in f_lo_x..=f_hi_x {
+            let score = eval_ncc_at(next, tpl, base_x0 + x as f32, base_y0 + y as f32, 1);
+            if score > best_score {
+                best_score = score;
+                best_fx = x;
+                best_fy = y;
             }
         }
     }
+
+    // Hold position if correlation is too low (occlusion / severe motion blur).
+    if best_score < 0.30 {
+        return (*prev_quad, best_score.max(0.0));
+    }
+
+    // Sub-pixel parabolic refinement in X and Y.
+    let s_xm = eval_ncc_at(next, tpl, base_x0 + (best_fx - 1) as f32, base_y0 + best_fy as f32, 1);
+    let s_xp = eval_ncc_at(next, tpl, base_x0 + (best_fx + 1) as f32, base_y0 + best_fy as f32, 1);
+    let s_ym = eval_ncc_at(next, tpl, base_x0 + best_fx as f32, base_y0 + (best_fy - 1) as f32, 1);
+    let s_yp = eval_ncc_at(next, tpl, base_x0 + best_fx as f32, base_y0 + (best_fy + 1) as f32, 1);
+
+    let denom_x = 2.0 * (s_xm - 2.0 * best_score + s_xp);
+    let sub_x = if denom_x.abs() > 1e-5 {
+        ((s_xm - s_xp) / denom_x).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let denom_y = 2.0 * (s_ym - 2.0 * best_score + s_yp);
+    let sub_y = if denom_y.abs() > 1e-5 {
+        ((s_ym - s_yp) / denom_y).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+
+    let dnx = (best_fx as f32 + sub_x) / w;
+    let dny = (best_fy as f32 + sub_y) / h;
+    let next_quad = PlanarQuad {
+        tl: [prev_quad.tl[0] + dnx, prev_quad.tl[1] + dny],
+        tr: [prev_quad.tr[0] + dnx, prev_quad.tr[1] + dny],
+        br: [prev_quad.br[0] + dnx, prev_quad.br[1] + dny],
+        bl: [prev_quad.bl[0] + dnx, prev_quad.bl[1] + dny],
+    };
+    let confidence = ((best_score - 0.25) / 0.75).clamp(0.0, 1.0);
+    (next_quad, confidence)
 }
 
 /// Tracks a sequence of `(time, LumaFrame)` frames starting from `reference_quad`.
@@ -1127,10 +1432,6 @@ pub fn track_sequence(
         return Vec::new();
     }
 
-    let ref_w = reference_quad.avg_width().max(1e-6);
-    let ref_h = reference_quad.avg_height().max(1e-6);
-    let ref_angle = reference_quad.top_angle_deg();
-
     let mut samples = Vec::with_capacity(frames.len());
     let mut cur_quad = reference_quad;
 
@@ -1143,20 +1444,53 @@ pub fn track_sequence(
         confidence: 1.0,
     });
 
-    for idx in 1..frames.len() {
-        let (next_quad, conf) = track_frame_pair(&frames[idx - 1].1, &frames[idx].1, &cur_quad, mode);
-        cur_quad = next_quad;
-        samples.push(TrackSample {
-            time: frames[idx].0,
-            quad: cur_quad,
-            center: cur_quad.center(),
-            scale: [cur_quad.avg_width() / ref_w, cur_quad.avg_height() / ref_h],
-            rotation_deg: wrap_angle_deg(cur_quad.top_angle_deg() - ref_angle),
-            confidence: conf,
-        });
+    {
+        // CapCut / AE-style 2D template tracking: anchor on reference template to prevent drift,
+        // with gentle adaptive blend so gradual appearance/lighting changes stay locked.
+        let ref_tpl = extract_ncc_template(&frames[0].1, &reference_quad);
+        let mut active_tpl = NccTemplate {
+            norm_vals: ref_tpl.norm_vals.clone(),
+            box_w: ref_tpl.box_w,
+            box_h: ref_tpl.box_h,
+            valid: ref_tpl.valid,
+        };
+        for idx in 1..frames.len() {
+            let (next_quad, conf) = if active_tpl.valid {
+                track_box_ncc(&frames[idx].1, &cur_quad, &active_tpl)
+            } else {
+                track_frame_pair(&frames[idx - 1].1, &frames[idx].1, &cur_quad, mode)
+            };
+            cur_quad = next_quad;
+            // Gently blend current frame into active template when lock is strong, anchored to ref_tpl.
+            if active_tpl.valid && conf >= 0.72 {
+                let cur_tpl = extract_ncc_template(&frames[idx].1, &cur_quad);
+                if cur_tpl.valid && cur_tpl.norm_vals.len() == ref_tpl.norm_vals.len() {
+                    let mut sq = 0.0f64;
+                    for i in 0..active_tpl.norm_vals.len() {
+                        let blended = 0.75 * ref_tpl.norm_vals[i] + 0.25 * cur_tpl.norm_vals[i];
+                        active_tpl.norm_vals[i] = blended;
+                        sq += (blended as f64) * (blended as f64);
+                    }
+                    let norm = sq.sqrt();
+                    if norm > 1e-4 {
+                        let inv = (1.0 / norm) as f32;
+                        for v in &mut active_tpl.norm_vals {
+                            *v *= inv;
+                        }
+                    }
+                }
+            }
+            samples.push(TrackSample {
+                time: frames[idx].0,
+                quad: cur_quad,
+                center: cur_quad.center(),
+                scale: [1.0, 1.0],
+                rotation_deg: 0.0,
+                confidence: conf,
+            });
+        }
+        return samples;
     }
-
-    samples
 }
 
 fn find_reference_sample(samples: &[TrackSample], reference_time: f64) -> &TrackSample {

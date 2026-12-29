@@ -775,8 +775,10 @@ export function ShapePane({
         view_box: preset.view_box,
         source_node_id: null,
       };
+      const initialProgress = morph.targets.length === 0 && morph.progress < 0.01 ? 0.5 : morph.progress;
       updateMorph({
         enabled: true,
+        progress: initialProgress,
         targets: [...morph.targets, nextTarget],
       });
     };
@@ -791,8 +793,10 @@ export function ShapePane({
         view_box: refLayer.path_d ? null : [0, 0, 100, 100],
         source_node_id: refLayer.id,
       };
+      const initialProgress = morph.targets.length === 0 && morph.progress < 0.01 ? 0.5 : morph.progress;
       updateMorph({
         enabled: true,
+        progress: initialProgress,
         targets: [...morph.targets, nextTarget],
       });
     };
