@@ -153,6 +153,11 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("children", "property", "SceneNode[]", "Daftar anak langsung dari root scene.", None),
         sym("assets", "property", "AssetInfo[]", "Daftar aset media proyek.", None),
         sym("inputs", "property", "SceneInputs", "Akses & deklarasi input template.", None),
+        sym("tracks", "property", "Track2DInfo[]", "Daftar track 2D Motion Tracking di scene.", None),
+        sym("pages", "property", "PageInfo[]", "Daftar halaman multi-halaman (carousel/slide) di scene.", None),
+        sym("activePageIndex", "property", "number", "Indeks halaman aktif pada dokumen multi-halaman.", None),
+        sym("fonts", "property", "FontInfo[]", "Daftar font tertanam/kustom pada proyek.", None),
+        sym("sampleTrack", "method", "(idOrName: string, t?: number) => { x, y, scale, rotation, confidence } | null", "Sampel posisi & transformasi Motion Tracker 2D pada waktu t.", Some(r#"sampleTrack("Eye", t)"#)),
         sym("querySelector", "method", "(selector: string) => SceneNode | null", "Cari node pertama dengan selector DOM (#Nama, .role, tag, A > B).", Some("querySelector(\"#\")")),
         sym("querySelectorAll", "method", "(selector: string) => SceneNode[]", "Cari semua node yang cocok dengan selector DOM.", Some("querySelectorAll(\".\")")),
         sym("getById", "method", "(idOrName: string) => SceneNode | null", "Cari node berdasarkan UUID atau nama.", None),
@@ -185,7 +190,12 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("textStyle", "property", "TextStyleProxy", "Sub-properti tipografi, background teks, dan rich text spans.", None),
         sym("media", "property", "MediaProxy", "Sub-properti media { src, fit, inPoint, speed, reversed, loop }.", None),
         sym("path", "property", "PathProxy", "Sub-properti vektor path { d, trimStart, trimEnd, trimOffset }.", None),
-        sym("anim", "property", "AnimProxy", "Sub-properti keyframe { tracks, setKeyframe, clearTrack, clearAll }.", None),
+        sym("anim", "property", "AnimProxy", "Sub-properti keyframe { tracks, loop, setKeyframe, eval, clearTrack, clearAll }.", None),
+        sym("morph", "property", "MorphProxy", "Sub-properti Shape Morphing { enabled, progress, algorithm, waveDirection, stagger, overshoot, targets, addTarget, clearTargets, evaluateAt }.", None),
+        sym("shape", "property", "ShapeProxy", "Sub-properti geometri vektor { kind, sides, innerRadius, cornerRounding, from, to, fillRule }.", None),
+        sym("layout", "property", "LayoutProxy", "Sub-properti Auto-Layout Flex/Grid { enabled, mode, direction, gap, padding, align, justify, columns, wrap, clear }.", None),
+        sym("transition", "property", "TransitionProxy", "Sub-properti transisi { id, easing, params }.", None),
+        sym("script", "property", "string | null", "Kode Rona Script yang tertanam pada node ini (meta-scripting).", None),
         sym("dataset", "property", "Record<string, any>", "Metadata kustom (node.extras).", None),
         sym("parent", "property", "SceneNode | null", "Node induk langsung.", None),
         sym("children", "property", "SceneNode[]", "Daftar anak langsung.", None),
@@ -210,6 +220,7 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("getEffects", "method", "() => SceneNode[]", "Ambil daftar node efek yang terpasang pada layer ini.", None),
         sym("setEffectParam", "method", "(effectIdOrKey: string, keyOrVal: any, val?: any) => boolean", "Ubah parameter efek pada layer ini.", None),
         sym("removeEffect", "method", "(effectIdOrName: string) => boolean", "Hapus efek tertentu dari layer ini.", None),
+        sym("setShader", "method", "(wgslCode: string | null) => boolean", "Pasang/hapus shader WGSL kustom langsung pada node Effect atau Transition.", None),
     ];
 
     let inputs_members = vec![
@@ -235,7 +246,22 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("inCubic", "method", "(t: number) => number", "Ease-in kubik.", None),
         sym("outCubic", "method", "(t: number) => number", "Ease-out kubik halus.", None),
         sym("inOutCubic", "method", "(t: number) => number", "Ease-in-out kubik.", None),
+        sym("inQuart", "method", "(t: number) => number", "Ease-in kuartik (pangkat 4).", None),
+        sym("outQuart", "method", "(t: number) => number", "Ease-out kuartik.", None),
+        sym("inOutQuart", "method", "(t: number) => number", "Ease-in-out kuartik.", None),
+        sym("inQuint", "method", "(t: number) => number", "Ease-in kuintik (pangkat 5).", None),
+        sym("outQuint", "method", "(t: number) => number", "Ease-out kuintik.", None),
+        sym("inOutQuint", "method", "(t: number) => number", "Ease-in-out kuintik.", None),
+        sym("inExpo", "method", "(t: number) => number", "Ease-in eksponensial tajam.", None),
+        sym("outExpo", "method", "(t: number) => number", "Ease-out eksponensial tajam.", None),
+        sym("inOutExpo", "method", "(t: number) => number", "Ease-in-out eksponensial.", None),
+        sym("inBack", "method", "(t: number) => number", "Ease-in dengan tarikan mundur.", None),
         sym("outBack", "method", "(t: number) => number", "Ease-out dengan overshoot membal.", None),
+        sym("inOutBack", "method", "(t: number) => number", "Ease-in-out dengan overshoot.", None),
+        sym("outElastic", "method", "(t: number) => number", "Ease-out pegas elastis.", None),
+        sym("outBounce", "method", "(t: number) => number", "Ease-out pantulan bola.", None),
+        sym("spring", "method", "(t, stiffness?, damping?, mass?) => number", "Fisika pegas teredam.", None),
+        sym("cubicBezier", "method", "(t, x1, y1, x2, y2) => number", "Kurva Cubic-Bezier kustom.", Some("cubicBezier(${1:t}, 0.16, 1, 0.3, 1)")),
     ];
 
     let mut sub_members = HashMap::new();
@@ -247,6 +273,8 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("width", "property", "number", "Lebar (px).", None),
             sym("height", "property", "number", "Tinggi (px).", None),
             sym("z", "property", "number", "Z-index.", None),
+            sym("position", "property", "string", "Mode posisi (absolute | flow).", None),
+            sym("flex", "property", "{ grow, shrink, alignSelf }", "Properti anak Auto-Layout Flex.", None),
         ],
     );
     sub_members.insert(
@@ -257,6 +285,8 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("rotation", "property", "number", "Rotasi (derajat).", None),
             sym("skewX", "property", "number", "Skew horizontal (derajat).", None),
             sym("skewY", "property", "number", "Skew vertikal (derajat).", None),
+            sym("anchorX", "property", "number", "Titik poros horizontal normalisasi (0..1).", None),
+            sym("anchorY", "property", "number", "Titik poros vertikal normalisasi (0..1).", None),
         ],
     );
     sub_members.insert(
@@ -276,6 +306,21 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("setShadow", "method", "(opts | null) => void", "Atur atau hapus drop/inset shadow.", Some(r##"setShadow({ color: "#00000080", x: 0, y: 8, blur: 20 })"##)),
             sym("addShadow", "method", "(opts) => void", "Tambahkan shadow baru.", None),
             sym("clearShadows", "method", "() => void", "Hapus semua shadow.", None),
+            sym("strokeAlign", "property", "string", "Posisi garis tepi (center, inside, outside).", None),
+            sym("strokeCap", "property", "string", "Ujung garis tepi (butt, round, square).", None),
+            sym("strokeJoin", "property", "string", "Sambungan sudut garis tepi (miter, round, bevel).", None),
+            sym("strokeDash", "property", "number[]", "Pola garis putus-putus (px).", None),
+            sym("strokeDashOffset", "property", "number", "Offset pola dash (px).", None),
+            sym("strokes", "property", "StrokeSpec[]", "Daftar multi-stroke lengkap.", None),
+            sym("fills", "property", "Paint[]", "Daftar multi-fill lengkap.", None),
+            sym("crop", "property", "{ left, top, right, bottom } | null", "Potongan crop normalisasi 0..1.", None),
+            sym("masks", "property", "MaskSpec[]", "Daftar layer masking pada node.", None),
+            sym("warp", "property", "WarpMesh | null", "Grid/preset warp mesh 2D.", None),
+            sym("warpIntensity", "property", "number", "Intensitas warp (0..1).", None),
+            sym("setConicGradient", "method", "(stops, center?, angle?) => void", "Atur conic/sweep gradient fill.", None),
+            sym("addMask", "method", "(maskNodeOrId, opts?) => number", "Tambahkan mask dari node lain.", None),
+            sym("clearMasks", "method", "() => void", "Hapus semua mask pada node.", None),
+            sym("setWarp", "method", "(presetOrMesh | null, bend?, hd?, vd?, intensity?) => void", "Atur preset warp (arc, wave, bulge, flag, dll.) atau grid kustom.", None),
         ],
     );
     sub_members.insert(
@@ -310,6 +355,8 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("transform", "property", "string", "Transformasi huruf (none, uppercase, lowercase, title_case, capitalize).", None),
             sym("spans", "property", "TextSpan[]", "Daftar rich text / subtitle spans lengkap.", None),
             sym("setBackground", "method", "(opts | null) => void", "Atur/hapus kotak latar teks.", Some(r##"setBackground({ color: "#000000CC", paddingX: 16, paddingY: 8, radius: 12, mode: "per_line" })"##)),
+            sym("path", "property", "TextPathSpec | null", "Konfigurasi Text on Path aktif.", None),
+            sym("setPath", "method", "(dOrOpts | null) => void", "Pasang/hapus kurva SVG untuk Text on Path.", Some(r#"setPath({ d: "M 0 100 Q 200 0 400 100", startOffset: 0.1 })"#)),
         ],
     );
     sub_members.insert(
@@ -330,6 +377,8 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("trimStart", "property", "number", "Awal trim path (0..1).", None),
             sym("trimEnd", "property", "number", "Akhir trim path (0..1).", None),
             sym("trimOffset", "property", "number", "Offset trim path.", None),
+            sym("vectorNetwork", "property", "VectorNetwork | null", "Graf vektor non-destruktif (vertices, segments, regions).", None),
+            sym("widthProfile", "property", "WidthProfilePoint[]", "Titik ketebalan stroke variabel sepanjang kurva.", None),
         ],
     );
     sub_members.insert(
@@ -339,6 +388,61 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("setKeyframe", "method", "(track, time, value, easing?) => void", "Tambah/ubah keyframe pada jalur properti.", Some(r#"setKeyframe("style.opacity", 0.0, 0.0, "ease_out")"#)),
             sym("clearTrack", "method", "(track: string) => void", "Hapus semua keyframe pada satu track.", None),
             sym("clearAll", "method", "() => void", "Hapus seluruh track animasi node.", None),
+            sym("loop", "property", "{ mode, duration?, count?, fitToDuration }", "Pengaturan loop animasi (clamp, repeat, ping_pong).", None),
+            sym("eval", "method", "(track: string, t?: number) => any", "Evaluasi nilai track keyframe secara langsung pada waktu t.", None),
+        ],
+    );
+    sub_members.insert(
+        "morph".to_string(),
+        vec![
+            sym("enabled", "property", "boolean", "Aktifkan/nonaktifkan Shape Morphing.", None),
+            sym("progress", "property", "number", "Progres morph (0..N untuk multi-target).", None),
+            sym("algorithm", "property", "string", "Algoritma interpolasi (organic, linear, elastic).", None),
+            sym("waveDirection", "property", "string", "Arah gelombang (none, left_to_right, right_to_left, top_to_bottom, radial_out, clockwise).", None),
+            sym("stagger", "property", "number", "Stagger propagasi gelombang (0..1).", None),
+            sym("overshoot", "property", "number", "Kekuatan pantulan elastic morph.", None),
+            sym("phaseOffset", "property", "number", "Pergeseran indeks titik awal kontur (-1..1).", None),
+            sym("reverseWinding", "property", "boolean", "Balik arah winding kontur target.", None),
+            sym("subpathPolicy", "property", "string", "Kebijakan multi-subpath (collapse_center, split_largest, match_order).", None),
+            sym("targets", "property", "MorphTarget[]", "Daftar target bentuk morph.", None),
+            sym("addTarget", "method", "(dOrTarget, opts?) => number", "Tambahkan target morph dari path SVG, rect, ellipse, atau polygon.", Some(r#"addTarget("M 0 0 L 100 100 Z", { label: "Target" })"#)),
+            sym("clearTargets", "method", "() => void", "Hapus semua target morph.", None),
+            sym("evaluateAt", "method", "(t: number) => string | null", "Evaluasi hasil morph menjadi string SVG path d pada progres t.", None),
+        ],
+    );
+    sub_members.insert(
+        "shape".to_string(),
+        vec![
+            sym("kind", "property", "string", "Jenis bentuk (rect, ellipse, polygon, line, path).", None),
+            sym("sides", "property", "number", "Jumlah sisi poligon/bintang.", None),
+            sym("innerRadius", "property", "number | null", "Rasio radius dalam bintang (0.05..0.95) atau null untuk poligon.", None),
+            sym("cornerRounding", "property", "number", "Pembulatan sudut poligon/bintang (0..1).", None),
+            sym("from", "property", "[x, y]", "Titik awal garis (khusus Line).", None),
+            sym("to", "property", "[x, y]", "Titik akhir garis (khusus Line).", None),
+            sym("fillRule", "property", "string", "Aturan isi path (nonzero | evenodd).", None),
+        ],
+    );
+    sub_members.insert(
+        "layout".to_string(),
+        vec![
+            sym("enabled", "property", "boolean", "Aktifkan/nonaktifkan Auto-Layout pada container.", None),
+            sym("mode", "property", "string", "Mode tata letak (flex | grid).", None),
+            sym("direction", "property", "string", "Arah susunan (row | column).", None),
+            sym("gap", "property", "number", "Jarak antar item (px).", None),
+            sym("padding", "property", "{ top, right, bottom, left }", "Padding dalam container (px).", None),
+            sym("align", "property", "string", "Align items (start, center, end, stretch).", None),
+            sym("justify", "property", "string", "Justify content (start, center, end, space_between, space_around, space_evenly).", None),
+            sym("columns", "property", "number", "Jumlah kolom (khusus mode grid).", None),
+            sym("wrap", "property", "boolean", "Bungkus item ke baris baru (flex wrap).", None),
+            sym("clear", "method", "() => void", "Nonaktifkan dan hapus Auto-Layout.", None),
+        ],
+    );
+    sub_members.insert(
+        "transition".to_string(),
+        vec![
+            sym("id", "property", "string", "ID transisi (mis. base:crossfade, base:wipe).", None),
+            sym("easing", "property", "string", "Kurva easing transisi (termasuk cubic_bezier(...)).", None),
+            sym("params", "property", "Record<string, any>", "Peta parameter transisi.", None),
         ],
     );
 
@@ -378,8 +482,8 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         ease_members,
         sub_members,
         node_types: vec![
-            "group", "text", "rect", "ellipse", "polygon", "star", "image", "video", "audio",
-            "effect",
+            "group", "text", "rect", "ellipse", "polygon", "star", "path", "line", "image",
+            "video", "audio", "effect", "transition", "composition",
         ]
         .into_iter()
         .map(ToString::to_string)

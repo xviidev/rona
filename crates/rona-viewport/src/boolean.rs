@@ -1430,7 +1430,7 @@ mod tests {
         };
 
         let mut scene = Scene::new("Test", 1080, 1080, 30);
-        let mut rect = Node::new("WarpedRect", Content::Shape(ShapeGeometry::Rect));
+        let mut rect = Node::new("WarpedRect", Content::shape(ShapeGeometry::Rect));
         rect.frame = Frame::rect(100.0, 100.0, 200.0, 120.0);
         let mut style = Style::default();
         let mut mesh = WarpMesh::identity(3, 3);
@@ -1462,10 +1462,10 @@ mod tests {
 
         // 1. Two normal rects (zero corner radius -> build_rounded_rect_path emits zero-length CurveTo)
         let mut scene = Scene::new("Test", 1080, 1080, 30);
-        let mut r1 = Node::new("R1", Content::Shape(ShapeGeometry::Rect));
+        let mut r1 = Node::new("R1", Content::shape(ShapeGeometry::Rect));
         r1.frame = Frame::rect(100.0, 100.0, 200.0, 200.0);
         let id1 = r1.id;
-        let mut r2 = Node::new("R2", Content::Shape(ShapeGeometry::Rect));
+        let mut r2 = Node::new("R2", Content::shape(ShapeGeometry::Rect));
         r2.frame = Frame::rect(200.0, 150.0, 200.0, 200.0);
         let id2 = r2.id;
         scene.root.children.push(r1);
@@ -1485,7 +1485,7 @@ mod tests {
 
         // 2. Warped rect + normal ellipse across Unite and Subtract
         let mut scene2 = Scene::new("WarpTest", 1080, 1080, 30);
-        let mut wr = Node::new("WarpedRect", Content::Shape(ShapeGeometry::Rect));
+        let mut wr = Node::new("WarpedRect", Content::shape(ShapeGeometry::Rect));
         wr.frame = Frame::rect(100.0, 100.0, 200.0, 160.0);
         let mut mesh = WarpMesh::identity(3, 3);
         mesh.points[1].y -= 0.35;
@@ -1496,7 +1496,7 @@ mod tests {
         };
         wr.style = st;
         let wid = wr.id;
-        let mut el = Node::new("Ellipse", Content::Shape(ShapeGeometry::Ellipse));
+        let mut el = Node::new("Ellipse", Content::shape(ShapeGeometry::Ellipse));
         el.frame = Frame::rect(180.0, 120.0, 140.0, 140.0);
         let eid = el.id;
         scene2.root.children.push(wr);
@@ -1516,10 +1516,10 @@ mod tests {
 
         // 3. Normal Ellipse without explicit ClosePath must close to 4 verts & divide rect into 3 pieces
         let mut scene3 = Scene::new("EllipseCloseTest", 1080, 1080, 30);
-        let mut nr = Node::new("Rect", Content::Shape(ShapeGeometry::Rect));
+        let mut nr = Node::new("Rect", Content::shape(ShapeGeometry::Rect));
         nr.frame = Frame::rect(100.0, 100.0, 200.0, 150.0);
         let nrid = nr.id;
-        let mut ne = Node::new("Ellipse", Content::Shape(ShapeGeometry::Ellipse));
+        let mut ne = Node::new("Ellipse", Content::shape(ShapeGeometry::Ellipse));
         ne.frame = Frame::rect(200.0, 120.0, 180.0, 180.0);
         let neid = ne.id;
         scene3.root.children.push(nr);

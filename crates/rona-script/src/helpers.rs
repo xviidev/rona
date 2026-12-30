@@ -1020,12 +1020,138 @@ pub(crate) fn register_helpers(ctx: &mut Context) -> JsResult<()> {
                 let v = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
                 Ok(JsValue::from(v))
             }, ctx)?;
+            attach(ease_obj, "inQuart", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(t.powi(4)))
+            }, ctx)?;
+            attach(ease_obj, "outQuart", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(1.0 - (1.0 - t).powi(4)))
+            }, ctx)?;
+            attach(ease_obj, "inOutQuart", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t < 0.5 { 8.0 * t.powi(4) } else { 1.0 - (-2.0 * t + 2.0).powi(4) / 2.0 };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "inQuint", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(t.powi(5)))
+            }, ctx)?;
+            attach(ease_obj, "outQuint", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(1.0 - (1.0 - t).powi(5)))
+            }, ctx)?;
+            attach(ease_obj, "inOutQuint", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t < 0.5 { 16.0 * t.powi(5) } else { 1.0 - (-2.0 * t + 2.0).powi(5) / 2.0 };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "inExpo", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t <= 0.0 { 0.0 } else { 2.0_f64.powf(10.0 * t - 10.0) };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "outExpo", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t >= 1.0 { 1.0 } else { 1.0 - 2.0_f64.powf(-10.0 * t) };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "inOutExpo", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else if t < 0.5 {
+                    2.0_f64.powf(20.0 * t - 10.0) / 2.0
+                } else {
+                    (2.0 - 2.0_f64.powf(-20.0 * t + 10.0)) / 2.0
+                };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "inBack", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let c1 = 1.70158_f64;
+                let c3 = c1 + 1.0;
+                Ok(JsValue::from(c3 * t * t * t - c1 * t * t))
+            }, ctx)?;
             attach(ease_obj, "outBack", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 let c1 = 1.70158_f64;
                 let c3 = c1 + 1.0;
                 Ok(JsValue::from(1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)))
             }, ctx)?;
+            attach(ease_obj, "inOutBack", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let c1 = 1.70158_f64;
+                let c2 = c1 * 1.525;
+                let v = if t < 0.5 {
+                    ((2.0 * t).powi(2) * ((c2 + 1.0) * 2.0 * t - c2)) / 2.0
+                } else {
+                    ((2.0 * t - 2.0).powi(2) * ((c2 + 1.0) * (t * 2.0 - 2.0) + c2) + 2.0) / 2.0
+                };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "outElastic", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    let c4 = (2.0 * std::f64::consts::PI) / 3.0;
+                    2.0_f64.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
+                };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "outBounce", |_, a, c| {
+                let mut t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let n1 = 7.5625;
+                let d1 = 2.75;
+                let v = if t < 1.0 / d1 {
+                    n1 * t * t
+                } else if t < 2.0 / d1 {
+                    t -= 1.5 / d1;
+                    n1 * t * t + 0.75
+                } else if t < 2.5 / d1 {
+                    t -= 2.25 / d1;
+                    n1 * t * t + 0.9375
+                } else {
+                    t -= 2.625 / d1;
+                    n1 * t * t + 0.984375
+                };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(ease_obj, "spring", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0) as f32;
+                let stiffness = if a.len() > 1 { num_arg(a, 1, c)? as f32 } else { 180.0 };
+                let damping = if a.len() > 2 { num_arg(a, 2, c)? as f32 } else { 18.0 };
+                let mass = if a.len() > 3 { num_arg(a, 3, c)? as f32 } else { 1.0 };
+                let v = rona_core::anim::apply_easing(
+                    t,
+                    &rona_core::EasingKind::Spring { stiffness, damping, mass },
+                );
+                Ok(JsValue::from(f64::from(v)))
+            }, ctx)?;
+            let cb_func = boa_engine::object::FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_fn_ptr(|_, a, c| {
+                    let t = num_arg(a, 0, c)?.clamp(0.0, 1.0) as f32;
+                    let x1 = num_arg(a, 1, c)? as f32;
+                    let y1 = num_arg(a, 2, c)? as f32;
+                    let x2 = num_arg(a, 3, c)? as f32;
+                    let y2 = num_arg(a, 4, c)? as f32;
+                    let v = rona_core::anim::apply_easing(
+                        t,
+                        &rona_core::EasingKind::CubicBezier([x1, y1, x2, y2]),
+                    );
+                    Ok(JsValue::from(f64::from(v)))
+                }),
+            )
+            .name(js_string!("cubicBezier"))
+            .length(5)
+            .build();
+            ease_obj.set(js_string!("cubicBezier"), cb_func, false, ctx)?;
         }
     }
 

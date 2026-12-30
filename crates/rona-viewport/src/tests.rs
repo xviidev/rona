@@ -23,7 +23,7 @@ fn make_two_box_scene() -> (Scene, uuid::Uuid, uuid::Uuid) {
 }
 
 fn make_box_node(name: &str, x: f32, y: f32, w: f32, h: f32) -> Node {
-    let mut n = Node::new(name, Content::Shape(ShapeGeometry::Rect));
+    let mut n = Node::new(name, Content::shape(ShapeGeometry::Rect));
     n.frame = Frame::sized(w, h);
     n.frame.x = Length::Px(x);
     n.frame.y = Length::Px(y);
@@ -775,7 +775,7 @@ fn text_corner_resize_is_monotonic_and_never_flickers() {
 #[test]
 fn rotation_with_offcenter_anchor_snaps_to_special_degrees_and_guides_through_pivot() {
     let mut scene = Scene::new("OffcenterRotate", 1000, 1000, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
     // Anchor di sudut kiri-atas (0, 0), rotasi awal 12° (bukan 0°)
     rect.transform.anchor = Vec2::new(0.0, 0.0);
@@ -844,7 +844,7 @@ fn rotation_with_offcenter_anchor_snaps_to_special_degrees_and_guides_through_pi
 #[test]
 fn pivot_drag_requires_modifier_key_by_default() {
     let mut scene = Scene::new("PivotGuard", 1000, 1000, 30);
-    let rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+    let rect = Node::new("Box", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(200.0, 200.0, 200.0, 100.0));
     let rect_id = rect.id;
     scene.root = scene.root.with_child(rect);
@@ -895,7 +895,7 @@ fn pivot_drag_requires_modifier_key_by_default() {
 #[test]
 fn rotated_node_resize_pins_opposite_corner_with_offcenter_anchor() {
     let mut scene = Scene::new("RotatedResizePin", 1000, 1000, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
     rect.transform.rotation = 45.0;
     rect.transform.anchor = Vec2::new(0.2, 0.8);
@@ -934,7 +934,7 @@ fn rotated_node_resize_pins_opposite_corner_with_offcenter_anchor() {
 #[test]
 fn pivot_drag_on_rotated_node_keeps_visual_position_fixed() {
     let mut scene = Scene::new("RotatedPivotDrag", 1000, 1000, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
     rect.transform.rotation = 90.0;
     let rect_id = rect.id;
@@ -1095,11 +1095,11 @@ fn shrink_past_minimum_clamps_cleanly_without_popping_back_to_original_size() {
 #[test]
 fn effect_and_locked_nodes_are_click_through_in_viewport() {
     let mut scene = Scene::new("EffectClickThrough", 1920, 1080, 30);
-    let shape = Node::new("Kotak", Content::Shape(ShapeGeometry::Rect))
+    let shape = Node::new("Kotak", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(200.0, 200.0, 300.0, 200.0));
     let shape_id = shape.id;
 
-    let mut locked_top = Node::new("Terkunci", Content::Shape(ShapeGeometry::Rect))
+    let mut locked_top = Node::new("Terkunci", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(150.0, 150.0, 400.0, 300.0));
     locked_top.locked = true;
 
@@ -1174,12 +1174,12 @@ fn text_corner_resize_diagonal_projection_tracks_mouse_tightly() {
 #[test]
 fn rotated_cursor_small_box_edge_hiding_and_move_deadzone() {
     let mut scene = Scene::new("CursorAndDeadzone", 1000, 1000, 30);
-    let mut big = Node::new("Rot90", Content::Shape(ShapeGeometry::Rect))
+    let mut big = Node::new("Rot90", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(200.0, 200.0, 160.0, 100.0));
     big.transform.rotation = 90.0;
     let big_id = big.id;
 
-    let tiny = Node::new("Tiny", Content::Shape(ShapeGeometry::Rect))
+    let tiny = Node::new("Tiny", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(500.0, 500.0, 20.0, 20.0));
     let tiny_id = tiny.id;
     scene.root = scene.root.with_child(big).with_child(tiny);
@@ -1230,7 +1230,7 @@ fn figma_pointer_locked_flip_on_rotated_offcenter_rect_and_point_type() {
     // 1. Kotak terotasi 35° dengan anchor off-center (0.2, 0.8):
     //    Tarik sudut SE melewati sudut NW → flip X & Y, NW tetap diam, sudut SE menempel 1:1 ke pointer!
     let mut scene = Scene::new("PointerLockedFlip", 1280, 720, 30);
-    let mut r = Node::new("RotRect", Content::Shape(ShapeGeometry::Rect))
+    let mut r = Node::new("RotRect", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(400.0, 260.0, 200.0, 120.0));
     r.transform.rotation = 35.0;
     r.transform.anchor = Vec2::new(0.2, 0.8);
@@ -1327,7 +1327,7 @@ fn figma_pointer_locked_flip_on_rotated_offcenter_rect_and_point_type() {
 #[test]
 fn play_mode_hides_all_overlay_controls_and_blocks_canvas_selection_until_paused() {
     let mut scene = Scene::new("PlayModeTest", 1280, 720, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect));
     rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
     let rid = rect.id;
     scene.root.children.push(rect);
@@ -1374,7 +1374,7 @@ fn play_mode_hides_all_overlay_controls_and_blocks_canvas_selection_until_paused
 #[test]
 fn vector_edit_mode_end_to_end() {
     let mut scene = Scene::new("VectorEditTest", 1280, 720, 30);
-    let mut rect = Node::new("Card", Content::Shape(ShapeGeometry::Rect));
+    let mut rect = Node::new("Card", Content::shape(ShapeGeometry::Rect));
     rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
     let rid = rect.id;
     scene.root.children.push(rect);
@@ -1491,7 +1491,7 @@ fn vector_edit_mode_end_to_end() {
 #[test]
 fn vector_edit_lasso_constrain_and_mirroring() {
     let mut scene = Scene::new("LassoTest", 1280, 720, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect));
     rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
     let rid = rect.id;
     scene.root.children.push(rect);
@@ -1606,7 +1606,7 @@ fn vector_edit_paint_shape_builder_and_variable_width() {
     let d_str = net.to_svg_path();
     let mut path_node = Node::new(
         "DualBox",
-        Content::Shape(ShapeGeometry::Path {
+        Content::Shape { geometry: ShapeGeometry::Path {
             d: rona_core::Bindable::static_val(d_str),
             view_box: Some([0.0, 0.0, 200.0, 100.0]),
             trim_start: 0.0,
@@ -1614,7 +1614,7 @@ fn vector_edit_paint_shape_builder_and_variable_width() {
             trim_offset: 0.0,
             fill_rule: rona_core::FillRule::NonZero,
             network: Some(net),
-        }),
+        }, morph: None },
     );
     path_node.frame = Frame::rect(100.0, 100.0, 200.0, 100.0);
     let nid = path_node.id;
@@ -1692,7 +1692,7 @@ fn vector_edit_paint_shape_builder_and_variable_width() {
 #[test]
 fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_alt_pull() {
     let mut scene = Scene::new("HandleMoveTest", 1280, 720, 30);
-    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    let mut rect = Node::new("Box", Content::shape(ShapeGeometry::Rect));
     rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
     let rid = rect.id;
     scene.root.children.push(rect);
@@ -1766,7 +1766,7 @@ fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_
 #[test]
 fn vector_edit_recomputes_tight_frame_bounds_and_pen_creates_standalone_path_node() {
     let mut scene = Scene::new("BoundsAndPenTest", 1280, 720, 30);
-    let mut rect = Node::new("Card", Content::Shape(ShapeGeometry::Rect));
+    let mut rect = Node::new("Card", Content::shape(ShapeGeometry::Rect));
     rect.frame = Frame::rect(200.0, 200.0, 200.0, 100.0);
     let rid = rect.id;
     scene.root.children.push(rect);
@@ -1864,7 +1864,7 @@ fn crop_warp_and_mask_recalculate_outlines_and_gizmo_bounds() {
 
     // 3. Masked Rect: 200x200 at (100, 400) masked by 80x80 Ellipse at (160, 460)
     let mut mask_node = make_box_node("MaskCircle", 160.0, 460.0, 80.0, 80.0);
-    mask_node.content = Content::Shape(ShapeGeometry::Ellipse);
+    mask_node.content = Content::shape(ShapeGeometry::Ellipse);
     let mask_id = mask_node.id;
 
     let mut masked = make_box_node("Masked", 100.0, 400.0, 200.0, 200.0);
@@ -2049,7 +2049,7 @@ fn warped_rounded_path_outline_matches_fillet_corners_not_sharp_polygon() {
     let pts = &mo.paths[0].points;
     assert!(pts.len() > 24, "outline should have dense curved fillet points, got {}", pts.len());
     // Also verify all 4 vertices preserved corner_radius == 32.0
-    if let rona_core::Content::Shape(rona_core::ShapeGeometry::Path { network: Some(ref net), .. }) =
+    if let rona_core::Content::Shape { geometry: rona_core::ShapeGeometry::Path { network: Some(ref net), .. }, .. } =
         sess.scene.root.children[0].content
     {
         assert_eq!(net.vertices.len(), 4);

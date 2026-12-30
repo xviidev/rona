@@ -9,6 +9,7 @@ import {
   Image01Icon,
   Layers01Icon,
   LockIcon,
+  MagnetIcon,
   MusicNote01Icon,
   SparklesIcon,
   SquareIcon,
@@ -44,7 +45,8 @@ export {
   isReelTrackRole,
 };
 
-function layerKindIcon(kind: string) {
+function layerKindIcon(kind: string, role?: string | null) {
+  if (role === "page") return Layers01Icon;
   const k = kind.toLowerCase();
   if (k === "group") return Folder01Icon;
   if (k === "text") return TextIcon;
@@ -53,6 +55,7 @@ function layerKindIcon(kind: string) {
   if (k === "image") return Image01Icon;
   if (k === "ellipse") return CircleIcon;
   if (k === "effect") return SparklesIcon;
+  if (k === "track_point") return MagnetIcon;
   return SquareIcon;
 }
 
@@ -204,7 +207,7 @@ function DockedSlotCard({
           <span className="w-3 shrink-0" />
         )}
         <HugeiconsIcon
-          icon={layerKindIcon(layer.kind)}
+          icon={layerKindIcon(layer.kind, layer.role)}
           size={12}
           strokeWidth={1.65}
           className="shrink-0 text-zinc-200"
@@ -853,7 +856,7 @@ export function LayersPanel({
         dragState.target.targetId === layer.id
           ? dragState.target
           : null;
-      const kindIcon = layerKindIcon(layer.kind);
+      const kindIcon = layerKindIcon(layer.kind, layer.role);
       const hasChildren = Boolean(layer.children && layer.children.length > 0);
       const isCollapsed = collapsedIds.has(layer.id);
 
@@ -1173,7 +1176,7 @@ export function LayersPanel({
                 <span className="w-3 shrink-0" />
               )}
               <HugeiconsIcon
-                icon={layerKindIcon(dl.kind)}
+                icon={layerKindIcon(dl.kind, dl.role)}
                 size={12}
                 strokeWidth={1.65}
                 className={

@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 //! `rona-studio` — Satu codebase bersama untuk logika editor **Evetry Studio**
 //! (Desktop Tauri v2 & Web Browser WASM).
@@ -13,7 +13,7 @@ use rona_base::{default_catalog, PackageCatalog, EffectDomain};
 use rona_core::anim::{prop as anim_prop, EasingKind, TrackKeyframe};
 use rona_core::{
     Bindable, BlendMode, Color, Content, CornerSpec, Frame, InputDef, InputKind, Length,
-    MaskCombineMode, MaskKind, MaskSpec, MediaFit, Node, PageSpec, Paint, ParamValue, Scene,
+    MaskCombineMode, MaskKind, MaskSpec, MediaFit, Node, Paint, ParamValue, Scene, PAGE_ROLE,
     ShaderSource, ShapeGeometry, SizeSpec, StrokeSpec, TextAlign, TransitionSpec, TextDoc,
     TextSpan, TextTransform, VerticalAlign,
 };
@@ -179,7 +179,12 @@ impl StudioCore {
     /// Ekspor scene penuh (termasuk semua keyframe, rich text_spans, efek, mask, warp) ke JSON portabel.
     pub fn export_scene_json(&self) -> Result<String, String> {
         let mut scene = self.session.scene.clone();
-        scene.sync_active_page(Some(self.bg_hex.clone()));
+        if scene.has_pages() && !self.bg_hex.trim().is_empty() {
+            scene
+                .active_page_node_mut()
+                .extras
+                .insert("bg_hex".to_string(), Value::String(self.bg_hex.clone()));
+        }
         let mut payload = json!({
             "version": 1,
             "bg_hex": self.bg_hex,
@@ -284,9 +289,11 @@ impl StudioCore {
         if let Some(bg) = self
             .session
             .scene
-            .pages
-            .get(self.session.scene.active_page_index)
-            .and_then(|p| p.bg_hex.clone())
+            .active_page_node()
+            .extras
+            .get("bg_hex")
+            .and_then(Value::as_str)
+            .map(str::to_string)
             .filter(|s| !s.trim().is_empty())
         {
             self.bg_hex = bg.clone();
@@ -300,8 +307,7 @@ impl StudioCore {
             .pop()
             .ok_or_else(|| "Tidak ada riwayat untuk di-undo".to_string())?;
         let current_sel = self.session.gizmo.selected.clone();
-        let mut current_scene = std::mem::replace(&mut self.session.scene, prev_scene);
-        current_scene.sync_active_page(Some(self.bg_hex.clone()));
+        let current_scene = std::mem::replace(&mut self.session.scene, prev_scene);
         self.redo_stack.push((current_scene, current_sel));
         self.sync_bg_from_active_page();
         self.sync_timeline_duration();
@@ -317,8 +323,7 @@ impl StudioCore {
             .pop()
             .ok_or_else(|| "Tidak ada riwayat untuk di-redo".to_string())?;
         let current_sel = self.session.gizmo.selected.clone();
-        let mut current_scene = std::mem::replace(&mut self.session.scene, next_scene);
-        current_scene.sync_active_page(Some(self.bg_hex.clone()));
+        let current_scene = std::mem::replace(&mut self.session.scene, next_scene);
         self.undo_stack.push((current_scene, current_sel));
         self.sync_bg_from_active_page();
         self.sync_timeline_duration();
@@ -328,29 +333,22 @@ impl StudioCore {
         Ok(())
     }
 
-    fn record_undo_with_page_sync(&mut self) {
-        let mut snap_scene = self.session.scene.clone();
-        snap_scene.sync_active_page(Some(self.bg_hex.clone()));
-        self.push_undo_state((snap_scene, self.session.gizmo.selected.clone()));
-    }
-
     fn activate_page_slot(&mut self, index: usize) {
-        let page = self.session.scene.pages[index].clone();
-        self.session.scene.active_page_index = index;
-        self.session.scene.width = page.width;
-        self.session.scene.height = page.height;
-        self.session.scene.root = page.root;
-        if let Some(bg) = page.bg_hex.filter(|s| !s.trim().is_empty()) {
-            self.bg_hex = bg.clone();
-            self.session.set_background_hex(Some(bg));
+        if let Ok(bg_opt) = self.session.scene.set_active_page(index) {
+            if let Some(bg) = bg_opt.filter(|s| !s.trim().is_empty()) {
+                self.bg_hex = bg.clone();
+                self.session.set_background_hex(Some(bg));
+            }
+            let w = self.session.scene.width;
+            let h = self.session.scene.height;
+            self.session.gizmo.set_selection(Vec::new());
+            self.session.camera.fit_scene(w, h, 32.0);
+            self.sync_timeline_duration();
+            self.session.mark_dirty();
         }
-        self.session.gizmo.set_selection(Vec::new());
-        self.session.camera.fit_scene(page.width, page.height, 32.0);
-        self.sync_timeline_duration();
-        self.session.mark_dirty();
     }
 
-    /// Menambah halaman baru (kosong atau duplikat halaman aktif) dan mengaktifkannya.
+    /// Menambah halaman baru berbasis Group `Node` (`role = "page"`) dan mengaktifkannya.
     pub fn add_page(
         &mut self,
         name: Option<String>,
@@ -358,136 +356,129 @@ impl StudioCore {
         height: Option<u32>,
         duplicate_current: bool,
     ) -> usize {
-        self.record_undo_with_page_sync();
-        self.session
-            .scene
-            .ensure_pages_initialized(Some(self.bg_hex.clone()));
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
+        self.record_undo();
+        self.session.scene.ensure_page_groups(Some(&self.bg_hex));
+        if !self.bg_hex.trim().is_empty() {
+            self.session
+                .scene
+                .active_page_node_mut()
+                .extras
+                .insert("bg_hex".to_string(), Value::String(self.bg_hex.clone()));
+        }
 
-        let next_num = self.session.scene.pages.len() + 1;
+        let next_num = self.session.scene.page_nodes().len() + 1;
         let page_name = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("Page {next_num}"));
         let page_w = width.filter(|&w| w > 0).unwrap_or(self.session.scene.width);
         let page_h = height.filter(|&h| h > 0).unwrap_or(self.session.scene.height);
-        let page_root = if duplicate_current {
-            let mut r = Scene::clone_node_with_new_ids(&self.session.scene.root);
-            r.name = page_name.clone();
-            r.frame = Frame::sized(page_w as f32, page_h as f32);
-            r.style.clip_content = true;
-            r
+        let mut page_node = if duplicate_current {
+            Scene::clone_node_with_new_ids(self.session.scene.active_page_node())
         } else {
-            let mut r = Node::empty(page_name.clone());
-            r.frame = Frame::sized(page_w as f32, page_h as f32);
-            r.style.clip_content = true;
-            r
+            Node::empty(page_name.clone())
         };
+        page_node.name = page_name;
+        page_node.role = Some(PAGE_ROLE.to_string());
+        page_node.frame = Frame::sized(page_w as f32, page_h as f32);
+        page_node.style.clip_content = true;
+        page_node
+            .extras
+            .insert("bg_hex".to_string(), Value::String(self.bg_hex.clone()));
 
-        self.session.scene.pages.push(PageSpec {
-            id: Uuid::new_v4(),
-            name: page_name,
-            width: page_w,
-            height: page_h,
-            bg_hex: Some(self.bg_hex.clone()),
-            root: page_root,
-        });
-        let new_index = self.session.scene.pages.len() - 1;
+        self.session.scene.root.children.push(page_node);
+        let new_index = self.session.scene.page_nodes().len() - 1;
         self.activate_page_slot(new_index);
         new_index
     }
 
-    /// Berpindah ke halaman `index`, menyinkronkan halaman aktif sebelumnya terlebih dahulu.
+    /// Berpindah ke halaman `.page` pada `index`.
     pub fn select_page(&mut self, index: usize) -> Result<(), String> {
-        let len = if self.session.scene.pages.is_empty() {
-            1
-        } else {
-            self.session.scene.pages.len()
-        };
+        let len = self.session.scene.page_count();
         if index >= len {
             return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
         }
-        if self.session.scene.pages.is_empty() {
-            self.record_undo_with_page_sync();
-            self.session
-                .scene
-                .ensure_pages_initialized(Some(self.bg_hex.clone()));
+        if !self.session.scene.has_pages() {
+            self.record_undo();
+            self.session.scene.ensure_page_groups(Some(&self.bg_hex));
             self.session.mark_dirty();
             return Ok(());
         }
-        if index == self.session.scene.active_page_index {
+        if index == self.session.scene.active_page_index() {
             return Ok(());
         }
-        self.record_undo_with_page_sync();
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
+        self.record_undo();
+        if !self.bg_hex.trim().is_empty() {
+            self.session
+                .scene
+                .active_page_node_mut()
+                .extras
+                .insert("bg_hex".to_string(), Value::String(self.bg_hex.clone()));
+        }
         self.activate_page_slot(index);
         Ok(())
     }
 
-    /// Menduplikasi halaman pada `index` dengan UUID baru untuk seluruh node & anaknya.
+    /// Menduplikasi halaman `.page` pada `index` dengan UUID baru untuk seluruh node & anaknya.
     pub fn duplicate_page(&mut self, index: usize) -> Result<usize, String> {
-        let len = if self.session.scene.pages.is_empty() {
-            1
-        } else {
-            self.session.scene.pages.len()
-        };
+        let len = self.session.scene.page_count();
         if index >= len {
             return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
         }
-        self.record_undo_with_page_sync();
-        self.session
-            .scene
-            .ensure_pages_initialized(Some(self.bg_hex.clone()));
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
+        self.record_undo();
+        self.session.scene.ensure_page_groups(Some(&self.bg_hex));
 
-        let src = self.session.scene.pages[index].clone();
-        let dup_name = format!("{} Copy", src.name);
-        let mut dup_root = Scene::clone_node_with_new_ids(&src.root);
-        dup_root.name = dup_name.clone();
+        let page_positions: Vec<usize> = self
+            .session
+            .scene
+            .root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.role.as_deref() == Some(PAGE_ROLE))
+            .map(|(i, _)| i)
+            .collect();
+        let src_pos = page_positions[index];
+        let src_node = &self.session.scene.root.children[src_pos];
+        let dup_name = format!("{} Copy", src_node.name);
+        let mut dup_node = Scene::clone_node_with_new_ids(src_node);
+        dup_node.name = dup_name;
+        dup_node.role = Some(PAGE_ROLE.to_string());
+        self.session.scene.root.children.insert(src_pos + 1, dup_node);
         let new_index = index + 1;
-        self.session.scene.pages.insert(
-            new_index,
-            PageSpec {
-                id: Uuid::new_v4(),
-                name: dup_name,
-                width: src.width,
-                height: src.height,
-                bg_hex: src.bg_hex,
-                root: dup_root,
-            },
-        );
         self.activate_page_slot(new_index);
         Ok(new_index)
     }
 
-    /// Menghapus halaman pada `index`. Mengembalikan error bila hanya tersisa 1 halaman.
+    /// Menghapus halaman `.page` pada `index`. Mengembalikan error bila hanya tersisa 1 halaman.
     pub fn delete_page(&mut self, index: usize) -> Result<usize, String> {
-        if self.session.scene.pages.len() <= 1 {
+        let page_positions: Vec<usize> = self
+            .session
+            .scene
+            .root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.role.as_deref() == Some(PAGE_ROLE))
+            .map(|(i, _)| i)
+            .collect();
+        if page_positions.len() <= 1 {
             return Err("Tidak dapat menghapus halaman terakhir".to_string());
         }
-        if index >= self.session.scene.pages.len() {
+        if index >= page_positions.len() {
             return Err(format!(
                 "Indeks halaman {index} di luar batas (0..{})",
-                self.session.scene.pages.len()
+                page_positions.len()
             ));
         }
-        self.record_undo_with_page_sync();
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
-
-        let old_active = self.session.scene.active_page_index;
-        self.session.scene.pages.remove(index);
+        self.record_undo();
+        let old_active = self.session.scene.active_page_index();
+        self.session.scene.root.children.remove(page_positions[index]);
+        let new_len = page_positions.len() - 1;
         let next_active = if old_active > index {
             old_active - 1
-        } else if old_active >= self.session.scene.pages.len() {
-            self.session.scene.pages.len() - 1
+        } else if old_active >= new_len {
+            new_len - 1
         } else {
             old_active
         };
@@ -495,39 +486,36 @@ impl StudioCore {
         Ok(next_active)
     }
 
-    /// Mengubah nama halaman pada `index`.
+    /// Mengubah nama halaman `.page` pada `index`.
     pub fn rename_page(&mut self, index: usize, name: String) -> Result<(), String> {
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
             return Err("Nama halaman tidak boleh kosong".to_string());
         }
-        let len = if self.session.scene.pages.is_empty() {
-            1
-        } else {
-            self.session.scene.pages.len()
-        };
+        let len = self.session.scene.page_count();
         if index >= len {
             return Err(format!("Indeks halaman {index} di luar batas (0..{len})"));
         }
-        self.record_undo_with_page_sync();
-        self.session
+        self.record_undo();
+        self.session.scene.ensure_page_groups(Some(&self.bg_hex));
+        if let Some(page) = self
+            .session
             .scene
-            .ensure_pages_initialized(Some(self.bg_hex.clone()));
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
-        self.session.scene.pages[index].name = trimmed;
+            .root
+            .children
+            .iter_mut()
+            .filter(|c| c.role.as_deref() == Some(PAGE_ROLE))
+            .nth(index)
+        {
+            page.name = trimmed;
+        }
         self.session.mark_dirty();
         Ok(())
     }
 
-    /// Memindahkan urutan halaman dari `from` ke `to` sambil menjaga halaman aktif tetap konsisten.
+    /// Memindahkan urutan halaman `.page` dari `from` ke `to` (status aktif ikut melekat pada `visible`).
     pub fn move_page(&mut self, from: usize, to: usize) -> Result<(), String> {
-        let len = if self.session.scene.pages.is_empty() {
-            1
-        } else {
-            self.session.scene.pages.len()
-        };
+        let len = self.session.scene.page_count();
         if from >= len || to >= len {
             return Err(format!(
                 "Indeks halaman di luar batas: from={from}, to={to}, len={len}"
@@ -536,45 +524,76 @@ impl StudioCore {
         if from == to {
             return Ok(());
         }
-        self.record_undo_with_page_sync();
+        self.record_undo();
+        self.session.scene.ensure_page_groups(Some(&self.bg_hex));
+
+        let page_positions: Vec<usize> = self
+            .session
+            .scene
+            .root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.role.as_deref() == Some(PAGE_ROLE))
+            .map(|(i, _)| i)
+            .collect();
+        let src_pos = page_positions[from];
+        let dst_pos = page_positions[to];
+        let moved = self.session.scene.root.children.remove(src_pos);
         self.session
             .scene
-            .ensure_pages_initialized(Some(self.bg_hex.clone()));
-        self.session
-            .scene
-            .sync_active_page(Some(self.bg_hex.clone()));
-
-        let moved = self.session.scene.pages.remove(from);
-        self.session.scene.pages.insert(to, moved);
-
-        let cur = self.session.scene.active_page_index;
-        let new_active = if cur == from {
-            to
-        } else if from < cur && to >= cur {
-            cur - 1
-        } else if from > cur && to <= cur {
-            cur + 1
-        } else {
-            cur
-        };
-        self.session.scene.active_page_index = new_active;
+            .root
+            .children
+            .insert(dst_pos.min(self.session.scene.root.children.len()), moved);
         self.session.mark_dirty();
         Ok(())
     }
 
+    /// Merekonstruksi `rona_core::MotionTrack` dari `.track_point` `Node` di dalam scene tree.
+    pub fn get_motion_track_spec(&self, track_id: Uuid) -> Option<rona_core::MotionTrack> {
+        let mut collected = Vec::new();
+        collect_track_point_nodes(
+            &self.session.scene.root,
+            self.session.scene.root.timing.start,
+            &mut collected,
+        );
+        let sw = self.session.scene.width.max(1) as f32;
+        let sh = self.session.scene.height.max(1) as f32;
+        collected
+            .into_iter()
+            .find(|(tp, _, _)| tp.id == track_id)
+            .map(|(tp, source_id, parent_abs_start)| {
+                track_node_to_motion_track(tp, source_id, parent_abs_start, sw, sh)
+            })
+    }
+
     fn tracks_snapshot_json(&self) -> Vec<Value> {
         let t = self.session.clock.time;
-        self.session
-            .scene
-            .tracks
-            .iter()
-            .map(|tr| {
+        let mut collected = Vec::new();
+        collect_track_point_nodes(
+            &self.session.scene.root,
+            self.session.scene.root.timing.start,
+            &mut collected,
+        );
+        let sw = self.session.scene.width.max(1) as f32;
+        let sh = self.session.scene.height.max(1) as f32;
+        collected
+            .into_iter()
+            .map(|(tp, source_id, parent_abs_start)| {
+                let tr = track_node_to_motion_track(tp, source_id, parent_abs_start, sw, sh);
                 let sample_count = tr.samples.len();
-                let avg_confidence = if sample_count == 0 {
-                    0.0
-                } else {
-                    tr.samples.iter().map(|s| s.confidence).sum::<f32>() / sample_count as f32
-                };
+                let avg_confidence = tp
+                    .extras
+                    .get("avg_confidence")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or_else(|| {
+                        if sample_count == 0 {
+                            0.0
+                        } else {
+                            tr.samples.iter().map(|s| s.confidence).sum::<f32>() / sample_count as f32
+                        }
+                    });
                 let active_quad = tr
                     .samples
                     .iter()
@@ -586,15 +605,11 @@ impl StudioCore {
                     })
                     .map(|s| s.quad)
                     .unwrap_or(tr.reference_quad);
-                let mode_str = match tr.mode {
-                    rona_core::TrackMode::PlanarQuad => "planar_quad",
-                    rona_core::TrackMode::Point2D => "point_2d",
-                };
                 json!({
                     "id": tr.id.to_string(),
                     "name": tr.name,
                     "source_node_id": tr.source_node_id.to_string(),
-                    "mode": mode_str,
+                    "mode": "point_2d",
                     "reference_time": tr.reference_time,
                     "reference_quad": active_quad,
                     "sample_count": sample_count,
@@ -611,27 +626,42 @@ impl StudioCore {
         mode: rona_core::TrackMode,
         name: Option<String>,
     ) -> Result<Uuid, String> {
+        let _ = mode;
         if self.session.scene.find_node(source_node_id).is_none() {
             return Err("Source layer not found".to_string());
         }
-        self.record_undo();
-        let id = Uuid::new_v4();
-        let next_num = self.session.scene.tracks.len() + 1;
+        let mut existing = Vec::new();
+        collect_track_point_nodes(
+            &self.session.scene.root,
+            self.session.scene.root.timing.start,
+            &mut existing,
+        );
+        let next_num = existing.len() + 1;
         let label = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("Motion Track {next_num}"));
-        let _ = mode;
-        self.session.scene.tracks.push(rona_core::MotionTrack {
-            id,
-            name: label,
-            source_node_id,
-            mode: rona_core::TrackMode::Point2D,
-            reference_time: self.session.clock.time,
-            reference_quad: rona_core::PlanarQuad::default_centered(),
-            samples: Vec::new(),
-            attached_target_ids: Vec::new(),
-        });
+            .unwrap_or_else(|| format!("Track Point {next_num}"));
+
+        self.record_undo();
+        let sw = self.session.scene.width.max(1) as f32;
+        let sh = self.session.scene.height.max(1) as f32;
+        let ref_quad = rona_core::PlanarQuad::default_centered();
+        let ref_center = ref_quad.center();
+        let mut tp = Node::new(label, Content::Empty).with_role("track_point");
+        tp.frame.x = Length::Px(ref_center[0] * sw);
+        tp.frame.y = Length::Px(ref_center[1] * sh);
+        tp.frame.width = SizeSpec::px((ref_quad.avg_width() * sw).max(1.0));
+        tp.frame.height = SizeSpec::px((ref_quad.avg_height() * sh).max(1.0));
+        tp.extras
+            .insert("reference_time".to_string(), json!(self.session.clock.time));
+        tp.extras.insert("avg_confidence".to_string(), json!(0.0));
+        tp.extras.insert("attached_target_ids".to_string(), json!([]));
+        let id = tp.id;
+
+        if let Some(parent) = find_node_mut(&mut self.session.scene.root, source_node_id) {
+            parent.children.push(tp);
+        }
+        self.session.mark_dirty();
         Ok(id)
     }
 
@@ -641,14 +671,11 @@ impl StudioCore {
             return Err("Track name cannot be empty".to_string());
         }
         self.record_undo();
-        let tr = self
-            .session
-            .scene
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == track_id)
+        let tp = find_node_mut(&mut self.session.scene.root, track_id)
+            .filter(|n| n.role.as_deref() == Some("track_point"))
             .ok_or_else(|| "Track not found".to_string())?;
-        tr.name = trimmed.to_string();
+        tp.name = trimmed.to_string();
+        self.session.mark_dirty();
         Ok(())
     }
 
@@ -658,21 +685,15 @@ impl StudioCore {
         quad: rona_core::PlanarQuad,
         reference_time: Option<f64>,
     ) -> Result<(), String> {
+        let mut tr = self
+            .get_motion_track_spec(track_id)
+            .ok_or_else(|| "Track not found".to_string())?;
         self.record_undo();
         let target_time = reference_time.unwrap_or(self.session.clock.time);
         let frame_tol = (0.5 / self.session.scene.fps.max(1) as f64).max(0.015);
-        let tr = self
-            .session
-            .scene
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == track_id)
-            .ok_or_else(|| "Track not found".to_string())?;
         tr.reference_quad = quad;
         tr.reference_time = target_time;
 
-        // If the track already has solved samples, preserve them and record this edit
-        // as a manual keyframe correction at `target_time` instead of wiping the track.
         if !tr.samples.is_empty() {
             let anchor_quad = tr.samples[0].quad;
             let ref_w = anchor_quad.avg_width().max(1e-6);
@@ -714,16 +735,31 @@ impl StudioCore {
                 }
             }
         }
+        let parent_abs_start =
+            find_node_abs_start(&self.session.scene.root, tr.source_node_id, 0.0).unwrap_or(0.0);
+        let sw = self.session.scene.width.max(1) as f32;
+        let sh = self.session.scene.height.max(1) as f32;
+        if let Some(tp) = find_node_mut(&mut self.session.scene.root, track_id) {
+            write_motion_track_to_node(tp, &tr, parent_abs_start, sw, sh);
+        }
+        self.session.mark_dirty();
         Ok(())
     }
 
     pub fn delete_motion_track(&mut self, track_id: Uuid) -> Result<(), String> {
-        let before = self.session.scene.tracks.len();
-        self.record_undo();
-        self.session.scene.tracks.retain(|t| t.id != track_id);
-        if self.session.scene.tracks.len() == before {
+        let is_track = self
+            .session
+            .scene
+            .find_node(track_id)
+            .map(|n| n.role.as_deref() == Some("track_point"))
+            .unwrap_or(false);
+        if !is_track {
             return Err("Track not found".to_string());
         }
+        self.record_undo();
+        remove_nodes(&mut self.session.scene.root, &[track_id]);
+        self.session.gizmo.selected.retain(|s| *s != track_id);
+        self.session.mark_dirty();
         Ok(())
     }
 
@@ -732,23 +768,15 @@ impl StudioCore {
         track_id: Uuid,
         samples: Vec<rona_core::TrackSample>,
     ) -> Result<(), String> {
-        self.record_undo();
-        let tr = self
-            .session
-            .scene
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == track_id)
+        let mut tr = self
+            .get_motion_track_spec(track_id)
             .ok_or_else(|| "Track not found".to_string())?;
+        self.record_undo();
         if samples.is_empty() {
             tr.samples.clear();
-            return Ok(());
-        }
-        if tr.samples.is_empty() {
+        } else if tr.samples.is_empty() {
             tr.samples = samples;
         } else {
-            // Merge new tracked range [min_t..=max_t] while preserving already-tracked samples
-            // outside that range (e.g. after manually correcting a drifted frame and re-tracking forward).
             let mut min_t = f64::INFINITY;
             let mut max_t = f64::NEG_INFINITY;
             for s in &samples {
@@ -768,6 +796,14 @@ impl StudioCore {
                 .partial_cmp(&b.time)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let parent_abs_start =
+            find_node_abs_start(&self.session.scene.root, tr.source_node_id, 0.0).unwrap_or(0.0);
+        let sw = self.session.scene.width.max(1) as f32;
+        let sh = self.session.scene.height.max(1) as f32;
+        if let Some(tp) = find_node_mut(&mut self.session.scene.root, track_id) {
+            write_motion_track_to_node(tp, &tr, parent_abs_start, sw, sh);
+        }
+        self.session.mark_dirty();
         Ok(())
     }
 
@@ -780,12 +816,7 @@ impl StudioCore {
         include_rotation: bool,
     ) -> Result<(), String> {
         let track = self
-            .session
-            .scene
-            .tracks
-            .iter()
-            .find(|t| t.id == track_id)
-            .cloned()
+            .get_motion_track_spec(track_id)
             .ok_or_else(|| "Track not found".to_string())?;
         let sw = self.session.scene.width as f32;
         let sh = self.session.scene.height as f32;
@@ -806,10 +837,15 @@ impl StudioCore {
                 include_rotation,
             )?;
         }
-        if let Some(tr) = self.session.scene.tracks.iter_mut().find(|t| t.id == track_id) {
-            if !tr.attached_target_ids.contains(&target_node_id) {
-                tr.attached_target_ids.push(target_node_id);
+        if let Some(tp) = find_node_mut(&mut self.session.scene.root, track_id) {
+            let mut ids = track.attached_target_ids;
+            if !ids.contains(&target_node_id) {
+                ids.push(target_node_id);
             }
+            tp.extras.insert(
+                "attached_target_ids".to_string(),
+                json!(ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()),
+            );
         }
         self.session.mark_dirty();
         Ok(())
@@ -1060,7 +1096,7 @@ impl StudioCore {
                 })
             })
             .collect();
-        let pages: Vec<Value> = if self.session.scene.pages.is_empty() {
+        let pages: Vec<Value> = if !self.session.scene.has_pages() {
             vec![json!({
                 "id": self.session.scene.root.id,
                 "name": "Page 1",
@@ -1070,32 +1106,33 @@ impl StudioCore {
                 "layer_count": self.session.scene.root.children.len(),
             })]
         } else {
-            let active_idx = self.session.scene.active_page_index;
+            let active_idx = self.session.scene.active_page_index();
+            let sw = self.session.scene.width as f32;
+            let sh = self.session.scene.height as f32;
             self.session
                 .scene
-                .pages
+                .page_nodes()
                 .iter()
                 .enumerate()
                 .map(|(idx, p)| {
-                    if idx == active_idx {
-                        json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "width": self.session.scene.width,
-                            "height": self.session.scene.height,
-                            "bg_hex": self.bg_hex,
-                            "layer_count": self.session.scene.root.children.len(),
-                        })
+                    let pw = p.frame.width.resolve(sw, sw).round().max(1.0) as u32;
+                    let ph = p.frame.height.resolve(sh, sh).round().max(1.0) as u32;
+                    let p_bg = if idx == active_idx {
+                        Some(self.bg_hex.clone())
                     } else {
-                        json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "width": p.width,
-                            "height": p.height,
-                            "bg_hex": p.bg_hex,
-                            "layer_count": p.root.children.len(),
-                        })
-                    }
+                        p.extras
+                            .get("bg_hex")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    };
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "width": if idx == active_idx { self.session.scene.width } else { pw },
+                        "height": if idx == active_idx { self.session.scene.height } else { ph },
+                        "bg_hex": p_bg,
+                        "layer_count": p.children.len(),
+                    })
                 })
                 .collect()
         };
@@ -1112,7 +1149,7 @@ impl StudioCore {
                 "proxy_quality": self.proxy_quality,
             },
             "pages": pages,
-            "active_page_index": if self.session.scene.pages.is_empty() { 0 } else { self.session.scene.active_page_index },
+            "active_page_index": self.session.scene.active_page_index(),
             "tracks": self.tracks_snapshot_json(),
             "clock": {
                 "time": self.session.clock.time,
@@ -1671,7 +1708,7 @@ impl StudioCore {
                 let index = args
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    .unwrap_or(self.session.scene.active_page_index() as u64)
                     as usize;
                 Some(
                     self.duplicate_page(index)
@@ -1682,7 +1719,7 @@ impl StudioCore {
                 let index = args
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    .unwrap_or(self.session.scene.active_page_index() as u64)
                     as usize;
                 Some(
                     self.delete_page(index)
@@ -1693,7 +1730,7 @@ impl StudioCore {
                 let index = args
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or(self.session.scene.active_page_index as u64)
+                    .unwrap_or(self.session.scene.active_page_index() as u64)
                     as usize;
                 let name = args
                     .get("name")
@@ -2193,7 +2230,7 @@ impl StudioCore {
                         let label = name.unwrap_or(&desc.label);
                         let mut n = Node::new(
                             format!("{label} {idx}").trim().to_string(),
-                            Content::Shape(desc.geometry.clone()),
+                            Content::shape(desc.geometry.clone()),
                         )
                         .with_frame(Frame::rect(base_x, base_y, desc.width, desc.height))
                         .with_timing(0.0, scene_dur);
@@ -2391,7 +2428,7 @@ impl StudioCore {
         };
         let shape_path_from_scene: Option<String> = shape_uid_opt.and_then(|shape_uid| {
             let src_node = find_node_ref(&self.session.scene.root, shape_uid)?;
-            let Content::Shape(geo) = &src_node.content else {
+            let Content::Shape { geometry: geo, .. } = &src_node.content else {
                 return None;
             };
             let cr = src_node.style.corners.radius[0].max(0.0);
@@ -2521,12 +2558,12 @@ impl StudioCore {
             let fw = node.frame.width.value.resolve_or(scene_w, 100.0).max(1.0);
             let fh = node.frame.height.value.resolve_or(scene_h, 100.0).max(1.0);
             let radii = node.style.corners.radius;
-            if let Content::Shape(ShapeGeometry::Path {
+            if let Content::Shape { geometry: ShapeGeometry::Path {
                 ref mut d,
                 view_box,
                 network: Some(ref mut net),
                 ..
-            }) = node.content
+            }, .. } = node.content
             {
                 let vb_scale = if let Some([_, _, vw, vh]) = view_box {
                     if vw > 1e-3 && vh > 1e-3 {
@@ -2706,12 +2743,14 @@ impl StudioCore {
         if obj.contains_key("stroke_width")
             || obj.contains_key("stroke_hex")
             || obj.contains_key("stroke_align")
+            || obj.contains_key("stroke_cap")
+            || obj.contains_key("stroke_join")
+            || obj.contains_key("stroke_dash")
         {
-            let cur_width = node.style.strokes.first().map(|s| s.width).unwrap_or(0.0);
-            let cur_hex = node
-                .style
-                .strokes
-                .first()
+            let existing = node.style.strokes.first().cloned();
+            let cur_width = existing.as_ref().map(|s| s.width).unwrap_or(0.0);
+            let cur_hex = existing
+                .as_ref()
                 .and_then(|s| match s.paint.fallback() {
                     Paint::Solid(c) => Some(c.0.clone()),
                     _ => None,
@@ -2722,10 +2761,8 @@ impl StudioCore {
             } else {
                 rona_core::StrokeAlign::Center
             };
-            let cur_align = node
-                .style
-                .strokes
-                .first()
+            let cur_align = existing
+                .as_ref()
                 .map(|s| s.align)
                 .unwrap_or(default_align);
             let next_w = obj
@@ -2748,15 +2785,42 @@ impl StudioCore {
                     _ => rona_core::StrokeAlign::Center,
                 })
                 .unwrap_or(cur_align);
+            let mut next_spec = existing.unwrap_or_default();
+            next_spec.paint = Bindable::Static(Paint::solid(next_hex));
+            next_spec.width = next_w;
+            next_spec.align = next_align;
+            if let Some(cap) = obj.get("stroke_cap").and_then(Value::as_str) {
+                next_spec.line_cap = match cap {
+                    "butt" => rona_core::LineCap::Butt,
+                    "square" => rona_core::LineCap::Square,
+                    _ => rona_core::LineCap::Round,
+                };
+            }
+            if let Some(join) = obj.get("stroke_join").and_then(Value::as_str) {
+                next_spec.line_join = match join {
+                    "miter" => rona_core::LineJoin::Miter,
+                    "bevel" => rona_core::LineJoin::Bevel,
+                    _ => rona_core::LineJoin::Round,
+                };
+            }
+            if let Some(dash) = obj.get("stroke_dash").and_then(Value::as_str) {
+                let prev_offset = next_spec.dash.as_ref().map(|d| d.offset).unwrap_or(0.0);
+                next_spec.dash = match dash {
+                    "dashed" => Some(rona_core::DashSpec {
+                        pattern: vec![8.0, 6.0],
+                        offset: prev_offset,
+                    }),
+                    "dotted" => Some(rona_core::DashSpec {
+                        pattern: vec![2.0, 4.0],
+                        offset: prev_offset,
+                    }),
+                    _ => None,
+                };
+            }
             if next_w <= 0.01 {
                 node.style.strokes.clear();
             } else {
-                node.style.strokes = vec![StrokeSpec {
-                    paint: Bindable::Static(Paint::solid(next_hex)),
-                    width: next_w,
-                    align: next_align,
-                    ..Default::default()
-                }];
+                node.style.strokes = vec![next_spec];
             }
         }
         if obj.contains_key("shadow_enabled")
@@ -3337,11 +3401,13 @@ impl StudioCore {
             }
         }
         if let Some(wi) = obj.get("warp_intensity").and_then(Value::as_f64) {
+            let clamped = (wi as f32).clamp(-2.0, 2.0);
             if obj.get("warp_preset").is_none() {
                 if let Some(ref mut mesh) = node.style.warp {
-                    mesh.intensity = Bindable::Static((wi as f32).clamp(-2.0, 2.0));
+                    mesh.intensity = Bindable::Static(clamped);
                 }
             }
+            upsert_if_keyframed(node, "style.warp.intensity", clamped_t, node_dur, clamped);
         }
         if let Some(raw_mesh) = obj.get("warp_mesh") {
             if raw_mesh.is_null() {
@@ -3384,7 +3450,7 @@ impl StudioCore {
                 };
             }
         }
-        if let Content::Shape(ref mut geom) = node.content {
+        if let Content::Shape { geometry: ref mut geom, .. } = node.content {
             if let Some(sk) = obj.get("shape_kind").and_then(Value::as_str) {
                 match sk {
                     "rect" => *geom = ShapeGeometry::Rect,
@@ -3534,17 +3600,21 @@ impl StudioCore {
 
         if let Some(morph_val) = obj.get("shape_morph") {
             if morph_val.is_null() {
-                node.morph = None;
+                if let Some(slot) = node.content.shape_morph_mut() {
+                    *slot = None;
+                }
                 node.anim.tracks.remove(anim_prop::SHAPE_MORPH_PROGRESS);
             } else if let Ok(m) = serde_json::from_value::<rona_core::ShapeMorph>(morph_val.clone()) {
                 let p = m.progress.clamp(0.0, 1.0);
-                node.morph = Some(m);
+                if let Some(slot) = node.content.shape_morph_mut() {
+                    *slot = Some(m);
+                }
                 upsert_if_keyframed(node, anim_prop::SHAPE_MORPH_PROGRESS, clamped_t, node_dur, p);
             }
         }
         if let Some(mp) = obj.get("shape_morph_progress").and_then(Value::as_f64) {
             let clamped = (mp as f32).clamp(0.0, 1.0);
-            if let Some(ref mut m) = node.morph {
+            if let Some(Some(m)) = node.content.shape_morph_mut() {
                 m.progress = clamped;
             }
             upsert_if_keyframed(node, anim_prop::SHAPE_MORPH_PROGRESS, clamped_t, node_dur, clamped);
@@ -3554,8 +3624,16 @@ impl StudioCore {
             if let Some(params) = obj.get("effect_params").and_then(Value::as_object) {
                 for (k, v) in params {
                     if let Some(num) = v.as_f64() {
-                        fx.params
-                            .insert(k.clone(), Bindable::Static(ParamValue::Float(num as f32)));
+                        let is_int = matches!(
+                            fx.params.get(k).map(|b| b.fallback()),
+                            Some(ParamValue::Int(_))
+                        );
+                        let pval = if is_int {
+                            ParamValue::Int(num.round() as i64)
+                        } else {
+                            ParamValue::Float(num as f32)
+                        };
+                        fx.params.insert(k.clone(), Bindable::Static(pval));
                     } else if let Some(b) = v.as_bool() {
                         fx.params
                             .insert(k.clone(), Bindable::Static(ParamValue::Bool(b)));
@@ -4151,7 +4229,7 @@ impl StudioCore {
             let Some(node) = self.session.scene.root.children.iter().find(|n| n.id == nid) else {
                 continue;
             };
-            if !matches!(node.content, Content::Shape(_)) {
+            if !matches!(node.content, Content::Shape { .. }) {
                 continue;
             }
             let Some(net) = rona_viewport::boolean::render_item_to_world_network(item) else {
@@ -4220,7 +4298,7 @@ impl StudioCore {
             };
             let mut node = Node::new(
                 name,
-                Content::Shape(ShapeGeometry::Path {
+                Content::Shape { geometry: ShapeGeometry::Path {
                     d: Bindable::static_val(d_str),
                     view_box: Some([0.0, 0.0, w, h]),
                     trim_start: 0.0,
@@ -4228,7 +4306,7 @@ impl StudioCore {
                     trim_offset: 0.0,
                     fill_rule,
                     network: Some(net),
-                }),
+                }, morph: None },
             );
             node.frame = Frame::rect(min_x, min_y, w, h);
             node.frame.z = base_z;
@@ -4488,12 +4566,17 @@ impl StudioCore {
         if let Some(node) = find_node_mut(&mut self.session.scene.root, id) {
             let node_dur = node.timing.duration.unwrap_or(scene_dur).max(0.05);
             let clamped_t = local_t.clamp(0.0, node_dur);
-            let resolved_val = value.unwrap_or_else(|| read_node_prop_value(node, prop));
-            toggle_single_prop_kf(node, prop, clamped_t, node_dur, resolved_val);
-            // Persis egui (`reel_executor.rs`): ScaleX dan ScaleY berpasangan saat toggle Skala
-            if prop == anim_prop::TRANSFORM_SCALE_X {
-                let sy = node.transform.scale.y;
-                toggle_single_prop_kf(node, anim_prop::TRANSFORM_SCALE_Y, clamped_t, node_dur, sy);
+            if is_color_anim_prop(prop) {
+                let color_val = read_node_color_prop_value(node, prop);
+                toggle_single_color_prop_kf(node, prop, clamped_t, node_dur, color_val);
+            } else {
+                let resolved_val = value.unwrap_or_else(|| read_node_prop_value(node, prop));
+                toggle_single_prop_kf(node, prop, clamped_t, node_dur, resolved_val);
+                // Persis egui (`reel_executor.rs`): ScaleX dan ScaleY berpasangan saat toggle Skala
+                if prop == anim_prop::TRANSFORM_SCALE_X {
+                    let sy = node.transform.scale.y;
+                    toggle_single_prop_kf(node, anim_prop::TRANSFORM_SCALE_Y, clamped_t, node_dur, sy);
+                }
             }
         }
         self.session.mark_dirty();
@@ -4864,7 +4947,7 @@ pub fn build_forma_scene() -> Scene {
     let mut scene = Scene::new("Desain Forma #1", 1080, 1080, 30);
     scene.root.timing.duration = Some(1.0);
 
-    let mut card = Node::new("Kartu Utama", Content::Shape(ShapeGeometry::Rect))
+    let mut card = Node::new("Kartu Utama", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(120.0, 120.0, 840.0, 840.0))
         .with_timing(0.0, Some(1.0));
     card.style.fills = vec![Bindable::Static(Paint::solid("#27272A"))];
@@ -4890,7 +4973,7 @@ pub fn build_demo_scene() -> Scene {
     scene.root.timing.duration = Some(6.0);
 
     // 1. Backdrop card
-    let mut backdrop = Node::new("Backdrop", Content::Shape(ShapeGeometry::Rect))
+    let mut backdrop = Node::new("Backdrop", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(48.0, 48.0, 1184.0, 624.0))
         .with_timing(0.0, Some(6.0));
     backdrop.style.fills = vec![Bindable::Static(Paint::solid("#161F33"))];
@@ -4898,7 +4981,7 @@ pub fn build_demo_scene() -> Scene {
     scene.root.children.push(backdrop);
 
     // 2. Hero Accent Card (dengan animasi bawaan rona-base::presets)
-    let mut hero = Node::new("Hero Card", Content::Shape(ShapeGeometry::Rect))
+    let mut hero = Node::new("Hero Card", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(112.0, 136.0, 460.0, 448.0))
         .with_timing(0.0, Some(6.0));
     hero.style.fills = vec![Bindable::Static(Paint::solid("#2563EB"))];
@@ -4907,14 +4990,14 @@ pub fn build_demo_scene() -> Scene {
     scene.root.children.push(hero);
 
     // 3. Accent Circle
-    let mut badge = Node::new("Accent Orb", Content::Shape(ShapeGeometry::Ellipse))
+    let mut badge = Node::new("Accent Orb", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(620.0, 136.0, 210.0, 210.0))
         .with_timing(0.0, Some(6.0));
     badge.style.fills = vec![Bindable::Static(Paint::solid("#F43F5E"))];
     scene.root.children.push(badge);
 
     // 4. Secondary Pill
-    let mut pill = Node::new("Status Pill", Content::Shape(ShapeGeometry::Rect))
+    let mut pill = Node::new("Status Pill", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(870.0, 136.0, 298.0, 210.0))
         .with_timing(0.0, Some(6.0));
     pill.style.fills = vec![Bindable::Static(Paint::solid("#10B981"))];
@@ -4999,12 +5082,12 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
         .unwrap_or_else(|| ("solid", "#FFFFFF".to_string(), "#6366F1".to_string(), 45.0));
 
     let (kind, text, font_size, effect_id, effect_params) = match &node.content {
-        Content::Shape(ShapeGeometry::Ellipse) => ("ellipse", None, None, None, Value::Null),
-        Content::Shape(ShapeGeometry::Polygon { inner_radius: Some(_), .. }) => ("star", None, None, None, Value::Null),
-        Content::Shape(ShapeGeometry::Polygon { inner_radius: None, .. }) => ("polygon", None, None, None, Value::Null),
-        Content::Shape(ShapeGeometry::Line { .. }) => ("line", None, None, None, Value::Null),
-        Content::Shape(ShapeGeometry::Path { .. }) => ("path", None, None, None, Value::Null),
-        Content::Shape(ShapeGeometry::Rect) => ("rect", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Ellipse, .. } => ("ellipse", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Polygon { inner_radius: Some(_), .. }, .. } => ("star", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Polygon { inner_radius: None, .. }, .. } => ("polygon", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Line { .. }, .. } => ("line", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Path { .. }, .. } => ("path", None, None, None, Value::Null),
+        Content::Shape { geometry: ShapeGeometry::Rect, .. } => ("rect", None, None, None, Value::Null),
         Content::Text(doc) => (
             "text",
             Some(doc.plain_text()),
@@ -5030,7 +5113,14 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             }
             ("effect", None, None, Some(fx.id.clone()), Value::Object(map))
         }
-        Content::Empty => ("group", None, None, None, Value::Null),
+        Content::Empty => {
+            let kind = if node.role.as_deref() == Some("track_point") {
+                "track_point"
+            } else {
+                "group"
+            };
+            (kind, None, None, None, Value::Null)
+        }
         Content::Image { .. } => ("image", None, None, None, Value::Null),
         Content::Video { .. } => ("video", None, None, None, Value::Null),
         Content::Audio { .. } => ("audio", None, None, None, Value::Null),
@@ -5103,6 +5193,25 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             rona_core::StrokeAlign::Center => "center",
             rona_core::StrokeAlign::Outside => "outside",
         }).unwrap_or(if matches!(node.content, Content::Text(_)) { "outside" } else { "center" }),
+        "stroke_cap": node.style.strokes.first().map(|s| match s.line_cap {
+            rona_core::LineCap::Butt => "butt",
+            rona_core::LineCap::Square => "square",
+            rona_core::LineCap::Round => "round",
+        }).unwrap_or("round"),
+        "stroke_join": node.style.strokes.first().map(|s| match s.line_join {
+            rona_core::LineJoin::Miter => "miter",
+            rona_core::LineJoin::Bevel => "bevel",
+            rona_core::LineJoin::Round => "round",
+        }).unwrap_or("round"),
+        "stroke_dash": node.style.strokes.first().and_then(|s| s.dash.as_ref()).map(|d| {
+            if d.pattern.is_empty() {
+                "solid"
+            } else if d.pattern[0] <= 3.0 {
+                "dotted"
+            } else {
+                "dashed"
+            }
+        }).unwrap_or("solid"),
         "shadow_enabled": node.style.shadows.iter().any(|s| !s.inset),
         "shadow_blur": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.blur).unwrap_or(12.0),
         "shadow_offset_x": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.offset.x).unwrap_or(0.0),
@@ -5382,7 +5491,7 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             };
             map.insert("text_overflow".to_string(), json!(ov));
         }
-        if let Content::Shape(geom) = &node.content {
+        if let Content::Shape { geometry: geom, morph } = &node.content {
             match geom {
                 ShapeGeometry::Polygon {
                     sides,
@@ -5423,7 +5532,7 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                 }
                 _ => {}
             }
-            if let Some(ref morph) = node.morph {
+            if let Some(morph) = morph {
                 map.insert("shape_morph".to_string(), json!(morph));
             }
         }
@@ -5577,7 +5686,131 @@ fn easing_cubic_points(e: &EasingKind) -> Option<[f32; 4]> {
     }
 }
 
+fn is_color_anim_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        anim_prop::STYLE_FILL | anim_prop::STYLE_STROKE | anim_prop::STYLE_SHADOW_COLOR
+    ) || prop.starts_with("style.fills.")
+        || (prop.starts_with("style.strokes.") && prop.ends_with(".color"))
+}
+
+fn first_paint_color(paint: &Paint) -> Color {
+    match paint {
+        Paint::Solid(c) => c.clone(),
+        Paint::LinearGradient { stops, .. } | Paint::RadialGradient { stops, .. } => stops
+            .first()
+            .map(|s| s.color.clone())
+            .unwrap_or_else(|| Color::hex("#FFFFFF")),
+        Paint::ConicGradient { stops, .. } => stops
+            .first()
+            .map(|s| s.color.clone())
+            .unwrap_or_else(|| Color::hex("#FFFFFF")),
+    }
+}
+
+fn read_node_color_prop_value(node: &Node, prop: &str) -> Color {
+    if prop == anim_prop::STYLE_FILL {
+        return node
+            .style
+            .fills
+            .first()
+            .map(|b| first_paint_color(b.fallback()))
+            .unwrap_or_else(|| Color::hex("#FFFFFF"));
+    }
+    if prop == anim_prop::STYLE_STROKE {
+        return node
+            .style
+            .strokes
+            .first()
+            .map(|s| first_paint_color(s.paint.fallback()))
+            .unwrap_or_else(|| Color::hex("#FFFFFF"));
+    }
+    if prop == anim_prop::STYLE_SHADOW_COLOR {
+        return node
+            .style
+            .shadows
+            .first()
+            .map(|s| s.color.fallback().clone())
+            .unwrap_or_else(|| Color::hex("#000000"));
+    }
+    if let Some(rest) = prop.strip_prefix("style.fills.") {
+        if let Ok(idx) = rest.parse::<usize>() {
+            return node
+                .style
+                .fills
+                .get(idx)
+                .map(|b| first_paint_color(b.fallback()))
+                .unwrap_or_else(|| Color::hex("#FFFFFF"));
+        }
+    }
+    if let Some(rest) = prop.strip_prefix("style.strokes.") {
+        if let Some(idx_s) = rest.strip_suffix(".color") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                return node
+                    .style
+                    .strokes
+                    .get(idx)
+                    .map(|s| first_paint_color(s.paint.fallback()))
+                    .unwrap_or_else(|| Color::hex("#FFFFFF"));
+            }
+        }
+    }
+    Color::hex("#FFFFFF")
+}
+
+fn toggle_single_color_prop_kf(
+    node: &mut Node,
+    prop: &str,
+    clamped_t: f64,
+    node_dur: f64,
+    color: Color,
+) {
+    let has_near = node
+        .anim
+        .tracks
+        .get(prop)
+        .map(|tr| {
+            tr.keyframes
+                .iter()
+                .any(|kf| (kf.resolved_time(node_dur) - clamped_t).abs() <= 0.05)
+        })
+        .unwrap_or(false);
+    if has_near {
+        if let Some(tr) = node.anim.tracks.get_mut(prop) {
+            tr.keyframes
+                .retain(|kf| (kf.resolved_time(node_dur) - clamped_t).abs() > 0.05);
+        }
+        node.anim.tracks.retain(|_, tr| !tr.keyframes.is_empty());
+    } else {
+        let tr = node.anim.tracks.entry(prop.to_string()).or_default();
+        tr.keyframes.push(
+            TrackKeyframe::new(clamped_t, rona_core::anim::AnimValue::Color(color))
+                .with_easing(rona_base::presets::easing::ease_in_out()),
+        );
+        tr.keyframes.sort_by(|a, b| {
+            a.resolved_time(node_dur)
+                .total_cmp(&b.resolved_time(node_dur))
+        });
+    }
+}
+
 fn read_node_prop_value(node: &Node, prop: &str) -> f32 {
+    if let Some(rest) = prop.strip_prefix("style.strokes.") {
+        if let Some(idx_s) = rest.strip_suffix(".width") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                return node.style.strokes.get(idx).map(|s| s.width).unwrap_or(0.0);
+            }
+        } else if let Some(idx_s) = rest.strip_suffix(".dash_offset") {
+            if let Ok(idx) = idx_s.parse::<usize>() {
+                return node
+                    .style
+                    .strokes
+                    .get(idx)
+                    .map(|s| s.dash.as_ref().map(|d| d.offset).unwrap_or(0.0))
+                    .unwrap_or(0.0);
+            }
+        }
+    }
     match prop {
         anim_prop::FRAME_X => match node.frame.x { Length::Px(v) => v, _ => 0.0 },
         anim_prop::FRAME_Y => match node.frame.y { Length::Px(v) => v, _ => 0.0 },
@@ -5593,7 +5826,64 @@ fn read_node_prop_value(node: &Node, prop: &str) -> f32 {
         anim_prop::STYLE_OPACITY => node.style.opacity,
         anim_prop::STYLE_CORNER_RADIUS => node.style.corners.radius[0],
         anim_prop::STYLE_STROKE_WIDTH => node.style.strokes.first().map(|s| s.width).unwrap_or(0.0),
-        anim_prop::SHAPE_MORPH_PROGRESS => node.morph.as_ref().map(|m| m.progress).unwrap_or(0.0),
+        anim_prop::STYLE_STROKE_DASH_OFFSET => node.style.strokes.first().map(|s| s.dash.as_ref().map(|d| d.offset).unwrap_or(0.0)).unwrap_or(0.0),
+        anim_prop::STYLE_SHADOW_BLUR => node.style.shadows.first().map(|s| s.blur).unwrap_or(0.0),
+        anim_prop::STYLE_SHADOW_OFFSET_X => node.style.shadows.first().map(|s| s.offset.x).unwrap_or(0.0),
+        anim_prop::STYLE_SHADOW_OFFSET_Y => node.style.shadows.first().map(|s| s.offset.y).unwrap_or(0.0),
+        anim_prop::STYLE_CROP_LEFT => node.style.crop.map(|c| c.left).unwrap_or(0.0),
+        anim_prop::STYLE_CROP_TOP => node.style.crop.map(|c| c.top).unwrap_or(0.0),
+        anim_prop::STYLE_CROP_RIGHT => node.style.crop.map(|c| c.right).unwrap_or(0.0),
+        anim_prop::STYLE_CROP_BOTTOM => node.style.crop.map(|c| c.bottom).unwrap_or(0.0),
+        anim_prop::STYLE_WARP_INTENSITY => node.style.warp.as_ref().map(|w| *w.intensity.fallback()).unwrap_or(0.0),
+        anim_prop::LAYOUT_GAP_X => node.layout.as_ref().map(|l| l.gap.x).unwrap_or(0.0),
+        anim_prop::LAYOUT_GAP_Y => node.layout.as_ref().map(|l| l.gap.y).unwrap_or(0.0),
+        anim_prop::AUDIO_VOLUME => node.audio.volume,
+        anim_prop::AUDIO_PAN => node.audio.pan,
+        anim_prop::MEDIA_SPEED => match &node.content {
+            Content::Video { speed, .. } | Content::Audio { speed, .. } => *speed as f32,
+            _ => 1.0,
+        },
+        anim_prop::PATH_TRIM_START => match &node.content {
+            Content::Shape { geometry: ShapeGeometry::Path { trim_start, .. }, .. } => *trim_start,
+            _ => 0.0,
+        },
+        anim_prop::PATH_TRIM_END => match &node.content {
+            Content::Shape { geometry: ShapeGeometry::Path { trim_end, .. }, .. } => *trim_end,
+            _ => 1.0,
+        },
+        anim_prop::PATH_TRIM_OFFSET => match &node.content {
+            Content::Shape { geometry: ShapeGeometry::Path { trim_offset, .. }, .. } => *trim_offset,
+            _ => 0.0,
+        },
+        anim_prop::SHAPE_MORPH_PROGRESS => node.content.shape_morph().map(|m| m.progress).unwrap_or(0.0),
+        anim_prop::POLYGON_INNER_RADIUS => match &node.content {
+            Content::Shape { geometry: ShapeGeometry::Polygon { inner_radius, .. }, .. } => inner_radius.unwrap_or(0.5),
+            _ => 0.5,
+        },
+        anim_prop::POLYGON_CORNER_ROUNDING => match &node.content {
+            Content::Shape { geometry: ShapeGeometry::Polygon { corner_rounding, .. }, .. } => *corner_rounding,
+            _ => 0.0,
+        },
+        anim_prop::TEXT_FONT_SIZE => match &node.content {
+            Content::Text(doc) => doc.font_size,
+            _ => 0.0,
+        },
+        anim_prop::TEXT_LETTER_SPACING => match &node.content {
+            Content::Text(doc) => doc.letter_spacing,
+            _ => 0.0,
+        },
+        anim_prop::TEXT_REVEAL => match &node.content {
+            Content::Text(_) => 1.0,
+            _ => 1.0,
+        },
+        anim_prop::TEXT_PATH_OFFSET => match &node.content {
+            Content::Text(doc) => doc.path.as_ref().map(|p| *p.start_offset.fallback()).unwrap_or(0.0),
+            _ => 0.0,
+        },
+        anim_prop::TEXT_PATH_BASELINE_OFFSET => match &node.content {
+            Content::Text(doc) => doc.path.as_ref().map(|p| *p.baseline_offset.fallback()).unwrap_or(0.0),
+            _ => 0.0,
+        },
         _ => 0.0,
     }
 }
@@ -5929,14 +6219,14 @@ mod transition_tests {
     #[test]
     fn upsert_transition_inherits_reel_clip_z_and_renders_above_clips() {
         let mut studio = StudioCore::new_reel();
-        let mut clip_a = Node::new("ClipA", Content::Shape(ShapeGeometry::Rect))
+        let mut clip_a = Node::new("ClipA", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::full())
             .with_timing(0.0, Some(3.0));
         clip_a.frame.z = 1000;
         clip_a.role = Some("reel_track_video".to_string());
         let aid = clip_a.id;
 
-        let mut clip_b = Node::new("ClipB", Content::Shape(ShapeGeometry::Rect))
+        let mut clip_b = Node::new("ClipB", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::full())
             .with_timing(3.0, Some(3.0));
         clip_b.frame.z = 1000;
@@ -5985,6 +6275,190 @@ mod transition_tests {
     }
 }
 
+
+fn collect_track_point_nodes<'a>(
+    node: &'a Node,
+    parent_abs_start: f64,
+    out: &mut Vec<(&'a Node, Uuid, f64)>,
+) {
+    let node_abs_start = parent_abs_start + node.timing.start;
+    for child in &node.children {
+        if child.role.as_deref() == Some("track_point") {
+            out.push((child, node.id, node_abs_start));
+        } else {
+            collect_track_point_nodes(child, node_abs_start, out);
+        }
+    }
+}
+
+fn track_node_to_motion_track(
+    tp: &Node,
+    source_node_id: Uuid,
+    parent_abs_start: f64,
+    sw: f32,
+    sh: f32,
+) -> rona_core::MotionTrack {
+    let cx = tp.frame.x.resolve(sw).unwrap_or(0.0) / sw;
+    let cy = tp.frame.y.resolve(sh).unwrap_or(0.0) / sh;
+    let hw = (tp.frame.width.resolve(sw, sw) / sw).max(0.001) * 0.5;
+    let hh = (tp.frame.height.resolve(sh, sh) / sh).max(0.001) * 0.5;
+    let reference_quad = rona_core::PlanarQuad {
+        tl: [cx - hw, cy - hh],
+        tr: [cx + hw, cy - hh],
+        br: [cx + hw, cy + hh],
+        bl: [cx - hw, cy + hh],
+    };
+    let reference_time = tp
+        .extras
+        .get("reference_time")
+        .and_then(Value::as_f64)
+        .unwrap_or(parent_abs_start);
+    let avg_conf = tp
+        .extras
+        .get("avg_confidence")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let attached_target_ids: Vec<Uuid> = tp
+        .extras
+        .get("attached_target_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut samples = Vec::new();
+    if let Some(tx) = tp.anim.tracks.get(anim_prop::FRAME_X) {
+        let ty = tp.anim.tracks.get(anim_prop::FRAME_Y);
+        let tsx = tp.anim.tracks.get(anim_prop::TRANSFORM_SCALE_X);
+        let tsy = tp.anim.tracks.get(anim_prop::TRANSFORM_SCALE_Y);
+        let trot = tp.anim.tracks.get(anim_prop::TRANSFORM_ROTATION);
+        for (idx, kf) in tx.keyframes.iter().enumerate() {
+            let local_t = kf.time;
+            let scx = kf.value.as_f32().unwrap_or(cx * sw) / sw;
+            let scy = ty
+                .and_then(|t| t.keyframes.get(idx))
+                .and_then(|k| k.value.as_f32())
+                .map(|v| v / sh)
+                .unwrap_or(cy);
+            let sx = tsx
+                .and_then(|t| t.keyframes.get(idx))
+                .and_then(|k| k.value.as_f32())
+                .unwrap_or(1.0);
+            let sy = tsy
+                .and_then(|t| t.keyframes.get(idx))
+                .and_then(|k| k.value.as_f32())
+                .unwrap_or(1.0);
+            let rot_deg = trot
+                .and_then(|t| t.keyframes.get(idx))
+                .and_then(|k| k.value.as_f32())
+                .unwrap_or(0.0);
+            let shw = hw * sx;
+            let shh = hh * sy;
+            let rad = rot_deg.to_radians();
+            let (sin_r, cos_r) = rad.sin_cos();
+            let rot_pt = |dx: f32, dy: f32| -> [f32; 2] {
+                [scx + dx * cos_r - dy * sin_r, scy + dx * sin_r + dy * cos_r]
+            };
+            let quad = rona_core::PlanarQuad {
+                tl: rot_pt(-shw, -shh),
+                tr: rot_pt(shw, -shh),
+                br: rot_pt(shw, shh),
+                bl: rot_pt(-shw, shh),
+            };
+            samples.push(rona_core::TrackSample {
+                time: parent_abs_start + local_t,
+                quad,
+                center: [scx, scy],
+                scale: [sx, sy],
+                rotation_deg: rot_deg,
+                confidence: avg_conf,
+            });
+        }
+    }
+
+    rona_core::MotionTrack {
+        id: tp.id,
+        name: tp.name.clone(),
+        source_node_id,
+        mode: rona_core::TrackMode::Point2D,
+        reference_time,
+        reference_quad,
+        samples,
+        attached_target_ids,
+    }
+}
+
+fn write_motion_track_to_node(
+    tp: &mut Node,
+    track: &rona_core::MotionTrack,
+    parent_abs_start: f64,
+    sw: f32,
+    sh: f32,
+) {
+    let ref_center = track.reference_quad.center();
+    tp.name = track.name.clone();
+    tp.role = Some("track_point".to_string());
+    tp.frame.x = Length::Px(ref_center[0] * sw);
+    tp.frame.y = Length::Px(ref_center[1] * sh);
+    tp.frame.width = SizeSpec::px((track.reference_quad.avg_width() * sw).max(1.0));
+    tp.frame.height = SizeSpec::px((track.reference_quad.avg_height() * sh).max(1.0));
+    tp.extras
+        .insert("reference_time".to_string(), json!(track.reference_time));
+    let avg_conf = if track.samples.is_empty() {
+        0.0
+    } else {
+        track.samples.iter().map(|s| s.confidence).sum::<f32>() / track.samples.len() as f32
+    };
+    tp.extras
+        .insert("avg_confidence".to_string(), json!(avg_conf));
+    tp.extras.insert(
+        "attached_target_ids".to_string(),
+        json!(track
+            .attached_target_ids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()),
+    );
+
+    if !track.samples.is_empty() {
+        let mut tx = rona_core::Track::new();
+        let mut ty = rona_core::Track::new();
+        let mut tsx = rona_core::Track::new();
+        let mut tsy = rona_core::Track::new();
+        let mut trot = rona_core::Track::new();
+        for s in &track.samples {
+            let local_t = (s.time - parent_abs_start).max(0.0);
+            tx.keyframes.push(TrackKeyframe::new(local_t, s.center[0] * sw));
+            ty.keyframes.push(TrackKeyframe::new(local_t, s.center[1] * sh));
+            tsx.keyframes.push(TrackKeyframe::new(local_t, s.scale[0]));
+            tsy.keyframes.push(TrackKeyframe::new(local_t, s.scale[1]));
+            trot.keyframes
+                .push(TrackKeyframe::new(local_t, s.rotation_deg));
+        }
+        tp.anim.tracks.insert(anim_prop::FRAME_X.to_string(), tx);
+        tp.anim.tracks.insert(anim_prop::FRAME_Y.to_string(), ty);
+        tp.anim
+            .tracks
+            .insert(anim_prop::TRANSFORM_SCALE_X.to_string(), tsx);
+        tp.anim
+            .tracks
+            .insert(anim_prop::TRANSFORM_SCALE_Y.to_string(), tsy);
+        tp.anim
+            .tracks
+            .insert(anim_prop::TRANSFORM_ROTATION.to_string(), trot);
+    } else {
+        tp.anim.tracks.remove(anim_prop::FRAME_X);
+        tp.anim.tracks.remove(anim_prop::FRAME_Y);
+        tp.anim.tracks.remove(anim_prop::TRANSFORM_SCALE_X);
+        tp.anim.tracks.remove(anim_prop::TRANSFORM_SCALE_Y);
+        tp.anim.tracks.remove(anim_prop::TRANSFORM_ROTATION);
+    }
+}
+
 #[cfg(test)]
 mod multipage_studio_tests {
     use super::*;
@@ -6006,62 +6480,192 @@ mod multipage_studio_tests {
         studio.session.scene.root.children.clear();
         studio.session.scene.root.children.push(p1_node);
 
-        // Add blank Page 2 (1920x1080)
+        // Add blank Page 2 (1920x1080) -> both pages are Group Nodes with role == "page"
         let idx2 = studio.add_page(Some("Banner".to_string()), Some(1920), Some(1080), false);
         assert_eq!(idx2, 1);
-        assert_eq!(studio.session.scene.pages.len(), 2);
-        assert_eq!(studio.session.scene.active_page_index, 1);
+        assert_eq!(studio.session.scene.page_nodes().len(), 2);
+        assert_eq!(studio.session.scene.active_page_index(), 1);
         assert_eq!(studio.session.scene.width, 1920);
         assert_eq!(studio.session.scene.height, 1080);
-        assert!(studio.session.scene.root.children.is_empty());
+        assert!(studio.session.scene.active_page_node().children.is_empty());
 
         // Add unique marker layer on Page 2
         let p2_node = Node::empty("P2 Only");
         let p2_node_id = p2_node.id;
-        studio.session.scene.root.children.push(p2_node);
+        studio
+            .session
+            .scene
+            .active_page_node_mut()
+            .children
+            .push(p2_node);
 
-        // Switch back to Page 1 -> layers stay isolated
+        // Switch back to Page 1 -> layers stay isolated inside each page Group Node
         studio.select_page(0).expect("select page 0");
         assert_eq!(studio.session.scene.width, 1080);
-        assert_eq!(studio.session.scene.root.children.len(), 1);
-        assert_eq!(studio.session.scene.root.children[0].id, p1_node_id);
+        assert_eq!(studio.session.scene.active_page_node().children.len(), 1);
+        assert_eq!(studio.session.scene.active_page_node().children[0].id, p1_node_id);
 
         // Duplicate Page 1 -> independent UUIDs
         let dup_idx = studio.duplicate_page(0).expect("duplicate page 0");
         assert_eq!(dup_idx, 1);
-        assert_eq!(studio.session.scene.pages.len(), 3);
-        assert_eq!(studio.session.scene.root.children.len(), 1);
-        assert_ne!(studio.session.scene.root.children[0].id, p1_node_id);
+        assert_eq!(studio.session.scene.page_nodes().len(), 3);
+        assert_eq!(studio.session.scene.active_page_node().children.len(), 1);
+        assert_ne!(studio.session.scene.active_page_node().children[0].id, p1_node_id);
 
         // Rename duplicated page
         studio
             .rename_page(1, "Cover Alt".to_string())
             .expect("rename page 1");
-        assert_eq!(studio.session.scene.pages[1].name, "Cover Alt");
+        assert_eq!(studio.session.scene.page_nodes()[1].name, "Cover Alt");
 
         // Move Banner (now at index 2) to index 0
         studio.move_page(2, 0).expect("move page 2 -> 0");
-        assert_eq!(studio.session.scene.pages[0].name, "Banner");
-        assert_eq!(studio.session.scene.active_page_index, 2);
+        assert_eq!(studio.session.scene.page_nodes()[0].name, "Banner");
+        assert_eq!(studio.session.scene.active_page_index(), 2);
 
-        // Export JSON syncs active page
+        // Export JSON stores pages purely as .page Group Nodes in root.children
         let json_str = studio.export_scene_json().expect("export_scene_json");
         let parsed: Value = serde_json::from_str(&json_str).expect("parse exported json");
-        assert_eq!(parsed["scene"]["pages"].as_array().unwrap().len(), 3);
-        assert_eq!(parsed["scene"]["pages"][0]["root"]["children"][0]["id"], p2_node_id.to_string());
+        assert!(parsed["scene"].get("pages").is_none());
+        let root_children = parsed["scene"]["root"]["children"].as_array().unwrap();
+        assert_eq!(root_children.len(), 3);
+        assert_eq!(root_children[0]["role"], "page");
+        assert_eq!(root_children[0]["children"][0]["id"], p2_node_id.to_string());
 
         // Delete Banner at index 0
         let next_active = studio.delete_page(0).expect("delete page 0");
-        assert_eq!(studio.session.scene.pages.len(), 2);
+        assert_eq!(studio.session.scene.page_nodes().len(), 2);
         assert_eq!(next_active, 1);
 
         // Undo restores Banner
         studio.undo().expect("undo delete_page");
-        assert_eq!(studio.session.scene.pages.len(), 3);
-        assert_eq!(studio.session.scene.pages[0].name, "Banner");
+        assert_eq!(studio.session.scene.page_nodes().len(), 3);
+        assert_eq!(studio.session.scene.page_nodes()[0].name, "Banner");
 
         // Redo deletes Banner again
         studio.redo().expect("redo delete_page");
-        assert_eq!(studio.session.scene.pages.len(), 2);
+        assert_eq!(studio.session.scene.page_nodes().len(), 2);
+    }
+
+    #[test]
+    fn track_point_syncs_dom_child_node_lifecycle() {
+        let mut studio = StudioCore::new_forma();
+        let mut video = Node::new(
+            "Main Clip",
+            Content::Video {
+                src: Bindable::Static(String::new()),
+                asset_id: Some(Uuid::new_v4()),
+                in_point: 0.0,
+                speed: 1.0,
+                reversed: false,
+                loop_media: false,
+                fit: MediaFit::Cover,
+                freeze_frame: None,
+            },
+        );
+        video.timing.start = 1.0;
+        let video_id = video.id;
+        studio.session.scene.root.children.push(video);
+
+        // 1. Create Track Point -> child node exists under video with role == "track_point"
+        let tp_id = studio
+            .create_motion_track(video_id, rona_core::TrackMode::Point2D, Some("Eye".into()))
+            .expect("create_motion_track");
+        let tp_node = studio
+            .session
+            .scene
+            .find_node(tp_id)
+            .expect("track point child node should exist in DOM tree");
+        assert_eq!(tp_node.name, "Eye");
+        assert_eq!(tp_node.role.as_deref(), Some("track_point"));
+
+        // 2. Set samples -> keyframes populated in local time (s.time - parent_start)
+        let q0 = rona_core::PlanarQuad::default_centered();
+        let mut q1 = q0;
+        for pt in [&mut q1.tl, &mut q1.tr, &mut q1.br, &mut q1.bl] { pt[0] += 0.1; pt[1] -= 0.05; }
+        studio
+            .set_motion_track_samples(
+                tp_id,
+                vec![
+                    rona_core::TrackSample {
+                        time: 1.0,
+                        quad: q0,
+                        center: q0.center(),
+                        scale: [1.0, 1.0],
+                        rotation_deg: 0.0,
+                        confidence: 0.99,
+                    },
+                    rona_core::TrackSample {
+                        time: 2.0,
+                        quad: q1,
+                        center: q1.center(),
+                        scale: [1.0, 1.0],
+                        rotation_deg: 0.0,
+                        confidence: 0.98,
+                    },
+                ],
+            )
+            .expect("set_motion_track_samples");
+        let tp_node = studio.session.scene.find_node(tp_id).unwrap();
+        let tx = tp_node.anim.tracks.get(anim_prop::FRAME_X).expect("frame.x keyframes");
+        assert_eq!(tx.keyframes.len(), 2);
+        assert!((tx.keyframes[0].time - 0.0).abs() < 1e-6);
+        assert!((tx.keyframes[1].time - 1.0).abs() < 1e-6);
+
+        // 3. Rename via patch_node -> single source of truth on the .track_point Node
+        studio
+            .update_node(&tp_id.to_string(), &json!({ "name": "LeftEye" }))
+            .expect("patch_node rename");
+        assert_eq!(studio.get_motion_track_spec(tp_id).unwrap().name, "LeftEye");
+
+        // 4. Delete Track Point -> removes DOM child node (and therefore the track)
+        studio.delete_motion_track(tp_id).expect("delete_motion_track");
+        assert!(studio.get_motion_track_spec(tp_id).is_none());
+        assert!(studio.session.scene.find_node(tp_id).is_none());
+    }
+
+    #[test]
+    fn toggle_prop_keyframe_supports_extended_float_and_color_props() {
+        let mut studio = StudioCore::new_forma();
+        let mut rect = Node::new("MorphBox", Content::shape(ShapeGeometry::Rect));
+        rect.style.fills.push(Bindable::Static(Paint::solid("#3B82F6")));
+        rect.style.strokes.push(StrokeSpec::solid("#FFFFFF", 4.0));
+        rect.style.strokes[0].dash = Some(rona_core::DashSpec { pattern: vec![8.0, 4.0], offset: 12.0 });
+        let rect_id = rect.id;
+        studio.session.scene.root.children.push(rect);
+
+        studio
+            .toggle_prop_keyframe(&rect_id.to_string(), anim_prop::STYLE_FILL, None)
+            .expect("toggle style.fill");
+        studio
+            .toggle_prop_keyframe(&rect_id.to_string(), anim_prop::STYLE_STROKE, None)
+            .expect("toggle style.stroke");
+        studio
+            .toggle_prop_keyframe(
+                &rect_id.to_string(),
+                anim_prop::STYLE_STROKE_DASH_OFFSET,
+                None,
+            )
+            .expect("toggle style.stroke_dash_offset");
+
+        let n = studio.session.scene.find_node(rect_id).unwrap();
+        assert!(matches!(
+            n.anim.tracks.get(anim_prop::STYLE_FILL).unwrap().keyframes[0].value,
+            rona_core::anim::AnimValue::Color(_)
+        ));
+        assert!(matches!(
+            n.anim.tracks.get(anim_prop::STYLE_STROKE).unwrap().keyframes[0].value,
+            rona_core::anim::AnimValue::Color(_)
+        ));
+        assert_eq!(
+            n.anim
+                .tracks
+                .get(anim_prop::STYLE_STROKE_DASH_OFFSET)
+                .unwrap()
+                .keyframes[0]
+                .value
+                .as_f32(),
+            Some(12.0)
+        );
     }
 }

@@ -45,21 +45,8 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-/// Spesifikasi satu halaman (page/artboard) di dalam dokumen multipage `Scene`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PageSpec {
-    pub id: Uuid,
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bg_hex: Option<String>,
-    pub root: Node,
-}
+/// Role konvensi untuk Group `Node` yang bertindak sebagai halaman (artboard/page) di `scene.root.children`.
+pub const PAGE_ROLE: &str = "page";
 
 fn default_audio_volume() -> f32 {
     1.0
@@ -415,8 +402,6 @@ pub struct Node {
     #[serde(default)]
     pub content: Content,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub morph: Option<crate::morph::ShapeMorph>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Node>,
@@ -440,7 +425,6 @@ impl Node {
             audio: Audio::default(),
             anim: Animation::default(),
             content,
-            morph: None,
             script: None,
             children: Vec::new(),
             extras: HashMap::new(),
@@ -544,12 +528,6 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputDef>,
     pub root: Node,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pages: Vec<PageSpec>,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub active_page_index: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tracks: Vec<crate::tracker::MotionTrack>,
 }
 
 fn default_scene_w() -> u32 {
@@ -582,39 +560,142 @@ impl Scene {
             fonts: Vec::new(),
             inputs: Vec::new(),
             root,
-            pages: Vec::new(),
-            active_page_index: 0,
-            tracks: Vec::new(),
         }
     }
 
-    /// Jika `pages` masih kosong, snapshot `root`/`width`/`height`/`bg_hex` aktif sebagai Page 1.
-    pub fn ensure_pages_initialized(&mut self, active_bg_hex: Option<String>) {
-        if self.pages.is_empty() {
-            self.pages.push(PageSpec {
-                id: Uuid::new_v4(),
-                name: "Page 1".to_string(),
-                width: self.width,
-                height: self.height,
-                bg_hex: active_bg_hex,
-                root: self.root.clone(),
-            });
-            self.active_page_index = 0;
-        } else if self.active_page_index >= self.pages.len() {
-            self.active_page_index = self.pages.len() - 1;
+    /// Mengembalikan semua Group `Node` halaman (`role == "page"`) pada `root.children`.
+    pub fn page_nodes(&self) -> Vec<&Node> {
+        self.root
+            .children
+            .iter()
+            .filter(|c| c.role.as_deref() == Some(PAGE_ROLE))
+            .collect()
+    }
+
+    /// Apakah dokumen sudah memakai mode multi-page berbasis Group `Node` (`role == "page"`).
+    pub fn has_pages(&self) -> bool {
+        self.root
+            .children
+            .iter()
+            .any(|c| c.role.as_deref() == Some(PAGE_ROLE))
+    }
+
+    /// Jumlah halaman efektif (minimal 1 untuk dokumen single-page).
+    pub fn page_count(&self) -> usize {
+        let n = self
+            .root
+            .children
+            .iter()
+            .filter(|c| c.role.as_deref() == Some(PAGE_ROLE))
+            .count();
+        n.max(1)
+    }
+
+    /// Indeks halaman aktif (halaman `.page` pertama yang `visible == true`, default `0`).
+    pub fn active_page_index(&self) -> usize {
+        self.root
+            .children
+            .iter()
+            .filter(|c| c.role.as_deref() == Some(PAGE_ROLE))
+            .position(|c| c.visible)
+            .unwrap_or(0)
+    }
+
+    /// Referensi ke container aktif: Group `.page` yang aktif jika multi-page, atau `&self.root`.
+    pub fn active_page_node(&self) -> &Node {
+        if self.has_pages() {
+            let idx = self.active_page_index();
+            self.root
+                .children
+                .iter()
+                .filter(|c| c.role.as_deref() == Some(PAGE_ROLE))
+                .nth(idx)
+                .unwrap_or(&self.root)
+        } else {
+            &self.root
         }
     }
 
-    /// Menulis ulang `root`/`width`/`height`/`bg_hex` aktif kembali ke `pages[active_page_index]` bila `pages` tidak kosong.
-    pub fn sync_active_page(&mut self, active_bg_hex: Option<String>) {
-        if let Some(page) = self.pages.get_mut(self.active_page_index) {
-            page.width = self.width;
-            page.height = self.height;
-            if active_bg_hex.is_some() {
-                page.bg_hex = active_bg_hex;
+    /// Referensi mutable ke container aktif: Group `.page` yang aktif jika multi-page, atau `&mut self.root`.
+    pub fn active_page_node_mut(&mut self) -> &mut Node {
+        if self.has_pages() {
+            let idx = self.active_page_index();
+            let pos = self
+                .root
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.role.as_deref() == Some(PAGE_ROLE))
+                .nth(idx)
+                .map(|(i, _)| i);
+            if let Some(i) = pos {
+                return &mut self.root.children[i];
             }
-            page.root = self.root.clone();
         }
+        &mut self.root
+    }
+
+    /// Membungkus isi `root.children` menjadi Group `"Page 1"` (`role = "page"`) bila belum multi-page.
+    pub fn ensure_page_groups(&mut self, active_bg_hex: Option<&str>) {
+        if self.has_pages() {
+            return;
+        }
+        let existing_children = std::mem::take(&mut self.root.children);
+        let mut page1 = Node::empty("Page 1").with_role(PAGE_ROLE);
+        page1.frame = Frame::sized(self.width as f32, self.height as f32);
+        page1.style.clip_content = true;
+        page1.visible = true;
+        if let Some(bg) = active_bg_hex.filter(|s| !s.trim().is_empty()) {
+            page1
+                .extras
+                .insert("bg_hex".to_string(), serde_json::Value::String(bg.to_string()));
+        }
+        page1.children = existing_children;
+        self.root.children.push(page1);
+    }
+
+    /// Mengaktifkan halaman `.page` pada `index` (hanya halaman tersebut yang `visible = true`),
+    /// menyelaraskan dimensi `Scene` dari `frame` halaman, dan mengembalikan `bg_hex` halaman bila ada.
+    pub fn set_active_page(&mut self, index: usize) -> Result<Option<String>, String> {
+        let page_indices: Vec<usize> = self
+            .root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.role.as_deref() == Some(PAGE_ROLE))
+            .map(|(i, _)| i)
+            .collect();
+        if page_indices.is_empty() {
+            if index == 0 {
+                return Ok(None);
+            }
+            return Err(format!("Indeks halaman {index} di luar batas (0..1)"));
+        }
+        if index >= page_indices.len() {
+            return Err(format!(
+                "Indeks halaman {index} di luar batas (0..{})",
+                page_indices.len()
+            ));
+        }
+        let mut selected_bg = None;
+        for (p_idx, &child_i) in page_indices.iter().enumerate() {
+            let is_active = p_idx == index;
+            let node = &mut self.root.children[child_i];
+            node.visible = is_active;
+            if is_active {
+                let w = node.frame.width.resolve(self.width as f32, self.width as f32).round().max(1.0) as u32;
+                let h = node.frame.height.resolve(self.height as f32, self.height as f32).round().max(1.0) as u32;
+                self.width = w;
+                self.height = h;
+                self.root.frame = Frame::sized(w as f32, h as f32);
+                selected_bg = node
+                    .extras
+                    .get("bg_hex")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+        Ok(selected_bg)
     }
 
     /// Mengkloning pohon `Node` secara rekursif dengan `Uuid::new_v4()` baru pada setiap node & anak.
@@ -647,62 +728,44 @@ mod multipage_tests {
     use super::*;
 
     #[test]
-    fn scene_multipage_roundtrip_and_sync() {
+    fn scene_group_pages_roundtrip_and_switching() {
         let mut scene = Scene::new("Deck", 1080, 1080, 30);
         let child1 = Node::empty("Layer A");
         let child1_id = child1.id;
         scene.root.children.push(child1);
 
-        // Ensure initializes Page 1 from active root
-        scene.ensure_pages_initialized(Some("#18181C".to_string()));
-        assert_eq!(scene.pages.len(), 1);
-        assert_eq!(scene.active_page_index, 0);
-        assert_eq!(scene.pages[0].name, "Page 1");
-        assert_eq!(scene.pages[0].width, 1080);
-        assert_eq!(scene.pages[0].height, 1080);
-        assert_eq!(scene.pages[0].bg_hex.as_deref(), Some("#18181C"));
-        assert_eq!(scene.pages[0].root.children.len(), 1);
+        // Wrap single-page children into Group Node with role="page"
+        scene.ensure_page_groups(Some("#18181C"));
+        assert!(scene.has_pages());
+        assert_eq!(scene.page_count(), 1);
+        assert_eq!(scene.active_page_index(), 0);
+        assert_eq!(scene.page_nodes()[0].name, "Page 1");
+        assert_eq!(scene.page_nodes()[0].children.len(), 1);
 
-        // Add Page 2 via clone_node_with_new_ids
-        let dup_root = Scene::clone_node_with_new_ids(&scene.root);
-        assert_ne!(dup_root.id, scene.root.id);
-        assert_ne!(dup_root.children[0].id, child1_id);
-        scene.pages.push(PageSpec {
-            id: Uuid::new_v4(),
-            name: "Page 2".to_string(),
-            width: 1920,
-            height: 1080,
-            bg_hex: Some("#000000".to_string()),
-            root: dup_root,
-        });
+        // Add Page 2 as another Group Node with role="page"
+        let mut page2 = Scene::clone_node_with_new_ids(scene.page_nodes()[0]);
+        assert_ne!(page2.id, scene.page_nodes()[0].id);
+        assert_ne!(page2.children[0].id, child1_id);
+        page2.name = "Page 2".to_string();
+        page2.frame = Frame::sized(1920.0, 1080.0);
+        page2.extras.insert("bg_hex".to_string(), serde_json::json!("#000000"));
+        scene.root.children.push(page2);
 
-        // Mutate active page and sync
-        scene.root.children.push(Node::empty("Layer B"));
-        scene.sync_active_page(Some("#222226".to_string()));
-        assert_eq!(scene.pages[0].root.children.len(), 2);
-        assert_eq!(scene.pages[0].bg_hex.as_deref(), Some("#222226"));
-        assert_eq!(scene.pages[1].root.children.len(), 1);
+        let bg = scene.set_active_page(1).expect("switch to page 2");
+        assert_eq!(bg.as_deref(), Some("#000000"));
+        assert_eq!(scene.active_page_index(), 1);
+        assert_eq!(scene.width, 1920);
+        assert_eq!(scene.height, 1080);
+        assert!(!scene.page_nodes()[0].visible);
+        assert!(scene.page_nodes()[1].visible);
 
-        // Roundtrip JSON
-        let json = serde_json::to_string(&scene).expect("serialize scene");
-        let decoded: Scene = serde_json::from_str(&json).expect("deserialize scene");
-        assert_eq!(decoded, scene);
-    }
-
-    #[test]
-    fn scene_backwards_compat_without_pages_field() {
-        let mut legacy_scene = Scene::new("Legacy", 800, 600, 30);
-        legacy_scene.root.children.push(Node::empty("Only Layer"));
-        let mut val = serde_json::to_value(&legacy_scene).expect("to_value");
-        let obj = val.as_object_mut().expect("object");
+        // Roundtrip JSON: zero PageSpec / pages / active_page_index / tracks fields
+        let val = serde_json::to_value(&scene).expect("to_value");
+        let obj = val.as_object().expect("object");
         assert!(!obj.contains_key("pages"));
         assert!(!obj.contains_key("active_page_index"));
-
-        let decoded: Scene = serde_json::from_value(val).expect("deserialize legacy");
-        assert!(decoded.pages.is_empty());
-        assert_eq!(decoded.active_page_index, 0);
-        assert_eq!(decoded.width, 800);
-        assert_eq!(decoded.height, 600);
-        assert_eq!(decoded.root.children.len(), 1);
+        assert!(!obj.contains_key("tracks"));
+        let decoded: Scene = serde_json::from_value(val).expect("deserialize scene");
+        assert_eq!(decoded, scene);
     }
 }

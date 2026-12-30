@@ -763,7 +763,7 @@ mod tests {
 
     fn make_sample_shape_item(geom: ShapeGeometry) -> RenderItem {
         let mut scene = Scene::new("test", 1920, 1080, 30);
-        scene.root.children.push(Node::new("Badge", Content::Shape(geom)));
+        scene.root.children.push(Node::new("Badge", Content::shape(geom)));
         let plan = evaluate_scene(&scene, 0.0, &EvalContext::default());
         plan.items.into_iter().find(|it| matches!(it.content, ResolvedContent::Shape(_))).expect("evaluated shape item")
     }

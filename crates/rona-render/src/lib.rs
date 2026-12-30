@@ -194,7 +194,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn scene_v1_svg_export_renders_shape_and_text() {
-        let mut bg = Node::new("BG", Content::Shape(ShapeGeometry::Rect));
+        let mut bg = Node::new("BG", Content::shape(ShapeGeometry::Rect));
         bg.frame = Frame::sized(320.0, 180.0);
         bg.style.fills.push(Bindable::Static(Paint::solid("#102030")));
 
@@ -219,7 +219,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             return;
         };
 
-        let mut bg = Node::new("BG", Content::Shape(ShapeGeometry::Rect));
+        let mut bg = Node::new("BG", Content::shape(ShapeGeometry::Rect));
         bg.frame = Frame::sized(64.0, 64.0);
         bg.style.fills.push(Bindable::Static(Paint::solid("#804020")));
 
@@ -265,7 +265,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             return;
         };
 
-        let mut mask_node = Node::new("CircleMask", Content::Shape(ShapeGeometry::Ellipse));
+        let mut mask_node = Node::new("CircleMask", Content::shape(ShapeGeometry::Ellipse));
         mask_node.frame = Frame::rect(16.0, 16.0, 32.0, 32.0);
         mask_node
             .style
@@ -273,7 +273,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .push(Bindable::Static(Paint::solid("#FFFFFF")));
         let mask_id = mask_node.id;
 
-        let mut target = Node::new("Target", Content::Shape(ShapeGeometry::Rect));
+        let mut target = Node::new("Target", Content::shape(ShapeGeometry::Rect));
         target.frame = Frame::sized(64.0, 64.0);
         target
             .style
@@ -342,14 +342,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         // Regresi Z-index Reel: meski target_a & target_b memiliki frame.z lebih besar dari node
         // Transition (mis. klip lama REEL_Z_VIDEO = 1000 sementara transisi z = 0), target klip
         // tidak boleh digambar ulang menimpa hasil transisi.
-        let mut clip_a = Node::new("ClipRed", Content::Shape(ShapeGeometry::Rect))
+        let mut clip_a = Node::new("ClipRed", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::full())
             .with_timing(0.0, Some(2.0));
         clip_a.frame.z = 1000;
         clip_a.style.fills = vec![rona_core::Bindable::Static(Paint::solid("#FF0000"))];
         let id_a = clip_a.id;
 
-        let mut clip_b = Node::new("ClipBlue", Content::Shape(ShapeGeometry::Rect))
+        let mut clip_b = Node::new("ClipBlue", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::full())
             .with_timing(2.0, Some(2.0));
         clip_b.frame.z = 1000;

@@ -31,24 +31,69 @@ pub(super) fn resolve_style(
             fills[0] = Paint::Solid(anim_color.clone());
         }
     }
+    for (i, fill) in fills.iter_mut().enumerate() {
+        if let Some(c) = anim.get_color(&format!("style.fills.{i}")) {
+            *fill = Paint::Solid(c.clone());
+        }
+    }
 
     let anim_stroke_w = anim.get_f32(prop::STYLE_STROKE_WIDTH);
+    let anim_stroke_c = anim.get_color(prop::STYLE_STROKE);
+    let anim_dash_off = anim.get_f32(prop::STYLE_STROKE_DASH_OFFSET);
     let strokes: Vec<ResolvedStroke> = style
         .strokes
         .iter()
         .enumerate()
-        .map(|(i, s)| resolve_stroke(s, inputs, if i == 0 { anim_stroke_w } else { None }))
+        .map(|(i, s)| {
+            let w_ov = anim
+                .get_f32(&format!("style.strokes.{i}.width"))
+                .or(if i == 0 { anim_stroke_w } else { None });
+            let c_ov = anim
+                .get_color(&format!("style.strokes.{i}.color"))
+                .or(if i == 0 { anim_stroke_c } else { None });
+            let d_ov = anim
+                .get_f32(&format!("style.strokes.{i}.dash_offset"))
+                .or(if i == 0 { anim_dash_off } else { None });
+            resolve_stroke(s, inputs, w_ov, c_ov, d_ov)
+        })
         .collect();
 
+    let anim_sh_color = anim.get_color(prop::STYLE_SHADOW_COLOR);
+    let anim_sh_blur = anim.get_f32(prop::STYLE_SHADOW_BLUR);
+    let anim_sh_ox = anim.get_f32(prop::STYLE_SHADOW_OFFSET_X);
+    let anim_sh_oy = anim.get_f32(prop::STYLE_SHADOW_OFFSET_Y);
     let shadows: Vec<ResolvedShadow> = style
         .shadows
         .iter()
-        .map(|sh| ResolvedShadow {
-            inset: sh.inset,
-            color: sh.color.resolve_color(inputs),
-            offset: sh.offset,
-            blur: sanitize_non_neg(sh.blur),
-            spread: sanitize_f32(sh.spread),
+        .enumerate()
+        .map(|(i, sh)| {
+            let color = if i == 0 {
+                anim_sh_color.cloned().unwrap_or_else(|| sh.color.resolve_color(inputs))
+            } else {
+                sh.color.resolve_color(inputs)
+            };
+            let blur = if i == 0 {
+                anim_sh_blur.unwrap_or(sh.blur)
+            } else {
+                sh.blur
+            };
+            let ox = if i == 0 {
+                anim_sh_ox.unwrap_or(sh.offset.x)
+            } else {
+                sh.offset.x
+            };
+            let oy = if i == 0 {
+                anim_sh_oy.unwrap_or(sh.offset.y)
+            } else {
+                sh.offset.y
+            };
+            ResolvedShadow {
+                inset: sh.inset,
+                color,
+                offset: Vec2::new(sanitize_f32(ox), sanitize_f32(oy)),
+                blur: sanitize_non_neg(blur),
+                spread: sanitize_f32(sh.spread),
+            }
         })
         .collect();
 
@@ -56,6 +101,27 @@ pub(super) fn resolve_style(
     if let Some(r) = anim.get_f32(prop::STYLE_CORNER_RADIUS) {
         corners.radius = [sanitize_non_neg(r); 4];
     }
+
+    let anim_crop_l = anim.get_f32(prop::STYLE_CROP_LEFT);
+    let anim_crop_t = anim.get_f32(prop::STYLE_CROP_TOP);
+    let anim_crop_r = anim.get_f32(prop::STYLE_CROP_RIGHT);
+    let anim_crop_b = anim.get_f32(prop::STYLE_CROP_BOTTOM);
+    let crop = if style.crop.is_some()
+        || anim_crop_l.is_some()
+        || anim_crop_t.is_some()
+        || anim_crop_r.is_some()
+        || anim_crop_b.is_some()
+    {
+        let base = style.crop.unwrap_or_default();
+        Some(crate::primitives::Edges {
+            left: sanitize_f32(anim_crop_l.unwrap_or(base.left)).clamp(0.0, 0.99),
+            top: sanitize_f32(anim_crop_t.unwrap_or(base.top)).clamp(0.0, 0.99),
+            right: sanitize_f32(anim_crop_r.unwrap_or(base.right)).clamp(0.0, 0.99),
+            bottom: sanitize_f32(anim_crop_b.unwrap_or(base.bottom)).clamp(0.0, 0.99),
+        })
+    } else {
+        None
+    };
 
     ResolvedStyle {
         opacity: effective_opacity,
@@ -65,10 +131,10 @@ pub(super) fn resolve_style(
         shadows,
         corners,
         clip_content: style.clip_content,
-        crop: style.crop,
+        crop,
         warp: style.warp.as_ref().filter(|w| w.is_valid()).map(|w| {
             let intensity = sanitize_f32(
-                anim.get_f32("style.warp.intensity")
+                anim.get_f32(prop::STYLE_WARP_INTENSITY)
                     .unwrap_or_else(|| w.intensity.resolve_f32(inputs)),
             );
             ResolvedWarpMesh {
@@ -85,14 +151,24 @@ fn resolve_stroke(
     s: &StrokeSpec,
     inputs: &HashMap<String, Value>,
     width_override: Option<f32>,
+    color_override: Option<&Color>,
+    dash_offset_override: Option<f32>,
 ) -> ResolvedStroke {
+    let mut dash = s.dash.clone();
+    if let Some(off) = dash_offset_override {
+        if let Some(ref mut d) = dash {
+            d.offset = sanitize_f32(off);
+        }
+    }
     ResolvedStroke {
-        paint: s.paint.resolve_paint(inputs),
+        paint: color_override
+            .map(|c| Paint::Solid(c.clone()))
+            .unwrap_or_else(|| s.paint.resolve_paint(inputs)),
         width: sanitize_non_neg(width_override.unwrap_or(s.width)),
         line_cap: s.line_cap,
         line_join: s.line_join,
         miter_limit: sanitize_non_neg(s.miter_limit),
-        dash: s.dash.clone(),
+        dash,
         align: s.align,
     }
 }
@@ -131,7 +207,7 @@ pub(super) fn resolve_shape(
                             .clamp(0.0, 1.0),
                         sanitize_f32(anim.get_f32(prop::PATH_TRIM_END).unwrap_or(*trim_end))
                             .clamp(0.0, 1.0),
-                        sanitize_f32(*trim_offset),
+                        sanitize_f32(anim.get_f32(prop::PATH_TRIM_OFFSET).unwrap_or(*trim_offset)),
                         *fill_rule,
                     ),
                     other => (
@@ -153,7 +229,7 @@ pub(super) fn resolve_shape(
                 for tgt in &m.targets {
                     if let Some(src_id) = tgt.source_node_id {
                         if let Some(ref_node) = scene.find_node(src_id) {
-                            if let crate::content::Content::Shape(ref_geom) = &ref_node.content {
+                            if let crate::content::Content::Shape { geometry: ref_geom, .. } = &ref_node.content {
                                 let (td, tvb) = match ref_geom {
                                     ShapeGeometry::Path { d, view_box, .. } => {
                                         (d.resolve(inputs), *view_box)
@@ -207,8 +283,14 @@ pub(super) fn resolve_shape(
             corner_rounding,
         } => ResolvedShapeGeometry::Polygon {
             sides: (*sides).max(3),
-            inner_radius: *inner_radius,
-            corner_rounding: sanitize_non_neg(*corner_rounding),
+            inner_radius: anim
+                .get_f32(prop::POLYGON_INNER_RADIUS)
+                .map(|v| sanitize_f32(v).clamp(0.05, 0.99))
+                .or(*inner_radius),
+            corner_rounding: sanitize_non_neg(
+                anim.get_f32(prop::POLYGON_CORNER_ROUNDING)
+                    .unwrap_or(*corner_rounding),
+            ),
         },
         ShapeGeometry::Line { from, to } => ResolvedShapeGeometry::Line {
             from: *from,
@@ -229,7 +311,7 @@ pub(super) fn resolve_shape(
                 .clamp(0.0, 1.0),
             trim_end: sanitize_f32(anim.get_f32(prop::PATH_TRIM_END).unwrap_or(*trim_end))
                 .clamp(0.0, 1.0),
-            trim_offset: sanitize_f32(*trim_offset),
+            trim_offset: sanitize_f32(anim.get_f32(prop::PATH_TRIM_OFFSET).unwrap_or(*trim_offset)),
             fill_rule: *fill_rule,
             network: network.clone(),
         },
@@ -293,7 +375,7 @@ pub(super) fn resolve_text_doc(
             let mut stroke = sp
                 .stroke
                 .as_ref()
-                .map(|st| resolve_stroke(st, inputs, None))
+                .map(|st| resolve_stroke(st, inputs, None, None, None))
                 .or_else(|| default_stroke.clone());
             let mut highlight = sp.highlight.as_ref().map(|c| Paint::Solid(c.clone()));
             let mut background = None;
@@ -357,7 +439,7 @@ pub(super) fn resolve_text_doc(
                         strikethrough = st;
                     }
                     if let Some(ref st) = act.stroke {
-                        stroke = Some(resolve_stroke(st, inputs, None));
+                        stroke = Some(resolve_stroke(st, inputs, None, None, None));
                     }
                     if let Some(ref sh) = act.shadow {
                         drop_shadow = Some(ResolvedShadow {
@@ -413,11 +495,11 @@ pub(super) fn resolve_text_doc(
         path: doc.path.as_ref().filter(|p| !p.d.trim().is_empty()).map(|p| ResolvedTextPath {
             d: p.d.clone(),
             start_offset: sanitize_f32(
-                anim.get_f32("text.path.offset")
+                anim.get_f32(prop::TEXT_PATH_OFFSET).or_else(|| anim.get_f32("text.path.offset"))
                     .unwrap_or_else(|| p.start_offset.resolve_f32(inputs)),
             ),
             baseline_offset: sanitize_f32(
-                anim.get_f32("text.path.baseline_offset")
+                anim.get_f32(prop::TEXT_PATH_BASELINE_OFFSET).or_else(|| anim.get_f32("text.path.baseline_offset"))
                     .unwrap_or_else(|| p.baseline_offset.resolve_f32(inputs)),
             ),
             align: p.align,

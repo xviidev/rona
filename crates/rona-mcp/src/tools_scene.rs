@@ -22,7 +22,7 @@ use crate::RonaMcpSession;
 fn collect_node_summary(node: &Node, depth: usize, out: &mut Vec<Value>) {
     let kind = match &node.content {
         Content::Empty => "empty",
-        Content::Shape(_) => "shape",
+        Content::Shape { .. } => "shape",
         Content::Text(_) => "text",
         Content::Image { .. } => "image",
         Content::Video { .. } => "video",
@@ -200,9 +200,9 @@ impl RonaMcpSession {
             .to_ascii_lowercase();
 
         let content = match kind.as_str() {
-            "rect" | "shape" => Content::Shape(ShapeGeometry::Rect),
-            "ellipse" | "circle" => Content::Shape(ShapeGeometry::Ellipse),
-            "polygon" => Content::Shape(ShapeGeometry::Polygon {
+            "rect" | "shape" => Content::shape(ShapeGeometry::Rect),
+            "ellipse" | "circle" => Content::shape(ShapeGeometry::Ellipse),
+            "polygon" => Content::shape(ShapeGeometry::Polygon {
                 sides: args.get("sides").and_then(Value::as_u64).unwrap_or(6) as u32,
                 inner_radius: args
                     .get("inner_radius")
@@ -213,7 +213,7 @@ impl RonaMcpSession {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0) as f32,
             }),
-            "path" => Content::Shape(ShapeGeometry::Path {
+            "path" => Content::shape(ShapeGeometry::Path {
                 d: Bindable::Static(
                     args.get("d")
                         .and_then(Value::as_str)
@@ -431,11 +431,21 @@ impl RonaMcpSession {
                 .get("time")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| "Keyframe missing 'time'".to_string())?;
-            let val = kf
+            let raw_val = kf
                 .get("value")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| "Keyframe missing numeric 'value'".to_string())?
-                as f32;
+                .ok_or_else(|| "Keyframe missing 'value'".to_string())?;
+            let anim_val = if let Some(n) = raw_val.as_f64() {
+                AnimValue::Float(n as f32)
+            } else if let Some(s) = raw_val.as_str() {
+                let hex = s.trim();
+                if hex.starts_with('#') {
+                    AnimValue::Color(rona_core::Color::hex(hex))
+                } else {
+                    return Err(format!("Unsupported string keyframe value '{s}' (expected #hex color)"));
+                }
+            } else {
+                return Err("Keyframe 'value' must be a number or #hex color string".to_string());
+            };
             let easing = kf
                 .get("easing")
                 .cloned()
@@ -445,7 +455,7 @@ impl RonaMcpSession {
                         .or_else(|| serde_json::from_value::<EasingKind>(v).ok())
                 })
                 .unwrap_or_else(rona_base::presets::easing::ease_in_out);
-            kfs.push(TrackKeyframe::new(time, AnimValue::Float(val)).with_easing(easing));
+            kfs.push(TrackKeyframe::new(time, anim_val).with_easing(easing));
         }
 
         let node = find_node_by_id_mut(&mut self.scene.root, id)

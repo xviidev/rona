@@ -1855,7 +1855,7 @@ mod tests {
         };
 
         // Transform mode
-        let mut node_t = Node::new("Sticker", Content::Shape(ShapeGeometry::Rect))
+        let mut node_t = Node::new("Sticker", Content::shape(ShapeGeometry::Rect))
             .with_frame(crate::scene::Frame::rect(520.0, 480.0, 100.0, 100.0));
         apply_track_to_node(
             &track,
@@ -1877,7 +1877,7 @@ mod tests {
         assert!((x0 - 520.0).abs() < 1e-3);
 
         // CornerPin mode
-        let mut node_cp = Node::new("Screen", Content::Shape(ShapeGeometry::Rect))
+        let mut node_cp = Node::new("Screen", Content::shape(ShapeGeometry::Rect))
             .with_frame(crate::scene::Frame::rect(0.0, 0.0, 200.0, 200.0));
         apply_track_to_node(
             &track,

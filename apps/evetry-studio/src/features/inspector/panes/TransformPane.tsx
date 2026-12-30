@@ -442,20 +442,6 @@ export function TransformPane({
           )}
         </PanelGroup>
 
-        {mode === "reel" && (
-          <PanelGroup title="Proxy">
-            <SelectRow
-              label="Resolution"
-              value={state.scene.proxy_quality ?? "off"}
-              options={[
-                { value: "off", label: "Off (Original)" },
-                { value: "half", label: "Half (1/2)" },
-                { value: "quarter", label: "Quarter (1/4)" },
-              ]}
-              onChange={(v) => onUpdateScene({ proxy_quality: v })}
-            />
-          </PanelGroup>
-        )}
       </div>
     );
   }

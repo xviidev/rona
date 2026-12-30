@@ -970,7 +970,7 @@ mod warp_and_path_tests {
 
     #[test]
     fn evaluate_scene_expands_local_bounds_to_match_style_warp() {
-        let mut node = Node::new("WarpedBox", crate::content::Content::Shape(crate::content::ShapeGeometry::Rect))
+        let mut node = Node::new("WarpedBox", crate::content::Content::shape(crate::content::ShapeGeometry::Rect))
             .with_frame(crate::scene::Frame::rect(100.0, 200.0, 400.0, 100.0))
             .with_timing(0.0, Some(5.0));
         let mut mesh = WarpMesh::identity(4, 4);

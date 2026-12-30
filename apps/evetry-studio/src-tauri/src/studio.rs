@@ -1402,10 +1402,23 @@ fn collect_audio_clips(
     media: &StudioMediaStore,
     out: &mut Vec<AudioTrackClip>,
 ) {
+    collect_audio_clips_inner(node, parent_start_sec, 1.0, 0.0, media, out);
+}
+
+fn collect_audio_clips_inner(
+    node: &Node,
+    parent_start_sec: f64,
+    parent_vol: f32,
+    parent_pan: f32,
+    media: &StudioMediaStore,
+    out: &mut Vec<AudioTrackClip>,
+) {
     if !node.visible || node.audio.muted {
         return;
     }
     let abs_start = parent_start_sec + node.timing.start;
+    let combined_vol = (parent_vol * node.audio.volume).clamp(0.0, 4.0);
+    let combined_pan = (parent_pan + node.audio.pan).clamp(-1.0, 1.0);
     let media_info = match &node.content {
         Content::Audio {
             asset_id: Some(aid),
@@ -1425,14 +1438,31 @@ fn collect_audio_clips(
         _ => None,
     };
     if let Some((aid, in_point, speed, reversed, loop_media)) = media_info {
-        let vol = node.audio.volume.clamp(0.0, 2.0);
-        if vol > 0.0001 {
+        if combined_vol > 0.0001 {
             if let Some(buf) = media.audio_buffers.get(&aid) {
                 let dur = node
                     .timing
                     .duration
                     .unwrap_or_else(|| buf.duration_secs())
                     .max(0.05);
+                let effects: Vec<rona_core::ResolvedEffect> = node
+                    .children
+                    .iter()
+                    .filter(|c| c.visible)
+                    .filter_map(|c| match &c.content {
+                        Content::Effect(fx) => Some(rona_core::ResolvedEffect {
+                            id: fx.id.clone(),
+                            params: fx
+                                .params
+                                .iter()
+                                .map(|(k, b)| (k.clone(), b.fallback().clone()))
+                                .collect(),
+                            shader: None,
+                            requires: Vec::new(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
                 out.push(AudioTrackClip {
                     id: node.id,
                     buffer: Arc::clone(buf),
@@ -1441,21 +1471,28 @@ fn collect_audio_clips(
                     in_point_sec: in_point,
                     speed: speed.max(0.01),
                     reversed,
-                    volume: vol,
-                    pan: node.audio.pan.clamp(-1.0, 1.0),
+                    volume: combined_vol,
+                    pan: combined_pan,
                     muted: false,
                     loop_media,
                     fade_in_sec: node.audio.fade.in_sec.max(0.0),
                     fade_out_sec: node.audio.fade.out_sec.max(0.0),
                     fade_curve: CrossfadeCurve::EqualPower,
-                    effects: Vec::new(),
+                    effects,
                     volume_keyframes: AudioTrackClip::volume_keyframes_from_node(node),
                 });
             }
         }
     }
+    if let Content::Composition {
+        scene: Some(sub_scene),
+        ..
+    } = &node.content
+    {
+        collect_audio_clips_inner(&sub_scene.root, abs_start, combined_vol, combined_pan, media, out);
+    }
     for child in &node.children {
-        collect_audio_clips(child, abs_start, media, out);
+        collect_audio_clips_inner(child, abs_start, combined_vol, combined_pan, media, out);
     }
 }
 

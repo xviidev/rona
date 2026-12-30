@@ -10,6 +10,7 @@
 
 mod helpers;
 mod host;
+mod host_ext;
 pub mod manifest;
 mod selector;
 

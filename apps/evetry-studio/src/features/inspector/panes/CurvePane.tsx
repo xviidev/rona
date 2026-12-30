@@ -1,13 +1,11 @@
 import { CurvePanel } from "@/features/inspector/CurvePanel";
 import { CompactNumberRow } from "@/components/ui/input";
 import {
-  InspectorRow,
   SectionResetButton,
   SegmentedControl,
-  SliderWithBadge,
 } from "@/components/ui/inspector-controls";
 import { PanelEmptyState, PanelGroup } from "@/components/ui/panel";
-import { RonaSwitch, SwitchRow } from "@/components/ui/switch";
+import { SwitchRow } from "@/components/ui/switch";
 import type { AnimLoopSpec, KeyframeSummary, LayerSummary } from "@/lib/rona-types";
 
 export interface CurvePaneProps {
@@ -32,15 +30,21 @@ export function CurvePane({
   // ==================== TAB 1: EASING ====================
   if (activeTab === "easing") {
     const target = curveLayer ?? layer;
+    if (!trLayer && !activeKfForCurve) {
+      return (
+        <PanelEmptyState
+          title="No active keyframe or transition"
+          subtitle="Add a keyframe on this layer or select a transition to edit its easing curve."
+        />
+      );
+    }
     return (
       <div className="-mx-[12px]">
         <CurvePanel
           subtitle={
             trLayer
               ? `${trLayer.name} · ${trLayer.transition_id || "base:crossfade"}`
-              : activeKfForCurve
-                ? `${target.name} · t = ${activeKfForCurve.time.toFixed(2)} s`
-                : `${layer.name} · add a keyframe to apply an easing curve`
+              : `${target.name} · t = ${activeKfForCurve!.time.toFixed(2)} s`
           }
           currentEasing={
             trLayer
@@ -61,52 +65,6 @@ export function CurvePane({
           }}
         />
       </div>
-    );
-  }
-
-  // ==================== TAB 2: SPEED ====================
-  if (activeTab === "speed") {
-    const curSpeed = layer.media_speed ?? layer.video_speed ?? 1;
-    const isDefault = Math.abs(curSpeed - 1) < 0.005 && !layer.video_reversed;
-
-    return (
-      <PanelGroup
-        title="Clip Speed"
-        headerRight={
-          <SectionResetButton
-            label="Reset clip speed"
-            disabled={isDefault}
-            onClick={() =>
-              onPatchNode(layer.id, {
-                media_speed: 1,
-                ...(layer.kind === "video" ? { video_reversed: false } : {}),
-              })
-            }
-          />
-        }
-      >
-        <div className="space-y-3 py-1">
-          <SliderWithBadge
-            label="Speed"
-            value={Number((curSpeed * 100).toFixed(0))}
-            min={10}
-            max={400}
-            step={5}
-            unit="%"
-            onChange={(pct) =>
-              onPatchNode(layer.id, { media_speed: Number((pct / 100).toFixed(2)) })
-            }
-          />
-          {layer.kind === "video" && (
-            <InspectorRow label="Reverse Playback">
-              <RonaSwitch
-                checked={Boolean(layer.video_reversed)}
-                onCheckedChange={(v) => onPatchNode(layer.id, { video_reversed: v })}
-              />
-            </InspectorRow>
-          )}
-        </div>
-      </PanelGroup>
     );
   }
 

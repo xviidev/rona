@@ -100,7 +100,13 @@ fn try_build_sdf_mask_desc(
             let mut v = [[0.0_f32; 2]; 16];
             for (i, slot) in v.iter_mut().enumerate().take(total) {
                 let r = if let Some(ir) = inner_radius {
-                    if i.is_multiple_of(2) { outer_r } else { *ir }
+                    if i.is_multiple_of(2) {
+                        outer_r
+                    } else if *ir <= 1.0 {
+                        outer_r * (*ir).clamp(0.05, 0.99)
+                    } else {
+                        (*ir).min(outer_r * 0.99)
+                    }
                 } else {
                     outer_r
                 } as f64;

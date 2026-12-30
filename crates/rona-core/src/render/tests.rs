@@ -8,7 +8,7 @@ use crate::prelude::*;
 #[test]
 fn scene_background_is_just_a_node_and_serde_roundtrips() {
     let mut scene = Scene::new("Demo", 1080, 1920, 30);
-    let mut bg = Node::new("Background", Content::Shape(ShapeGeometry::Rect))
+    let mut bg = Node::new("Background", Content::shape(ShapeGeometry::Rect))
         .with_role("background")
         .with_frame(Frame::full().with_z(0));
     bg.style
@@ -58,7 +58,7 @@ fn scene_background_is_just_a_node_and_serde_roundtrips() {
 #[test]
 fn per_property_tracks_have_independent_easing_and_looping() {
     let mut scene = Scene::new("Anim", 1000, 1000, 60);
-    let mut box_node = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+    let mut box_node = Node::new("Box", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0))
         .with_timing(0.0, Some(10.0));
 
@@ -116,12 +116,12 @@ fn hybrid_layout_flex_flow_and_absolute_badge() {
         .with_frame(Frame::rect(0.0, 0.0, 600.0, 200.0))
         .with_layout(Layout::row(20.0).with_padding(Edges::all(10.0)));
 
-    let a = Node::new("A", Content::Shape(ShapeGeometry::Rect))
+    let a = Node::new("A", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::sized(100.0, 80.0).with_position(PositionMode::Flow));
-    let b = Node::new("B", Content::Shape(ShapeGeometry::Rect))
+    let b = Node::new("B", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::sized(100.0, 80.0).with_position(PositionMode::Flow));
     // Badge keluar dari arus Flex (Absolute)
-    let badge = Node::new("Badge", Content::Shape(ShapeGeometry::Ellipse))
+    let badge = Node::new("Badge", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(550.0, 5.0, 30.0, 30.0).with_position(PositionMode::Absolute));
 
     container.children = vec![a, b, badge];
@@ -235,7 +235,7 @@ fn stateless_script_runtime_injection_works_without_globals() {
         ) -> Result<ScriptRuntimeOutput, String> {
             let n = Node::new(
                 "Spawned",
-                Content::Shape(ShapeGeometry::Rect),
+                Content::shape(ShapeGeometry::Rect),
             )
             .with_frame(Frame::rect(ctx.time as f32 * 100.0, 0.0, 50.0, 50.0));
             scene.root.children.push(n);
@@ -260,9 +260,9 @@ fn stateless_script_runtime_injection_works_without_globals() {
 #[test]
 fn hit_test_and_selection_bounds_work_for_gizmos() {
     let mut scene = Scene::new("Gizmo", 1000, 1000, 30);
-    let a = Node::new("BoxA", Content::Shape(ShapeGeometry::Rect))
+    let a = Node::new("BoxA", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(100.0, 100.0, 200.0, 100.0).with_z(1));
-    let b = Node::new("CircleB", Content::Shape(ShapeGeometry::Ellipse))
+    let b = Node::new("CircleB", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(250.0, 100.0, 100.0, 100.0).with_z(2));
     let id_a = a.id;
     let id_b = b.id;
@@ -286,7 +286,7 @@ fn package_zip_roundtrip_and_schema_version_is_1() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 1);
     let mut scene = Scene::new("Pkg", 1080, 1080, 30);
     scene.root.children.push(
-        Node::new("Rect", Content::Shape(ShapeGeometry::Rect))
+        Node::new("Rect", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::rect(10.0, 20.0, 300.0, 400.0)),
     );
     let mut pkg = Package::from_scene(scene);
@@ -347,7 +347,7 @@ fn ops_reparent_and_cycle_guard() {
     let mut scene = Scene::new("Ops", 1000, 1000, 30);
     let g1 = Node::empty("G1");
     let g2 = Node::empty("G2");
-    let child = Node::new("Child", Content::Shape(ShapeGeometry::Rect));
+    let child = Node::new("Child", Content::shape(ShapeGeometry::Rect));
     let id_g1 = g1.id;
     let id_g2 = g2.id;
     let id_child = child.id;
@@ -374,18 +374,18 @@ fn clip_content_propagates_parent_mask_to_children_and_nested_grandchildren() {
     // Pastikan root punya clip_content=true namun tidak menyuntikkan mask ke anak root.
     assert!(scene.root.style.clip_content);
 
-    let mut parent = Node::new("Status Pill", Content::Shape(ShapeGeometry::Rect))
+    let mut parent = Node::new("Status Pill", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(100.0, 120.0, 300.0, 100.0));
     parent.style.clip_content = true;
     parent.style.corners = CornerSpec { radius: [24.0; 4], smoothing: 0.0 };
     let parent_id = parent.id;
 
-    let mut mid = Node::new("Inner Card", Content::Shape(ShapeGeometry::Ellipse))
+    let mut mid = Node::new("Inner Card", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(20.0, 10.0, 160.0, 80.0));
     mid.style.clip_content = true;
     let mid_id = mid.id;
 
-    let leaf = Node::new("Accent Orb", Content::Shape(ShapeGeometry::Ellipse))
+    let leaf = Node::new("Accent Orb", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(-40.0, -20.0, 200.0, 200.0));
     let leaf_id = leaf.id;
 
@@ -424,7 +424,7 @@ fn view_box_and_composition_precomp_evaluate_cleanly() {
     sub.root.timing.duration = Some(2.0);
     let icon = Node::new(
         "Icon",
-        Content::Shape(ShapeGeometry::Path {
+        Content::shape(ShapeGeometry::Path {
             d: Bindable::Static("M 0 0 L 42 0 L 42 42 L 0 42 Z".to_string()),
             view_box: Some([0.0, 0.0, 42.0, 42.0]),
             trim_start: 0.0,
@@ -501,7 +501,7 @@ fn clip_content_with_zero_width_hides_children_completely() {
         .with_frame(Frame::rect(56.0, 0.0, 0.0, 42.0))
         .with_timing(0.0, Some(4.0));
     clip.style.clip_content = true;
-    let wm = Node::new("Wordmark", Content::Shape(ShapeGeometry::Rect))
+    let wm = Node::new("Wordmark", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(0.0, 9.0, 144.0, 24.0))
         .with_timing(0.0, Some(4.0));
     let wm_id = wm.id;
@@ -564,9 +564,9 @@ fn mutual_mask_cycle_and_excessive_tree_depth_are_caught_and_never_overflow() {
 
     // 1. Siklus mask 2-node (A -> B -> A)
     let mut scene = Scene::new("MaskCycleTest", 640, 360, 30);
-    let mut a = Node::new("A", Content::Shape(ShapeGeometry::Rect))
+    let mut a = Node::new("A", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0));
-    let mut b = Node::new("B", Content::Shape(ShapeGeometry::Ellipse))
+    let mut b = Node::new("B", Content::shape(ShapeGeometry::Ellipse))
         .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0));
     let a_id = a.id;
     let b_id = b.id;
@@ -597,7 +597,7 @@ fn mutual_mask_cycle_and_excessive_tree_depth_are_caught_and_never_overflow() {
     assert!(plan.items.len() >= 2);
 
     // 2. Pohon melebihi MAX_SCENE_DEPTH
-    let mut leaf = Node::new("Leaf", Content::Shape(ShapeGeometry::Rect));
+    let mut leaf = Node::new("Leaf", Content::shape(ShapeGeometry::Rect));
     for idx in 0..(MAX_SCENE_DEPTH + 10) {
         leaf = Node::empty(format!("Wrap {idx}")).with_child(leaf);
     }
@@ -626,4 +626,74 @@ fn mutual_mask_cycle_and_excessive_tree_depth_are_caught_and_never_overflow() {
         eval_warp_surface(4, 4, &[Vec2::ZERO; 3], 0.3, 0.6, 1.0),
         Vec2::new(0.3, 0.6)
     );
+}
+
+#[test]
+fn test_extended_keyframe_bindings_and_shape_morph_serde() {
+    use crate::anim::{prop, Track, TrackKeyframe};
+    use crate::morph::{MorphTarget, ShapeMorph};
+    use crate::style::{DashSpec, ShadowSpec, StrokeSpec};
+
+    let mut scene = Scene::new("KeyframeBindings", 1000, 1000, 30);
+    let mut poly = Node::new(
+        "Star",
+        Content::Shape {
+            geometry: ShapeGeometry::Polygon {
+                sides: 5,
+                inner_radius: Some(0.4),
+                corner_rounding: 0.0,
+            },
+            morph: Some(ShapeMorph {
+                targets: vec![MorphTarget::new("t1", "Circle", "M 0 0 L 100 0 L 100 100 Z")],
+                ..Default::default()
+            }),
+        },
+    )
+    .with_frame(Frame::rect(0.0, 0.0, 200.0, 200.0));
+
+    let mut st = StrokeSpec::solid(Color::hex("#FFFFFF"), 4.0);
+    st.dash = Some(DashSpec { pattern: vec![8.0, 4.0], offset: 0.0 });
+    poly.style.strokes.push(st);
+    poly.style.shadows.push(ShadowSpec::drop(Color::hex("#000000"), Vec2::new(0.0, 4.0), 10.0, 0.0));
+
+    let mut t_stroke = Track::new();
+    t_stroke.keyframes.push(TrackKeyframe::new(0.0, Color::hex("#FF0000")));
+    poly.anim.tracks.insert(prop::STYLE_STROKE.to_string(), t_stroke);
+
+    let mut t_dash = Track::new();
+    t_dash.keyframes.push(TrackKeyframe::new(0.0, 12.5_f32));
+    poly.anim.tracks.insert(prop::STYLE_STROKE_DASH_OFFSET.to_string(), t_dash);
+
+    let mut t_blur = Track::new();
+    t_blur.keyframes.push(TrackKeyframe::new(0.0, 24.0_f32));
+    poly.anim.tracks.insert(prop::STYLE_SHADOW_BLUR.to_string(), t_blur);
+
+    let mut t_crop = Track::new();
+    t_crop.keyframes.push(TrackKeyframe::new(0.0, 0.25_f32));
+    poly.anim.tracks.insert(prop::STYLE_CROP_LEFT.to_string(), t_crop);
+
+    let mut t_inner = Track::new();
+    t_inner.keyframes.push(TrackKeyframe::new(0.0, 0.7_f32));
+    poly.anim.tracks.insert(prop::POLYGON_INNER_RADIUS.to_string(), t_inner);
+
+    // Roundtrip serde of Content::Shape with morph
+    let json = serde_json::to_string(&poly).expect("serialize shape with morph");
+    let back: Node = serde_json::from_str(&json).expect("deserialize shape with morph");
+    assert_eq!(back, poly);
+
+    let poly_id = poly.id;
+    scene.root.children.push(poly);
+
+    let evaluated = evaluate_scene(&scene, 0.0, &EvalContext::default());
+    let item = evaluated.items.iter().find(|i| i.node_id == poly_id).expect("poly item");
+    assert_eq!(item.style.strokes[0].paint, Paint::Solid(Color::hex("#FF0000")));
+    assert!((item.style.strokes[0].dash.as_ref().unwrap().offset - 12.5).abs() < 1e-3);
+    assert!((item.style.shadows[0].blur - 24.0).abs() < 1e-3);
+    assert!((item.style.crop.unwrap().left - 0.25).abs() < 1e-3);
+    match &item.content {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Polygon { inner_radius, .. }) => {
+            assert!((inner_radius.unwrap() - 0.7).abs() < 1e-3);
+        }
+        other => panic!("expected Polygon, got {other:?}"),
+    }
 }

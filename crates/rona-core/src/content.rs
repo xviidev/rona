@@ -708,8 +708,13 @@ pub enum Content {
     #[default]
     Empty,
 
-    /// Bentuk vektor (ukuran mengikuti `Node.frame`).
-    Shape(ShapeGeometry),
+    /// Bentuk vektor (ukuran mengikuti `Node.frame`), termasuk opsional Shape Morph.
+    Shape {
+        #[serde(flatten)]
+        geometry: ShapeGeometry,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        morph: Option<crate::morph::ShapeMorph>,
+    },
 
     /// Dokumen teks terpadu (fill & stroke default mengikuti `Node.style`).
     Text(TextDoc),
@@ -781,6 +786,42 @@ pub enum Content {
 }
 
 impl Content {
+    /// Konstruktor ringkas untuk `Content::Shape` tanpa morph.
+    pub fn shape(geometry: ShapeGeometry) -> Self {
+        Self::Shape {
+            geometry,
+            morph: None,
+        }
+    }
+
+    pub fn shape_geometry(&self) -> Option<&ShapeGeometry> {
+        match self {
+            Self::Shape { geometry, .. } => Some(geometry),
+            _ => None,
+        }
+    }
+
+    pub fn shape_geometry_mut(&mut self) -> Option<&mut ShapeGeometry> {
+        match self {
+            Self::Shape { geometry, .. } => Some(geometry),
+            _ => None,
+        }
+    }
+
+    pub fn shape_morph(&self) -> Option<&crate::morph::ShapeMorph> {
+        match self {
+            Self::Shape { morph, .. } => morph.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn shape_morph_mut(&mut self) -> Option<&mut Option<crate::morph::ShapeMorph>> {
+        match self {
+            Self::Shape { morph, .. } => Some(morph),
+            _ => None,
+        }
+    }
+
     pub fn is_visual(&self) -> bool {
         match self {
             Self::Empty | Self::Audio { .. } => false,

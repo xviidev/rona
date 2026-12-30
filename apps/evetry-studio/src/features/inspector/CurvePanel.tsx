@@ -175,6 +175,26 @@ export interface CurvePanelProps {
  * - CubicBezierEditor monokrom interaktif
  * - Grid 2-kolom 16 preset kurva dengan animasi dot real-time saat hover
  */
+const EASING_CANONICAL_TO_PRESET: Record<string, string> = {
+  ease_in_quad: "quad_in",
+  ease_out_quad: "quad_out",
+  ease_in_out_quad: "quad_in_out",
+  ease_in_cubic: "cubic_in",
+  ease_out_cubic: "cubic_out",
+  ease_in_out_cubic: "cubic_in_out",
+  ease_out_quart: "quart_out",
+  ease_out_quint: "quint_out",
+  ease_out_expo: "expo_out",
+  ease_out_back: "back_out",
+  ease_out_elastic: "elastic_out",
+  ease_out_bounce: "bounce_out",
+};
+
+function normalizeEasingPresetId(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return EASING_CANONICAL_TO_PRESET[key] ?? key;
+}
+
 export function CurvePanel({
   subtitle,
   currentEasing,
@@ -182,11 +202,12 @@ export function CurvePanel({
   onSelectEasing,
 }: CurvePanelProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const normalizedEasing = useMemo(() => normalizeEasingPresetId(currentEasing), [currentEasing]);
   const initialPts: [number, number, number, number] = useMemo(() => {
     if (currentPoints && currentPoints.length === 4) return currentPoints;
-    const match = EASING_PRESETS.find((p) => p.id === currentEasing);
+    const match = EASING_PRESETS.find((p) => p.id === normalizedEasing);
     return match?.cubic ?? [0.42, 0, 0.58, 1];
-  }, [currentEasing, currentPoints]);
+  }, [normalizedEasing, currentPoints]);
 
   const [bezierPts, setBezierPts] = useState<[number, number, number, number]>(initialPts);
 
@@ -221,7 +242,7 @@ export function CurvePanel({
           <span className="block text-[11px] font-medium text-[#a1a1aa]">Curve Presets</span>
           <div className="grid grid-cols-2 gap-2">
             {EASING_PRESETS.map((preset) => {
-              const selected = currentEasing === preset.id;
+              const selected = normalizedEasing === preset.id;
               return (
                 <PreviewGridCard
                   key={preset.id}

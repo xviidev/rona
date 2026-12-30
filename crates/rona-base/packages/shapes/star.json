@@ -8,7 +8,7 @@
   "geometry": {
     "shape": "polygon",
     "sides": 5,
-    "inner_radius": 41.4,
+    "inner_radius": 0.46,
     "corner_rounding": 0.03
   },
   "preview_svg": "<polygon points=\"16,3.5 19.2,10.3 26.7,11.2 21.1,16.4 22.6,23.8 16,20.1 9.4,23.8 10.9,16.4 5.3,11.2 12.8,10.3\" fill=\"currentColor\" />"

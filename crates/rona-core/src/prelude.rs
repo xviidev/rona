@@ -33,9 +33,9 @@ pub use crate::render::{
 pub use crate::script_runtime::{
     ScriptAssetInfo, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput,
 };
-pub use crate::scene::{
+pub use crate::scene::{PAGE_ROLE, 
     Audio, AudioFade, FontSpec, Frame, Layout, LayoutAlign, LayoutDirection, LayoutJustify,
-    LayoutMode, Node, PageSpec, Scene, Timing, Transform,
+    LayoutMode, Node, Scene, Timing, Transform,
 };
 pub use crate::style::{
     Bindable, BlendMode, DashSpec, GradientStop, InputDef, InputKind, LineCap, LineJoin,

@@ -373,7 +373,7 @@ impl VectorEditState {
 
     /// Memastikan node target adalah `ShapeGeometry::Path` dengan `network: Some(...)`.
     pub fn ensure_node_network(node: &mut Node, eval_w: f32, eval_h: f32) -> bool {
-        let Content::Shape(ref mut geom) = node.content else {
+        let Content::Shape { geometry: ref mut geom, .. } = node.content else {
             return false;
         };
         let w = eval_w.max(2.0);

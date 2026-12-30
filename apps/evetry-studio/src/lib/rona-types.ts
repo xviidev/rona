@@ -369,6 +369,9 @@ export interface LayerSummary {
   stroke_width?: number;
   stroke_hex?: string | null;
   stroke_align?: "inside" | "center" | "outside" | null;
+  stroke_cap?: "butt" | "round" | "square" | null;
+  stroke_join?: "miter" | "round" | "bevel" | null;
+  stroke_dash?: "solid" | "dashed" | "dotted" | null;
   shadow_enabled?: boolean;
   shadow_blur?: number;
   shadow_offset_x?: number;

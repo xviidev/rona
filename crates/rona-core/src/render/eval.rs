@@ -258,7 +258,7 @@ pub(super) fn eval_node(
     let resolved_style = resolve_style(&node.style, &anim, inputs, effective_opacity);
 
     let base_bounds = match &node.content {
-        Content::Shape(ShapeGeometry::Line { from, to }) => Rect2D::new(
+        Content::Shape { geometry: ShapeGeometry::Line { from, to }, .. } => Rect2D::new(
             from.x.min(to.x),
             from.y.min(to.y),
             from.x.max(to.x),
@@ -329,7 +329,7 @@ pub(super) fn eval_node(
 
     let is_visual_layer = matches!(
         node.content,
-        Content::Shape(_)
+        Content::Shape { .. }
             | Content::Text(_)
             | Content::Image { .. }
             | Content::Video { .. }
@@ -409,9 +409,9 @@ pub(super) fn eval_node(
     // 7. Selesaikan Content & AudioMixItem.
     let resolved_content = match &node.content {
         Content::Empty => Some(ResolvedContent::Empty),
-        Content::Shape(geom) => Some(ResolvedContent::Shape(resolve_shape(
+        Content::Shape { geometry: geom, morph } => Some(ResolvedContent::Shape(resolve_shape(
             geom,
-            node.morph.as_ref(),
+            morph.as_ref(),
             width,
             height,
             resolved_style.corners.radius[0],

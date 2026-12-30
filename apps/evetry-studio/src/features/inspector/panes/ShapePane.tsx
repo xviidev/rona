@@ -813,6 +813,39 @@ export function ShapePane({
       });
     };
 
+    const moveTarget = (idx: number, delta: -1 | 1) => {
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= morph.targets.length) return;
+      const next = [...morph.targets];
+      const [moved] = next.splice(idx, 1);
+      next.splice(nextIdx, 0, moved);
+      updateMorph({ targets: next });
+    };
+
+    const clipDur = Math.max(0.1, layer.duration ?? state?.scene.duration ?? 5);
+    const playheadPct = Math.min(100, Math.max(0, (localT / clipDur) * 100));
+    const comboProps: Array<{ prop: string; label: string }> = [
+      { prop: "style.fill", label: "Fill" },
+      { prop: "style.stroke", label: "Stroke" },
+      { prop: "style.stroke_width", label: "Width" },
+      { prop: "style.stroke_dash_offset", label: "Dash" },
+      { prop: "style.shadow.blur", label: "Glow" },
+      { prop: "style.shadow.color", label: "Shadow" },
+    ];
+    const keyframeMorphWithStyle = () => {
+      if (!onTogglePropKeyframe) return;
+      if (!hasKfAtPlayhead) {
+        onTogglePropKeyframe(layer.id, "content.morph_progress", morph.progress);
+      }
+      for (const cp of comboProps) {
+        const times = layer.prop_keyframes?.[cp.prop] ?? [];
+        const exists = times.some((t) => Math.abs(t - localT) <= 0.05);
+        if (!exists) {
+          onTogglePropKeyframe(layer.id, cp.prop);
+        }
+      }
+    };
+
     return (
       <div className="space-y-3">
         <PanelGroup
@@ -874,7 +907,90 @@ export function ShapePane({
               </div>
             </div>
           )}
+          {showKf && (
+            <div className="space-y-1.5 pt-1">
+              <div
+                className="relative h-4 w-full cursor-pointer overflow-hidden rounded-[4px] border border-[#23232a] bg-[#141418]"
+                onClick={(e) => {
+                  if (!onSeek) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  onSeek(Math.max(0, absStart + ratio * clipDur));
+                }}
+                title="Click to scrub Morph clip timeline"
+              >
+                <div className="absolute inset-x-0 top-1/2 h-[1px] -translate-y-1/2 bg-[#2c2c34]" />
+                {morphKfTimes.map((t, i) => {
+                  const pct = Math.min(100, Math.max(0, (t / clipDur) * 100));
+                  const active = Math.abs(t - localT) <= 0.05;
+                  return (
+                    <button
+                      key={`${t}_${i}`}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeek?.(Math.max(0, absStart + t));
+                      }}
+                      style={{ left: `${pct}%` }}
+                      className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded-[1px] border transition-transform hover:scale-125 ${
+                        active
+                          ? "border-white bg-[#3b82f6]"
+                          : "border-[#3b82f6]/80 bg-[#1e3a5f]"
+                      }`}
+                      title={`Jump to ${t.toFixed(2)}s`}
+                    />
+                  );
+                })}
+                <div
+                  style={{ left: `${playheadPct}%` }}
+                  className="pointer-events-none absolute inset-y-0 w-[1.5px] -translate-x-1/2 bg-[#f4f4f5]/80"
+                />
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-[#71717a]">
+                <span>0.0s</span>
+                <span className="mono">{localT.toFixed(2)}s / {clipDur.toFixed(2)}s</span>
+              </div>
+            </div>
+          )}
         </PanelGroup>
+
+        {showKf && (
+          <PanelSection title="Style Keyframe Combo" defaultOpen>
+            <div className="space-y-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-[26px] w-full justify-center text-[11px]"
+                onClick={keyframeMorphWithStyle}
+                title="Keyframe morph progress together with fill, stroke, width, dash offset, and shadow"
+              >
+                ◆ Keyframe Morph + Style
+              </Button>
+              <div className="grid grid-cols-3 gap-1">
+                {comboProps.map((cp) => {
+                  const times = layer.prop_keyframes?.[cp.prop] ?? [];
+                  const active = times.some((t) => Math.abs(t - localT) <= 0.05);
+                  return (
+                    <button
+                      key={cp.prop}
+                      type="button"
+                      onClick={() => onTogglePropKeyframe?.(layer.id, cp.prop)}
+                      className={`flex h-[22px] items-center justify-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] transition-colors ${
+                        active
+                          ? "border-[#3b82f6]/60 bg-[#3b82f6]/15 text-[#dbeafe]"
+                          : "border-[#23232a] bg-[#141418] text-[#a1a1aa] hover:border-[#32323b] hover:text-[#f4f4f5]"
+                      }`}
+                      title={`Toggle keyframe for ${cp.prop}`}
+                    >
+                      <span>{active ? "◆" : "◇"}</span>
+                      <span>{cp.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </PanelSection>
+        )}
 
         <PanelSection title={`Targets (${morph.targets.length})`} defaultOpen>
           <div className="space-y-2">
@@ -930,14 +1046,40 @@ export function ShapePane({
                           </span>
                         )}
                       </div>
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        title="Remove Target"
-                        onClick={() => removeTarget(tgt.id)}
-                      >
-                        <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
-                      </IconButton>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {morph.targets.length > 1 && (
+                          <>
+                            <IconButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={idx === 0}
+                              title="Move Target Up"
+                              onClick={() => moveTarget(idx, -1)}
+                              className="h-5 w-5 text-[10px]"
+                            >
+                              ↑
+                            </IconButton>
+                            <IconButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={idx === morph.targets.length - 1}
+                              title="Move Target Down"
+                              onClick={() => moveTarget(idx, 1)}
+                              className="h-5 w-5 text-[10px]"
+                            >
+                              ↓
+                            </IconButton>
+                          </>
+                        )}
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          title="Remove Target"
+                          onClick={() => removeTarget(tgt.id)}
+                        >
+                          <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                        </IconButton>
+                      </div>
                     </div>
                     {!tgt.source_node_id && (
                       <Input

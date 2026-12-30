@@ -17,11 +17,11 @@ use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsError, JsObject, JsResult, JsValue, NativeFunction};
 use rona_core::{
-    AnimValue, Bindable, BlendMode, Color, Content, CornerSpec, EasingKind, EffectSpec, Frame,
-    GradientStop, InputDef, InputKind, Length, MediaFit, Node, Paint, ParamValue, Scene,
-    ScriptAssetInfo, ScriptEvalContext, ShadowSpec, ShapeGeometry, SizeSpec, StrokeSpec,
-    TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TextTransform,
-    TrackKeyframe, Vec2, VerticalAlign,
+    AnimValue, Bindable, BlendMode, Color, Content, CornerSpec, EasingKind, EffectSpec, FillRule,
+    Frame, GradientStop, InputDef, InputKind, Length, MediaFit, Node, Paint, ParamValue, Scene,
+    ScriptAssetInfo, ScriptEvalContext, ShaderSource, ShadowSpec, ShapeGeometry, SizeSpec,
+    StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan,
+    TextTransform, TrackKeyframe, TransitionSpec, Vec2, VerticalAlign,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -32,7 +32,7 @@ use crate::selector::{
 };
 
 const MAX_CREATED_NODES_PER_EVAL: usize = 2000;
-const NODE_ID_KEY: &str = "__evetry_node_id";
+pub(crate) const NODE_ID_KEY: &str = "__evetry_node_id";
 const NODE_PROXY_MARKER: &str = "__evetry_is_node";
 
 pub(crate) struct BridgeState {
@@ -112,11 +112,11 @@ pub(crate) fn with_bridge_mut<R>(
     f(&mut borrowed)
 }
 
-fn err_msg(msg: impl Into<String>) -> JsError {
+pub(crate) fn err_msg(msg: impl Into<String>) -> JsError {
     JsError::from_opaque(JsValue::from(js_string!(msg.into())))
 }
 
-fn ensure_mutations_allowed(b: &BridgeState, op: &str) -> JsResult<()> {
+pub(crate) fn ensure_mutations_allowed(b: &BridgeState, op: &str) -> JsResult<()> {
     if !b.mutations_enabled {
         return Err(err_msg(format!(
             "Operasi '{op}' tidak diizinkan dalam mode read-only (ekspresi inline)"
@@ -129,14 +129,51 @@ fn ensure_mutations_allowed(b: &BridgeState, op: &str) -> JsResult<()> {
 // Pencarian & Mutasi Pohon Node (termasuk detached_nodes)
 // ============================================================================
 
-fn find_node_any(b: &BridgeState, id: Uuid) -> Option<&Node> {
+pub(crate) fn find_node_any(b: &BridgeState, id: Uuid) -> Option<&Node> {
     b.scene
         .root
         .find(id)
         .or_else(|| b.detached_nodes.get(&id))
 }
 
-fn find_node_any_mut(b: &mut BridgeState, id: Uuid) -> Option<&mut Node> {
+fn node_local_time_and_duration(b: &BridgeState, id: Uuid) -> (f64, f64) {
+    let root_dur = b.scene.effective_duration().unwrap_or(b.eval_ctx.duration);
+    let mut path = Vec::new();
+    if !find_ancestor_path(&b.scene.root, id, &mut path) || path.len() <= 1 {
+        return (b.eval_ctx.time, root_dur.max(0.0));
+    }
+    let mut t = b.eval_ctx.time;
+    let mut parent_dur = Some(root_dur);
+    for node in &path[1..] {
+        let local_t = (t - node.timing.start).max(0.0);
+        let eff_dur = node
+            .timing
+            .duration
+            .or_else(|| parent_dur.map(|pd| (pd - node.timing.start).max(0.0)));
+        t = local_t;
+        parent_dur = eff_dur;
+    }
+    (t, parent_dur.unwrap_or(root_dur).max(0.0))
+}
+
+fn eval_node_anim_f32(b: &BridgeState, id: Uuid, prop_key: &str, mask_bit: u32) -> Option<f32> {
+    if mask_bit != 0
+        && b.controlled_nodes
+            .get(&id)
+            .is_some_and(|m| ((m.overwrite | m.relative) & mask_bit) != 0)
+    {
+        return None;
+    }
+    let node = find_node_any(b, id)?;
+    let track = node.anim.tracks.get(prop_key)?;
+    if track.keyframes.is_empty() {
+        return None;
+    }
+    let (local_t, eff_dur) = node_local_time_and_duration(b, id);
+    track.evaluate(local_t, eff_dur)?.as_f32()
+}
+
+pub(crate) fn find_node_any_mut(b: &mut BridgeState, id: Uuid) -> Option<&mut Node> {
     if let Some(n) = b.scene.root.find_mut(id) {
         return Some(n);
     }
@@ -192,7 +229,7 @@ fn clone_node_with_new_ids(node: &Node, deep: bool) -> Node {
     cloned
 }
 
-fn extract_node_id(val: &JsValue, ctx: &mut Context) -> JsResult<Uuid> {
+pub(crate) fn extract_node_id(val: &JsValue, ctx: &mut Context) -> JsResult<Uuid> {
     let obj = val
         .as_object()
         .ok_or_else(|| err_msg("Argumen bukan SceneNode yang valid"))?;
@@ -208,7 +245,7 @@ fn extract_node_id(val: &JsValue, ctx: &mut Context) -> JsResult<Uuid> {
 // Pembuatan Node & Penerapan Properti
 // ============================================================================
 
-fn json_to_param_value(v: &Value) -> ParamValue {
+pub(crate) fn json_to_param_value(v: &Value) -> ParamValue {
     match v {
         Value::Bool(b) => ParamValue::Bool(*b),
         Value::Number(n) => ParamValue::Float(n.as_f64().unwrap_or(0.0) as f32),
@@ -358,7 +395,11 @@ fn create_node_from_type(kind: &str, props: &Map<String, Value>) -> Node {
         "image" => "Image",
         "video" => "Video",
         "audio" => "Audio",
+        "path" => "Path",
+        "line" => "Line",
         "effect" => "Effect",
+        "transition" => "Transition",
+        "composition" | "comp" => "Composition",
         _ => "Group",
     };
     let name = props
@@ -386,15 +427,15 @@ fn create_node_from_type(kind: &str, props: &Map<String, Value>) -> Node {
             }
             Content::Text(doc)
         }
-        "shape" | "rect" => Content::Shape(ShapeGeometry::Rect),
-        "circle" | "ellipse" => Content::Shape(ShapeGeometry::Ellipse),
+        "shape" | "rect" => Content::shape(ShapeGeometry::Rect),
+        "circle" | "ellipse" => Content::shape(ShapeGeometry::Ellipse),
         "polygon" => {
             let sides = props.get("sides").and_then(Value::as_u64).unwrap_or(6) as u32;
-            Content::Shape(ShapeGeometry::Polygon {
+            Content::Shape { geometry: ShapeGeometry::Polygon {
                 sides: sides.max(3),
                 inner_radius: None,
                 corner_rounding: 0.0,
-            })
+            }, morph: None }
         }
         "star" => {
             let points = props
@@ -407,11 +448,11 @@ fn create_node_from_type(kind: &str, props: &Map<String, Value>) -> Node {
                 .or_else(|| props.get("inner_ratio"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.45) as f32;
-            Content::Shape(ShapeGeometry::Polygon {
+            Content::Shape { geometry: ShapeGeometry::Polygon {
                 sides: points.max(3),
                 inner_radius: Some(inner.clamp(0.05, 0.95)),
                 corner_rounding: 0.0,
-            })
+            }, morph: None }
         }
         "image" => {
             let src = props.get("src").and_then(Value::as_str).unwrap_or("");
@@ -445,6 +486,65 @@ fn create_node_from_type(kind: &str, props: &Map<String, Value>) -> Node {
                 loop_media: false,
             }
         }
+        "path" => {
+            let d = props
+                .get("d")
+                .and_then(Value::as_str)
+                .unwrap_or("M 0 0 L 100 0 L 100 100 Z")
+                .to_string();
+            let view_box = props
+                .get("viewBox")
+                .or_else(|| props.get("view_box"))
+                .and_then(Value::as_array)
+                .and_then(|a| {
+                    if a.len() >= 4 {
+                        Some([
+                            a[0].as_f64().unwrap_or(0.0) as f32,
+                            a[1].as_f64().unwrap_or(0.0) as f32,
+                            a[2].as_f64().unwrap_or(100.0) as f32,
+                            a[3].as_f64().unwrap_or(100.0) as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+            let fill_rule = match props
+                .get("fillRule")
+                .or_else(|| props.get("fill_rule"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("evenodd") | Some("even_odd") => FillRule::EvenOdd,
+                _ => FillRule::NonZero,
+            };
+            Content::Shape { geometry: ShapeGeometry::Path {
+                d: Bindable::Static(d),
+                view_box,
+                trim_start: props
+                    .get("trimStart")
+                    .or_else(|| props.get("trim_start"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+                trim_end: props
+                    .get("trimEnd")
+                    .or_else(|| props.get("trim_end"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0) as f32,
+                trim_offset: props
+                    .get("trimOffset")
+                    .or_else(|| props.get("trim_offset"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32,
+                fill_rule,
+                network: None,
+            }, morph: None }
+        }
+        "line" => {
+            let from = parse_vec2(props.get("from"), Vec2::ZERO);
+            let to = parse_vec2(props.get("to"), Vec2::new(100.0, 0.0));
+            Content::shape(ShapeGeometry::Line { from, to })
+        }
         "effect" => {
             let eff_id = props
                 .get("effectId")
@@ -458,7 +558,66 @@ fn create_node_from_type(kind: &str, props: &Map<String, Value>) -> Node {
                         .insert(k.clone(), Bindable::Static(json_to_param_value(v)));
                 }
             }
+            if let Some(code) = props.get("wgsl").and_then(Value::as_str) {
+                spec.shader = Some(ShaderSource::wgsl(code));
+            }
             Content::Effect(spec)
+        }
+        "transition" => {
+            let tr_id = props
+                .get("transitionId")
+                .or_else(|| props.get("transition_id"))
+                .or_else(|| props.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("base:crossfade");
+            let mut spec = TransitionSpec::new(tr_id);
+            if let Some(e) = props.get("easing").and_then(Value::as_str) {
+                spec.easing = crate::host_ext::parse_easing_any(e);
+            }
+            if let Some(pm) = props.get("params").and_then(Value::as_object) {
+                for (k, v) in pm {
+                    spec.params
+                        .insert(k.clone(), Bindable::Static(json_to_param_value(v)));
+                }
+            }
+            if let Some(code) = props.get("wgsl").and_then(Value::as_str) {
+                spec.shader = Some(ShaderSource::wgsl(code));
+            }
+            Content::Transition(spec)
+        }
+        "composition" | "comp" => {
+            let element_id = props
+                .get("elementId")
+                .or_else(|| props.get("element_id"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let in_point = props
+                .get("inPoint")
+                .or_else(|| props.get("in_point"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let speed = props
+                .get("speed")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let loop_media = props
+                .get("loop")
+                .or_else(|| props.get("loopMedia"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let inputs = props
+                .get("inputs")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            Content::Composition {
+                element_id,
+                scene: None,
+                in_point,
+                speed,
+                loop_media,
+                inputs,
+            }
         }
         _ => Content::Empty,
     };
@@ -620,7 +779,7 @@ fn register_input_def(
 // Helper Pembuatan Accessor Boa 0.20
 // ============================================================================
 
-fn make_getter(
+pub(crate) fn make_getter(
     ctx: &mut Context,
     f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
 ) -> JsFunction {
@@ -629,7 +788,7 @@ fn make_getter(
         .build()
 }
 
-fn make_setter(
+pub(crate) fn make_setter(
     ctx: &mut Context,
     f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
 ) -> JsFunction {
@@ -646,7 +805,18 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_x = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            let v = { b.record_read(id, rona_core::ScriptControlMask::POS_X); find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0) };
+            b.record_read(id, rona_core::ScriptControlMask::POS_X);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_X,
+                rona_core::ScriptControlMask::POS_X,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -666,7 +836,18 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_y = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            let v = { b.record_read(id, rona_core::ScriptControlMask::POS_Y); find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0) };
+            b.record_read(id, rona_core::ScriptControlMask::POS_Y);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_Y,
+                rona_core::ScriptControlMask::POS_Y,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -686,9 +867,17 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_w = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.frame.width.resolve(b.scene.width as f32, 0.0))
-                .unwrap_or(0.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_WIDTH,
+                rona_core::ScriptControlMask::WIDTH,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.width.resolve(b.scene.width as f32, 0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -708,9 +897,17 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_h = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.frame.height.resolve(b.scene.height as f32, 0.0))
-                .unwrap_or(0.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_HEIGHT,
+                rona_core::ScriptControlMask::HEIGHT,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.height.resolve(b.scene.height as f32, 0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -748,23 +945,32 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("x"), Some(g_x), Some(s_x), Attribute::all())
         .accessor(js_string!("y"), Some(g_y), Some(s_y), Attribute::all())
         .accessor(js_string!("width"), Some(g_w), Some(s_w), Attribute::all())
         .accessor(js_string!("height"), Some(g_h), Some(s_h), Attribute::all())
         .accessor(js_string!("z"), Some(g_z), Some(s_z), Attribute::all())
-        .build()
+        ;
+    crate::host_ext::attach_frame_extensions(&mut init);
+    init.build()
 }
 
 fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_sx = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::SCALE_X); find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::SCALE_X);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::TRANSFORM_SCALE_X,
+                rona_core::ScriptControlMask::SCALE_X,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0));
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_sx = make_setter(ctx, |this, args, c| {
@@ -783,9 +989,15 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_sy = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::SCALE_Y); find_node_any(b, id).map(|n| n.transform.scale.y).unwrap_or(1.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::SCALE_Y);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::TRANSFORM_SCALE_Y,
+                rona_core::ScriptControlMask::SCALE_Y,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.transform.scale.y).unwrap_or(1.0));
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_sy = make_setter(ctx, |this, args, c| {
@@ -804,9 +1016,15 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_rot = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::ROTATION); find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::ROTATION);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::TRANSFORM_ROTATION,
+                rona_core::ScriptControlMask::ROTATION,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0));
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_rot = make_setter(ctx, |this, args, c| {
@@ -865,23 +1083,30 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("scaleX"), Some(g_sx), Some(s_sx), Attribute::all())
         .accessor(js_string!("scaleY"), Some(g_sy), Some(s_sy), Attribute::all())
         .accessor(js_string!("rotation"), Some(g_rot), Some(s_rot), Attribute::all())
         .accessor(js_string!("skewX"), Some(g_skx), Some(s_skx), Attribute::all())
         .accessor(js_string!("skewY"), Some(g_sky), Some(s_sky), Attribute::all())
-        .build()
+        ;
+    crate::host_ext::attach_transform_extensions(&mut init);
+    init.build()
 }
 
 fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_op = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.style.opacity)
-                .unwrap_or(1.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::STYLE_OPACITY,
+                0,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.style.opacity).unwrap_or(1.0));
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -1098,7 +1323,8 @@ fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         json_to_js(&val, c)
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("opacity"), Some(g_op), Some(s_op), Attribute::all())
         .accessor(js_string!("fill"), Some(g_fill), Some(s_fill), Attribute::all())
@@ -1114,7 +1340,9 @@ fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .function(NativeFunction::from_fn_ptr(style_fn_set_shadow), js_string!("setShadow"), 1)
         .function(NativeFunction::from_fn_ptr(style_fn_add_shadow), js_string!("addShadow"), 1)
         .function(NativeFunction::from_fn_ptr(style_fn_clear_shadows), js_string!("clearShadows"), 0)
-        .build()
+        ;
+    crate::host_ext::attach_style_extensions(&mut init);
+    init.build()
 }
 
 fn build_timing_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
@@ -1382,9 +1610,19 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_x = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::POS_X); find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::POS_X);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_X,
+                rona_core::ScriptControlMask::POS_X,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0))
+                    .unwrap_or(0.0)
+            });
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_x = make_setter(ctx, |this, args, c| {
@@ -1403,9 +1641,19 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_y = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::POS_Y); find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::POS_Y);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_Y,
+                rona_core::ScriptControlMask::POS_Y,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0))
+                    .unwrap_or(0.0)
+            });
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_y = make_setter(ctx, |this, args, c| {
@@ -1424,9 +1672,17 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_w = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.frame.width.resolve(b.scene.width as f32, 0.0))
-                .unwrap_or(0.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_WIDTH,
+                rona_core::ScriptControlMask::WIDTH,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.width.resolve(b.scene.width as f32, 0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -1446,9 +1702,17 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_h = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.frame.height.resolve(b.scene.height as f32, 0.0))
-                .unwrap_or(0.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::FRAME_HEIGHT,
+                rona_core::ScriptControlMask::HEIGHT,
+            )
+            .unwrap_or_else(|| {
+                find_node_any(b, id)
+                    .map(|n| n.frame.height.resolve(b.scene.height as f32, 0.0))
+                    .unwrap_or(0.0)
+            });
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -1489,9 +1753,15 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_rot = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::ROTATION); find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::ROTATION);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::TRANSFORM_ROTATION,
+                rona_core::ScriptControlMask::ROTATION,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0));
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_rot = make_setter(ctx, |this, args, c| {
@@ -1510,9 +1780,15 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_scale = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge_mut(c, |b| {
-            Ok(JsValue::from(f64::from(
-                { b.record_read(id, rona_core::ScriptControlMask::SCALE_X); find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0) },
-            )))
+            b.record_read(id, rona_core::ScriptControlMask::SCALE_X);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::TRANSFORM_SCALE_X,
+                rona_core::ScriptControlMask::SCALE_X,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0));
+            Ok(JsValue::from(f64::from(v)))
         })
     });
     let s_scale = make_setter(ctx, |this, args, c| {
@@ -1532,9 +1808,13 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_op = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
-            let v = find_node_any(b, id)
-                .map(|n| n.style.opacity)
-                .unwrap_or(1.0);
+            let v = eval_node_anim_f32(
+                b,
+                id,
+                rona_core::anim::prop::STYLE_OPACITY,
+                0,
+            )
+            .unwrap_or_else(|| find_node_any(b, id).map(|n| n.style.opacity).unwrap_or(1.0));
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -1678,6 +1958,34 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         json_to_js(&map_val, c)
     });
 
+    let g_script = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            Ok(find_node_any(b, id)
+                .and_then(|n| n.script.as_deref())
+                .map(|s| JsValue::from(js_string!(s)))
+                .unwrap_or_else(JsValue::null))
+        })
+    });
+    let s_script = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let val = args.first().cloned().unwrap_or_else(JsValue::undefined);
+        let next = if val.is_null() || val.is_undefined() {
+            None
+        } else {
+            let s = val.to_string(c)?.to_std_string_escaped();
+            if s.trim().is_empty() { None } else { Some(s) }
+        };
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.script")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                n.script = next;
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+
     // Sub-proxies
     let frame_obj = build_frame_proxy(id, ctx);
     let transform_obj = build_transform_proxy(id, ctx);
@@ -1688,6 +1996,10 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let media_obj = build_media_proxy(id, ctx);
     let path_obj = build_path_proxy(id, ctx);
     let anim_obj = build_anim_proxy(id, ctx);
+    let morph_obj = crate::host_ext::build_morph_proxy(id, ctx);
+    let shape_obj = crate::host_ext::build_shape_proxy(id, ctx);
+    let layout_obj = crate::host_ext::build_layout_proxy(id, ctx);
+    let transition_obj = crate::host_ext::build_transition_proxy(id, ctx);
 
     ObjectInitializer::new(ctx)
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
@@ -1714,6 +2026,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .accessor(js_string!("nextSibling"), Some(g_next), None, Attribute::all())
         .accessor(js_string!("prevSibling"), Some(g_prev), None, Attribute::all())
         .accessor(js_string!("dataset"), Some(g_dataset), None, Attribute::all())
+        .accessor(js_string!("script"), Some(g_script), Some(s_script), Attribute::all())
         .property(js_string!("frame"), frame_obj, Attribute::READONLY)
         .property(js_string!("transform"), transform_obj, Attribute::READONLY)
         .property(js_string!("style"), style_obj, Attribute::READONLY)
@@ -1723,6 +2036,10 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .property(js_string!("media"), media_obj, Attribute::READONLY)
         .property(js_string!("path"), path_obj, Attribute::READONLY)
         .property(js_string!("anim"), anim_obj, Attribute::READONLY)
+        .property(js_string!("morph"), morph_obj, Attribute::READONLY)
+        .property(js_string!("shape"), shape_obj, Attribute::READONLY)
+        .property(js_string!("layout"), layout_obj, Attribute::READONLY)
+        .property(js_string!("transition"), transition_obj, Attribute::READONLY)
         .function(NativeFunction::from_fn_ptr(node_fn_query_selector), js_string!("querySelector"), 1)
         .function(NativeFunction::from_fn_ptr(node_fn_query_selector_all), js_string!("querySelectorAll"), 1)
         .function(NativeFunction::from_fn_ptr(node_fn_closest), js_string!("closest"), 1)
@@ -1740,6 +2057,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .function(NativeFunction::from_fn_ptr(node_fn_get_effects), js_string!("getEffects"), 0)
         .function(NativeFunction::from_fn_ptr(node_fn_set_effect_param), js_string!("setEffectParam"), 3)
         .function(NativeFunction::from_fn_ptr(node_fn_remove_effect), js_string!("removeEffect"), 1)
+        .function(NativeFunction::from_fn_ptr(crate::host_ext::node_fn_set_shader), js_string!("setShader"), 1)
         .build()
 }
 
@@ -1939,6 +2257,10 @@ fn apply_nested_js_patch(
         "path",
         "audio",
         "timing",
+        "morph",
+        "shape",
+        "layout",
+        "transition",
     ];
     for &section in SUB_SECTIONS {
         let sec_key = js_string!(section);
@@ -2511,7 +2833,8 @@ pub(crate) fn build_scene_root_object(ctx: &mut Context) -> JsResult<JsObject> {
 
     let inputs_obj = build_inputs_object(ctx)?;
 
-    let obj = ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .accessor(js_string!("width"), Some(g_width), Some(s_width), Attribute::all())
         .accessor(js_string!("height"), Some(g_height), Some(s_height), Attribute::all())
         .accessor(js_string!("fps"), Some(g_fps), Some(s_fps), Attribute::all())
@@ -2528,7 +2851,9 @@ pub(crate) fn build_scene_root_object(ctx: &mut Context) -> JsResult<JsObject> {
         .function(NativeFunction::from_fn_ptr(fn_scene_create_node), js_string!("createNode"), 2)
         .function(NativeFunction::from_fn_ptr(fn_scene_define_inputs), js_string!("defineInputs"), 1)
         .function(NativeFunction::from_fn_ptr(fn_scene_export), js_string!("export"), 2)
-        .build();
+        ;
+    crate::host_ext::attach_scene_extensions(&mut init);
+    let obj = init.build();
 
     Ok(obj)
 }
@@ -2720,7 +3045,7 @@ fn serialize_node_for_console(node: &Node, scene_w: f32, scene_h: f32, depth: us
                 }),
             );
         }
-        Content::Shape(rona_core::ShapeGeometry::Path { d, trim_start, trim_end, trim_offset, .. }) => {
+        Content::Shape { geometry: rona_core::ShapeGeometry::Path { d, trim_start, trim_end, trim_offset, .. }, .. } => {
             map.insert(
                 "path".into(),
                 json!({
@@ -2844,7 +3169,7 @@ pub(crate) fn snapshot_node_proxy_for_console(obj: &JsObject, ctx: &mut Context)
 // Full-Power Sub-Proxies: style methods, textStyle, media, path, anim, effects
 // ============================================================================
 
-fn parse_gradient_stops(val: &Value) -> Vec<GradientStop> {
+pub(crate) fn parse_gradient_stops(val: &Value) -> Vec<GradientStop> {
     let mut stops = Vec::new();
     if let Some(arr) = val.as_array() {
         for item in arr {
@@ -2862,7 +3187,7 @@ fn parse_gradient_stops(val: &Value) -> Vec<GradientStop> {
     stops
 }
 
-fn parse_vec2(val: Option<&Value>, default: Vec2) -> Vec2 {
+pub(crate) fn parse_vec2(val: Option<&Value>, default: Vec2) -> Vec2 {
     match val {
         Some(Value::Array(a)) if a.len() >= 2 => Vec2::new(
             a[0].as_f64().unwrap_or(f64::from(default.x)) as f32,
@@ -3208,7 +3533,8 @@ fn build_text_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("fontFamily"), Some(g_family), Some(s_family), Attribute::all())
         .accessor(js_string!("fontSize"), Some(g_size), Some(s_size), Attribute::all())
@@ -3222,7 +3548,9 @@ fn build_text_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .accessor(js_string!("transform"), Some(g_tf), Some(s_tf), Attribute::all())
         .accessor(js_string!("spans"), Some(g_spans), Some(s_spans), Attribute::all())
         .function(NativeFunction::from_fn_ptr(text_style_fn_set_background), js_string!("setBackground"), 1)
-        .build()
+        ;
+    crate::host_ext::attach_text_style_extensions(&mut init);
+    init.build()
 }
 
 fn text_style_fn_set_background(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -3434,7 +3762,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
             let s = find_node_any(b, id).and_then(|n| match &n.content {
-                Content::Shape(ShapeGeometry::Path { d, .. }) => Some(d.fallback().clone()),
+                Content::Shape { geometry: ShapeGeometry::Path { d, .. }, .. } => Some(d.fallback().clone()),
                 _ => None,
             }).unwrap_or_default();
             Ok(JsValue::from(js_string!(s)))
@@ -3446,7 +3774,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         with_bridge_mut(c, |b| {
             ensure_mutations_allowed(b, "node.path.d")?;
             if let Some(n) = find_node_any_mut(b, id) {
-                if let Content::Shape(ShapeGeometry::Path { d, .. }) = &mut n.content {
+                if let Content::Shape { geometry: ShapeGeometry::Path { d, .. }, .. } = &mut n.content {
                     *d = Bindable::Static(v);
                     b.mutations_applied += 1;
                 }
@@ -3458,7 +3786,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
             let v = find_node_any(b, id).and_then(|n| match &n.content {
-                Content::Shape(ShapeGeometry::Path { trim_start, .. }) => Some(*trim_start),
+                Content::Shape { geometry: ShapeGeometry::Path { trim_start, .. }, .. } => Some(*trim_start),
                 _ => None,
             }).unwrap_or(0.0);
             Ok(JsValue::from(f64::from(v)))
@@ -3470,7 +3798,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         with_bridge_mut(c, |b| {
             ensure_mutations_allowed(b, "node.path.trimStart")?;
             if let Some(n) = find_node_any_mut(b, id) {
-                if let Content::Shape(ShapeGeometry::Path { trim_start, .. }) = &mut n.content {
+                if let Content::Shape { geometry: ShapeGeometry::Path { trim_start, .. }, .. } = &mut n.content {
                     *trim_start = v;
                     b.mutations_applied += 1;
                 }
@@ -3482,7 +3810,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
             let v = find_node_any(b, id).and_then(|n| match &n.content {
-                Content::Shape(ShapeGeometry::Path { trim_end, .. }) => Some(*trim_end),
+                Content::Shape { geometry: ShapeGeometry::Path { trim_end, .. }, .. } => Some(*trim_end),
                 _ => None,
             }).unwrap_or(1.0);
             Ok(JsValue::from(f64::from(v)))
@@ -3494,7 +3822,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         with_bridge_mut(c, |b| {
             ensure_mutations_allowed(b, "node.path.trimEnd")?;
             if let Some(n) = find_node_any_mut(b, id) {
-                if let Content::Shape(ShapeGeometry::Path { trim_end, .. }) = &mut n.content {
+                if let Content::Shape { geometry: ShapeGeometry::Path { trim_end, .. }, .. } = &mut n.content {
                     *trim_end = v;
                     b.mutations_applied += 1;
                 }
@@ -3506,7 +3834,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         let id = extract_node_id(this, c)?;
         with_bridge(c, |b| {
             let v = find_node_any(b, id).and_then(|n| match &n.content {
-                Content::Shape(ShapeGeometry::Path { trim_offset, .. }) => Some(*trim_offset),
+                Content::Shape { geometry: ShapeGeometry::Path { trim_offset, .. }, .. } => Some(*trim_offset),
                 _ => None,
             }).unwrap_or(0.0);
             Ok(JsValue::from(f64::from(v)))
@@ -3518,7 +3846,7 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         with_bridge_mut(c, |b| {
             ensure_mutations_allowed(b, "node.path.trimOffset")?;
             if let Some(n) = find_node_any_mut(b, id) {
-                if let Content::Shape(ShapeGeometry::Path { trim_offset, .. }) = &mut n.content {
+                if let Content::Shape { geometry: ShapeGeometry::Path { trim_offset, .. }, .. } = &mut n.content {
                     *trim_offset = v;
                     b.mutations_applied += 1;
                 }
@@ -3527,13 +3855,16 @@ fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("d"), Some(g_d), Some(s_d), Attribute::all())
         .accessor(js_string!("trimStart"), Some(g_ts), Some(s_ts), Attribute::all())
         .accessor(js_string!("trimEnd"), Some(g_te), Some(s_te), Attribute::all())
         .accessor(js_string!("trimOffset"), Some(g_to), Some(s_to), Attribute::all())
-        .build()
+        ;
+    crate::host_ext::attach_path_extensions(&mut init);
+    init.build()
 }
 
 fn build_anim_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
@@ -3548,13 +3879,16 @@ fn build_anim_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         json_to_js(&val, c)
     });
 
-    ObjectInitializer::new(ctx)
+    let mut init = ObjectInitializer::new(ctx);
+    init
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("tracks"), Some(g_tracks), None, Attribute::all())
         .function(NativeFunction::from_fn_ptr(anim_fn_set_keyframe), js_string!("setKeyframe"), 4)
         .function(NativeFunction::from_fn_ptr(anim_fn_clear_track), js_string!("clearTrack"), 1)
         .function(NativeFunction::from_fn_ptr(anim_fn_clear_all), js_string!("clearAll"), 0)
-        .build()
+        ;
+    crate::host_ext::attach_anim_extensions(&mut init);
+    init.build()
 }
 
 fn anim_fn_set_keyframe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -3574,7 +3908,8 @@ fn anim_fn_set_keyframe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
         _ => return Err(err_msg("Nilai keyframe harus berupa angka, [x, y], atau warna #hex")),
     };
     let easing = easing_str
-        .and_then(|s| serde_json::from_value::<EasingKind>(Value::String(s.to_lowercase())).ok())
+        .as_deref()
+        .map(crate::host_ext::parse_easing_any)
         .unwrap_or(EasingKind::Linear);
 
     with_bridge_mut(ctx, |b| {

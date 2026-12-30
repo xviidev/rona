@@ -315,19 +315,36 @@ fn layout_text_doc_lines_scaled(
                         && (!buf.is_empty() || cur_line_w > 0.0)
                     {
                         if !buf.is_empty() {
-                            let (m_buf, runs_buf) =
-                                shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
                             let line = lines.last_mut().unwrap();
-                            line.width += m_buf.width as f64;
                             line.height = line.height.max((s_size * lh_mul) as f64);
                             line.max_font_size = line.max_font_size.max(s_size);
-                            line.segments.push(TextDocSegment {
-                                span_idx,
-                                font_size: s_size,
-                                width: m_buf.width as f64,
-                                height: m_buf.height.max(s_size) as f64,
-                                runs: runs_buf,
-                            });
+                            let trimmed = buf.trim_end();
+                            if doc.align == TextAlign::Justify && trimmed.contains(' ') {
+                                let words: Vec<&str> = trimmed.split(' ').filter(|w| !w.is_empty()).collect();
+                                for (wi, w) in words.iter().enumerate() {
+                                    let tok = if wi + 1 < words.len() { format!("{w} ") } else { (*w).to_string() };
+                                    let (mw_seg, rw_seg) = shape_seg(&tok, s_fam, s_size, s_wt, span.italic);
+                                    line.width += mw_seg.width as f64;
+                                    line.segments.push(TextDocSegment {
+                                        span_idx,
+                                        font_size: s_size,
+                                        width: mw_seg.width as f64,
+                                        height: mw_seg.height.max(s_size) as f64,
+                                        runs: rw_seg,
+                                    });
+                                }
+                            } else {
+                                let (m_buf, runs_buf) =
+                                    shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
+                                line.width += m_buf.width as f64;
+                                line.segments.push(TextDocSegment {
+                                    span_idx,
+                                    font_size: s_size,
+                                    width: m_buf.width as f64,
+                                    height: m_buf.height.max(s_size) as f64,
+                                    runs: runs_buf,
+                                });
+                            }
                             buf.clear();
                         }
                         if max_lines.is_some_and(|ml| lines.len() >= ml) {
@@ -426,18 +443,35 @@ fn layout_text_doc_lines_scaled(
                     }
                 }
                 if !buf.is_empty() {
-                    let (m_buf, runs_buf) = shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
                     let line = lines.last_mut().unwrap();
-                    line.width += m_buf.width as f64;
                     line.height = line.height.max((s_size * lh_mul) as f64);
                     line.max_font_size = line.max_font_size.max(s_size);
-                    line.segments.push(TextDocSegment {
-                        span_idx,
-                        font_size: s_size,
-                        width: m_buf.width as f64,
-                        height: m_buf.height.max(s_size) as f64,
-                        runs: runs_buf,
-                    });
+                    let trimmed = buf.trim_end();
+                    if doc.align == TextAlign::Justify && trimmed.contains(' ') {
+                        let words: Vec<&str> = trimmed.split(' ').filter(|w| !w.is_empty()).collect();
+                        for (wi, w) in words.iter().enumerate() {
+                            let tok = if wi + 1 < words.len() { format!("{w} ") } else { (*w).to_string() };
+                            let (mw_seg, rw_seg) = shape_seg(&tok, s_fam, s_size, s_wt, span.italic);
+                            line.width += mw_seg.width as f64;
+                            line.segments.push(TextDocSegment {
+                                span_idx,
+                                font_size: s_size,
+                                width: mw_seg.width as f64,
+                                height: mw_seg.height.max(s_size) as f64,
+                                runs: rw_seg,
+                            });
+                        }
+                    } else {
+                        let (m_buf, runs_buf) = shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
+                        line.width += m_buf.width as f64;
+                        line.segments.push(TextDocSegment {
+                            span_idx,
+                            font_size: s_size,
+                            width: m_buf.width as f64,
+                            height: m_buf.height.max(s_size) as f64,
+                            runs: runs_buf,
+                        });
+                    }
                 }
             } else {
                 let (m, runs) = shape_seg(part, s_fam, s_size, s_wt, span.italic);

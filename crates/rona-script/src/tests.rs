@@ -107,7 +107,7 @@ fn scene_dom_query_selector_tree_mutation_and_define_inputs() {
 
 #[test]
 fn node_script_uses_local_time_and_culls_inactive_nodes() {
-    let mut active = Node::new("ActiveBox", Content::Shape(ShapeGeometry::Rect))
+    let mut active = Node::new("ActiveBox", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0))
         .with_timing(1.0, Some(3.0));
     active.script = Some(
@@ -118,7 +118,7 @@ fn node_script_uses_local_time_and_culls_inactive_nodes() {
         .to_string(),
     );
 
-    let mut future = Node::new("FutureBox", Content::Shape(ShapeGeometry::Rect))
+    let mut future = Node::new("FutureBox", Content::shape(ShapeGeometry::Rect))
         .with_frame(Frame::rect(0.0, 0.0, 100.0, 100.0))
         .with_timing(5.0, Some(2.0));
     future.script = Some("throw new Error('Seharusnya di-cull dan tidak jalan!');".to_string());
@@ -196,7 +196,7 @@ fn scene_resize_and_assets_api_work_with_on_frame_hook() {
         "##
         .to_string(),
     );
-    let mut bg = Node::new("BG", Content::Shape(ShapeGeometry::Rect));
+    let mut bg = Node::new("BG", Content::shape(ShapeGeometry::Rect));
     bg.frame = Frame::sized(100.0, 100.0);
     scene.root = scene.root.with_child(bg);
 
@@ -322,7 +322,7 @@ fn full_power_script_api_style_text_effects_media_path_audio_and_anim() {
 
     let mut path_node = Node::new(
         "StrokePath",
-        Content::Shape(rona_core::ShapeGeometry::Path {
+        Content::shape(rona_core::ShapeGeometry::Path {
             d: Bindable::Static("M0 0 L100 100".into()),
             view_box: None,
             trim_start: 0.0,
@@ -603,4 +603,261 @@ mod hardening {
         assert_eq!(o3.overrides.get("sin0"), Some(&json!(0)));
         assert_eq!(o3.overrides.get("now_iso"), Some(&json!("2026-01-01 00:01:05")));
     }
+
+    #[test]
+    fn dom_track_point_child_node_drives_script_at_current_time() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("TrackPointScript", 1920, 1080, 30);
+
+        let mut video = rona_core::Node::new(
+            "Clip",
+            rona_core::Content::Video {
+                src: rona_core::Bindable::Static(String::new()),
+                asset_id: Some(uuid::Uuid::new_v4()),
+                in_point: 0.0,
+                speed: 1.0,
+                reversed: false,
+                loop_media: false,
+                fit: rona_core::MediaFit::Cover,
+                freeze_frame: None,
+            },
+        );
+        video.timing.start = 1.0;
+        video.timing.duration = Some(4.0);
+
+        let mut tp = rona_core::Node::new("Eye", rona_core::Content::Empty).with_role("track_point");
+        tp.frame.x = rona_core::Length::Px(100.0);
+        tp.frame.y = rona_core::Length::Px(200.0);
+        let mut tx = rona_core::Track::new();
+        tx.keyframes.push(rona_core::TrackKeyframe::new(0.0, 200.0));
+        tx.keyframes.push(rona_core::TrackKeyframe::new(2.0, 600.0));
+        let mut ty = rona_core::Track::new();
+        ty.keyframes.push(rona_core::TrackKeyframe::new(0.0, 300.0));
+        ty.keyframes.push(rona_core::TrackKeyframe::new(2.0, 500.0));
+        tp.anim.tracks.insert(rona_core::anim::prop::FRAME_X.to_string(), tx);
+        tp.anim.tracks.insert(rona_core::anim::prop::FRAME_Y.to_string(), ty);
+        let tp_id = tp.id;
+        video.children.push(tp);
+
+        let callout = rona_core::Node::new(
+            "Balloon",
+            rona_core::Content::shape(rona_core::ShapeGeometry::Rect),
+        );
+        let callout_id = callout.id;
+
+        scene.root.children.push(video);
+        scene.root.children.push(callout);
+
+        let script = r##"
+            const eye = scene.querySelector("#Eye");
+            const same = scene.querySelector("video > .track_point");
+            const balloon = scene.querySelector("#Balloon");
+            scene.export("same_id", eye.id === same.id);
+            balloon.x = eye.x + 50;
+            balloon.y = eye.y - 30;
+        "##;
+
+        // Global time = 2.0 -> video starts at 1.0 -> Track Point local_t = 1.0 (midpoint of 0..2)
+        // Expected eye.x = 400.0, eye.y = 400.0 -> balloon = (450.0, 370.0)
+        let out = rt.run_eval(script, &mut scene, &ctx_at(2.0)).unwrap();
+        assert_eq!(out.overrides.get("same_id"), Some(&json!(true)));
+        assert_eq!(scene.find_node(tp_id).unwrap().role.as_deref(), Some("track_point"));
+        let b = scene.find_node(callout_id).unwrap();
+        assert!((b.frame.x.resolve(1920.0).unwrap() - 450.0).abs() < 1e-3);
+        assert!((b.frame.y.resolve(1080.0).unwrap() - 370.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_morph_proxy_and_evaluate_at() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("MorphTest", 1000, 1000, 30);
+        let script = r##"
+            const n = scene.createNode("path", {
+                name: "Blob",
+                x: 100, y: 100, width: 400, height: 400,
+                d: "M 0 0 L 400 0 L 400 400 L 0 400 Z",
+                fillRule: "evenodd"
+            });
+            scene.root.append(n);
+            n.morph.enabled = true;
+            n.morph.algorithm = "elastic";
+            n.morph.waveDirection = "radial_out";
+            n.morph.stagger = 0.35;
+            n.morph.overshoot = 0.2;
+            n.morph.phaseOffset = 0.15;
+            n.morph.reverseWinding = true;
+            n.morph.subpathPolicy = "split_largest";
+            const count = n.morph.addTarget("M 200 0 L 400 200 L 200 400 L 0 200 Z", { label: "Diamond" });
+            n.morph.progress = 0.5;
+            const midD = n.morph.evaluateAt(0.5);
+            scene.export("count", count);
+            scene.export("algo", n.morph.algorithm);
+            scene.export("mid_has_m", typeof midD === "string" && midD.includes("M "));
+            scene.export("fill_rule", n.shape.fillRule);
+        "##;
+        let out = rt.run_eval(script, &mut scene, &ctx_at(0.0)).unwrap();
+        assert_eq!(out.overrides.get("count"), Some(&json!(1)));
+        assert_eq!(out.overrides.get("algo"), Some(&json!("elastic")));
+        assert_eq!(out.overrides.get("mid_has_m"), Some(&json!(true)));
+        assert_eq!(out.overrides.get("fill_rule"), Some(&json!("evenodd")));
+        let blob = scene.root.children.iter().find(|c| c.name == "Blob").unwrap();
+        let m = blob.content.shape_morph().expect("morph attached");
+        assert!(m.enabled);
+        assert_eq!(m.targets.len(), 1);
+        assert!((m.progress - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_shape_layout_frame_transform_and_style_extensions() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("StyleLayoutTest", 1920, 1080, 30);
+        let script = r##"
+            const box = scene.createNode("group", { name: "Card", width: 800, height: 400 });
+            box.layout.enabled = true;
+            box.layout.mode = "grid";
+            box.layout.columns = 3;
+            box.layout.gap = 16;
+            box.layout.padding = { top: 10, right: 20, bottom: 10, left: 20 };
+            box.layout.align = "center";
+            box.layout.justify = "space_between";
+
+            const star = scene.createNode("star", { name: "Badge", width: 200, height: 200 });
+            star.shape.sides = 7;
+            star.shape.innerRadius = 0.4;
+            star.shape.cornerRounding = 0.25;
+            star.frame.position = "flow";
+            star.frame.flex = { grow: 1, shrink: 0, alignSelf: "stretch" };
+            star.transform.anchorX = 0.25;
+            star.transform.anchorY = 0.75;
+            star.style.stroke = "#FF3366";
+            star.style.strokeWidth = 6;
+            star.style.strokeAlign = "outside";
+            star.style.strokeCap = "round";
+            star.style.strokeJoin = "bevel";
+            star.style.strokeDash = [12, 6];
+            star.style.strokeDashOffset = 4;
+            star.style.setConicGradient([[0, "#FF0000"], [0.5, "#00FF00"], [1, "#0000FF"]], [0.5, 0.5], 45);
+            star.style.crop = { left: 0.1, top: 0.05, right: 0.1, bottom: 0.05 };
+            star.style.setWarp("arc", 0.5);
+            star.style.warpIntensity = 0.6;
+
+            const maskShape = scene.createNode("ellipse", { name: "MaskCircle", width: 200, height: 200 });
+            box.append(star, maskShape);
+            scene.root.append(box);
+            const mCount = star.style.addMask(maskShape, { kind: "inverted_alpha", feather: 4 });
+
+            const line = scene.createNode("line", { name: "Divider", from: [0, 0], to: [300, 120] });
+            scene.root.append(line);
+
+            scene.export("mask_count", mCount);
+            scene.export("cols", box.layout.columns);
+            scene.export("sides", star.shape.sides);
+            scene.export("anchor_x", star.transform.anchorX);
+            scene.export("line_to", line.shape.to);
+            scene.export("stroke_cap", star.style.strokeCap);
+            scene.export("warp_i", star.style.warpIntensity);
+        "##;
+        let out = rt.run_eval(script, &mut scene, &ctx_at(0.0)).unwrap();
+        assert_eq!(out.overrides.get("mask_count"), Some(&json!(1)));
+        assert_eq!(out.overrides.get("cols"), Some(&json!(3)));
+        assert_eq!(out.overrides.get("sides"), Some(&json!(7)));
+        assert_eq!(out.overrides.get("anchor_x"), Some(&json!(0.25)));
+        assert_eq!(out.overrides.get("line_to"), Some(&json!([300, 120])));
+        assert_eq!(out.overrides.get("stroke_cap"), Some(&json!("round")));
+        assert!((out.overrides.get("warp_i").unwrap().as_f64().unwrap() - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_vector_network_text_path_anim_loop_shader_and_ease() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("PowerUserTest", 1920, 1080, 30);
+        let script = r##"
+            const p = scene.createNode("path", { name: "PenPath", d: "M 0 0 C 50 100 150 100 200 0" });
+            p.path.widthProfile = [{ seg_index: 0, t: 0.5, left_width: 12, right_width: 12 }];
+            const vn = p.path.vectorNetwork;
+
+            const txt = scene.createNode("text", { name: "CurvedText", text: "RONA SCRIPT" });
+            txt.textStyle.setPath({ d: "M 0 200 Q 300 0 600 200", startOffset: 0.1, align: "center", side: "inside", effect: "skew" });
+            txt.anim.setKeyframe("style.opacity", 0.0, 0.0, "cubic_bezier(0.16, 1, 0.3, 1)");
+            txt.anim.setKeyframe("style.opacity", 2.0, 1.0, "ease_out_cubic");
+            txt.anim.loop = { mode: "ping_pong", count: 3, fitToDuration: true };
+            const midOpacity = txt.anim.eval("style.opacity", 1.0);
+
+            const fx = scene.createNode("effect", { name: "CustomFX", effectId: "vendor:wave", wgsl: "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" });
+            const tr = scene.createNode("transition", { name: "WipeTr", transitionId: "base:wipe", easing: "cubic_bezier(0.25, 0.1, 0.25, 1)" });
+            tr.setShader("@fragment fn tr_main() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }");
+
+            const comp = scene.createNode("composition", { name: "SubComp", elementId: "intro_card", speed: 1.5 });
+            comp.script = "node.opacity = ease.outBounce(progress);";
+
+            scene.root.append(p, txt, fx, tr, comp);
+
+            scene.export("vn_verts", vn ? vn.vertices.length : 0);
+            scene.export("wp_len", p.path.widthProfile.length);
+            scene.export("txt_path_d", txt.textStyle.path.d);
+            scene.export("mid_op_ok", midOpacity > 0.5 && midOpacity <= 1.0);
+            scene.export("loop_mode", txt.anim.loop.mode);
+            scene.export("tr_id", tr.transition.id);
+            scene.export("comp_script", comp.script);
+            scene.export("ease_cb", ease.cubicBezier(0.5, 0.16, 1, 0.3, 1));
+            scene.export("ease_bounce", ease.outBounce(0.75));
+            scene.export("ease_spring", ease.spring(0.5));
+        "##;
+        let out = rt.run_eval(script, &mut scene, &ctx_at(1.0)).unwrap();
+        assert!(out.overrides.get("vn_verts").unwrap().as_u64().unwrap() >= 2);
+        assert_eq!(out.overrides.get("wp_len"), Some(&json!(1)));
+        assert_eq!(out.overrides.get("txt_path_d"), Some(&json!("M 0 200 Q 300 0 600 200")));
+        assert_eq!(out.overrides.get("mid_op_ok"), Some(&json!(true)));
+        assert_eq!(out.overrides.get("loop_mode"), Some(&json!("ping_pong")));
+        assert_eq!(out.overrides.get("tr_id"), Some(&json!("base:wipe")));
+        assert_eq!(out.overrides.get("comp_script"), Some(&json!("node.opacity = ease.outBounce(progress);")));
+        assert!(out.overrides.get("ease_cb").unwrap().as_f64().unwrap() > 0.5);
+        assert!(out.overrides.get("ease_bounce").unwrap().as_f64().unwrap() > 0.5);
+        assert!(out.overrides.get("ease_spring").unwrap().as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn test_scene_tracks_pages_and_catalog_completeness() {
+        let rt = BoaScriptRuntime::new();
+        let mut scene = Scene::new("SceneExtTest", 1080, 1920, 30);
+        let mut tp = rona_core::Node::empty("FaceTrack").with_role("track_point");
+        let mut tx = rona_core::Track::new();
+        tx.keyframes.push(rona_core::TrackKeyframe::new(0.0, 100.0_f32));
+        tx.keyframes.push(rona_core::TrackKeyframe::new(2.0, 300.0_f32));
+        let mut ty = rona_core::Track::new();
+        ty.keyframes.push(rona_core::TrackKeyframe::new(0.0, 200.0_f32));
+        ty.keyframes.push(rona_core::TrackKeyframe::new(2.0, 400.0_f32));
+        let mut trot = rona_core::Track::new();
+        trot.keyframes.push(rona_core::TrackKeyframe::new(0.0, 0.0_f32));
+        trot.keyframes.push(rona_core::TrackKeyframe::new(2.0, 90.0_f32));
+        tp.anim.tracks.insert(rona_core::anim::prop::FRAME_X.to_string(), tx);
+        tp.anim.tracks.insert(rona_core::anim::prop::FRAME_Y.to_string(), ty);
+        tp.anim.tracks.insert(rona_core::anim::prop::TRANSFORM_ROTATION.to_string(), trot);
+        scene.root.children.push(tp);
+
+        let script = r##"
+            const s = scene.sampleTrack("FaceTrack", 1.0);
+            scene.export("track_count", scene.tracks.length);
+            scene.export("sx", s.x);
+            scene.export("sy", s.y);
+            scene.export("srot", s.rotation);
+            scene.export("pages_len", scene.pages.length);
+            scene.export("fonts_len", scene.fonts.length);
+        "##;
+        let out = rt.run_eval(script, &mut scene, &ctx_at(1.0)).unwrap();
+        assert_eq!(out.overrides.get("track_count"), Some(&json!(1)));
+        assert!((out.overrides.get("sx").unwrap().as_f64().unwrap() - 200.0).abs() < 1e-3);
+        assert!((out.overrides.get("sy").unwrap().as_f64().unwrap() - 300.0).abs() < 1e-3);
+        assert!((out.overrides.get("srot").unwrap().as_f64().unwrap() - 45.0).abs() < 1e-3);
+
+        let catalog = crate::build_script_catalog(&rona_base::PackageCatalog::new());
+        assert!(catalog.node_types.contains(&"path".to_string()));
+        assert!(catalog.node_types.contains(&"transition".to_string()));
+        assert!(catalog.node_types.contains(&"composition".to_string()));
+        assert!(catalog.sub_members.contains_key("morph"));
+        assert!(catalog.sub_members.contains_key("shape"));
+        assert!(catalog.sub_members.contains_key("layout"));
+        assert!(catalog.sub_members.contains_key("transition"));
+    }
+
 }

@@ -10,14 +10,21 @@ use crate::registry::GpuEffectOp;
 use crate::vector::cache::VectorCache;
 use crate::vector::effects::{affine_blur_radius, draw_blurred_glyph_shadow};
 use crate::vector::shapes::{
-    draw_paint_fill, draw_stroke, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient, unwarped_item_size, warp_bezpath,
+    draw_paint_fill, draw_stroke, draw_stroke_with_width, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient, unwarped_item_size, warp_bezpath,
 };
 use rona_core::{
     Color as RonaColor, Paint, RenderItem, ResolvedShadow, ResolvedTextDoc, ResolvedTextPath, ResolvedWarpMesh, StrokeAlign,
     TextAlign, TextBackgroundMode, TextPathAlign, TextPathEffect, TextPathSide, VerticalAlign,
 };
 use vello::kurbo::{self, Affine, BezPath, Rect, RoundedRect, Stroke};
-use vello::peniko::{Color, Fill, FontData, Mix};
+use vello::peniko::{BlendMode as PenikoBlendMode, Color, Compose, Fill, FontData, Mix};
+
+fn is_opaque_solid_paint(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid(c) => c.to_rgba8().map(|[_, _, _, a]| a == 255).unwrap_or(false),
+        _ => false,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text_doc_into_scene(
@@ -352,14 +359,24 @@ pub(crate) fn draw_text_doc_into_scene(
 
     let mut positioned: Vec<PositionedSeg<'_>> = Vec::new();
     let mut cursor_y = y0;
-    for line in &layout.lines {
+    let total_lines = layout.lines.len();
+    for (line_idx, line) in layout.lines.iter().enumerate() {
         let line_x0 = match doc.align {
             TextAlign::Left | TextAlign::Justify => x0,
             TextAlign::Center => x0 + (mw - line.width) * 0.5,
             TextAlign::Right => x0 + (mw - line.width),
         };
+        let justify_gap = if doc.align == TextAlign::Justify
+            && line_idx + 1 < total_lines
+            && line.segments.len() > 1
+            && mw > line.width + 0.5
+        {
+            (mw - line.width) / (line.segments.len() - 1) as f64
+        } else {
+            0.0
+        };
         let mut cursor_x = line_x0;
-        for seg in &line.segments {
+        for (seg_idx, seg) in line.segments.iter().enumerate() {
             let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
             let sw = seg.width.max(1.0);
             let sh = seg.height.max(seg.font_size as f64);
@@ -402,6 +419,9 @@ pub(crate) fn draw_text_doc_into_scene(
                 is_active: doc.spans[seg.span_idx].active_progress > 0.001,
             });
             cursor_x += seg.width;
+            if justify_gap > 0.0 && seg_idx + 1 < line.segments.len() {
+                cursor_x += justify_gap;
+            }
         }
         cursor_y += line.height;
     }
@@ -601,18 +621,53 @@ pub(crate) fn draw_text_doc_into_scene(
                 .as_ref()
                 .or(doc.stroke.as_ref())
                 .or(item.style.strokes.first());
+            let span_fill = &doc.spans[seg.span_idx].fill;
             if let Some(st) = eff_stroke {
                 if st.width > 0.001 && st.align == StrokeAlign::Outside {
                     let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);
-                    draw_gpu_glyph_runs_paint(
-                        scene,
-                        cache,
-                        &seg.runs,
-                        span_tr,
-                        &st.paint,
-                        seg_bounds,
-                        Some(&vstroke),
-                    );
+                    if is_opaque_solid_paint(span_fill) {
+                        draw_gpu_glyph_runs_paint(
+                            scene,
+                            cache,
+                            &seg.runs,
+                            span_tr,
+                            &st.paint,
+                            seg_bounds,
+                            Some(&vstroke),
+                        );
+                    } else {
+                        let pad = (st.width as f64) * 2.5 + 8.0;
+                        let clip_rect = seg_bounds.inflate(pad, pad);
+                        let mask_white = Paint::solid("#FFFFFF");
+                        scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, span_tr, &clip_rect);
+                        draw_gpu_glyph_runs_paint(
+                            scene,
+                            cache,
+                            &seg.runs,
+                            span_tr,
+                            &st.paint,
+                            seg_bounds,
+                            Some(&vstroke),
+                        );
+                        scene.push_layer(
+                            Fill::NonZero,
+                            PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                            1.0,
+                            span_tr,
+                            &clip_rect,
+                        );
+                        draw_gpu_glyph_runs_paint(
+                            scene,
+                            cache,
+                            &seg.runs,
+                            span_tr,
+                            &mask_white,
+                            seg_bounds,
+                            None,
+                        );
+                        scene.pop_layer();
+                        scene.pop_layer();
+                    }
                 }
             }
 
@@ -621,19 +676,14 @@ pub(crate) fn draw_text_doc_into_scene(
                 cache,
                 &seg.runs,
                 span_tr,
-                &doc.spans[seg.span_idx].fill,
+                span_fill,
                 seg_bounds,
                 None,
             );
 
             if let Some(st) = eff_stroke {
-                if st.width > 0.001 && st.align != StrokeAlign::Outside {
-                    let w = if st.align == StrokeAlign::Inside {
-                        st.width * 0.65
-                    } else {
-                        st.width
-                    };
-                    let vstroke = map_stroke_spec_with_width(st, w);
+                if st.width > 0.001 && st.align == StrokeAlign::Center {
+                    let vstroke = map_stroke_spec_with_width(st, st.width);
                     draw_gpu_glyph_runs_paint(
                         scene,
                         cache,
@@ -643,6 +693,39 @@ pub(crate) fn draw_text_doc_into_scene(
                         seg_bounds,
                         Some(&vstroke),
                     );
+                } else if st.width > 0.001 && st.align == StrokeAlign::Inside {
+                    let pad = (st.width as f64) * 2.5 + 8.0;
+                    let clip_rect = seg_bounds.inflate(pad, pad);
+                    let mask_white = Paint::solid("#FFFFFF");
+                    let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, span_tr, &clip_rect);
+                    draw_gpu_glyph_runs_paint(
+                        scene,
+                        cache,
+                        &seg.runs,
+                        span_tr,
+                        &mask_white,
+                        seg_bounds,
+                        None,
+                    );
+                    scene.push_layer(
+                        Fill::NonZero,
+                        PenikoBlendMode::new(Mix::Normal, Compose::SrcIn),
+                        1.0,
+                        span_tr,
+                        &clip_rect,
+                    );
+                    draw_gpu_glyph_runs_paint(
+                        scene,
+                        cache,
+                        &seg.runs,
+                        span_tr,
+                        &st.paint,
+                        seg_bounds,
+                        Some(&vstroke),
+                    );
+                    scene.pop_layer();
+                    scene.pop_layer();
                 }
             }
 
@@ -1643,31 +1726,103 @@ fn draw_text_on_path_into_scene(
                             0.0,
                         ) {
                             gpath.apply_affine(local_glyph_aff);
+                            let span_fill = &flat_doc.spans[seg.span_idx].fill;
                             if let Some(st) = stroke_spec {
-                                draw_stroke(scene, st, tr, &gpath, bounds, eff_opacity);
+                                if st.align == StrokeAlign::Outside {
+                                    if is_opaque_solid_paint(span_fill) {
+                                        draw_stroke_with_width(scene, st, st.width * 2.0, tr, &gpath, bounds, eff_opacity);
+                                    } else {
+                                        let clip_rect = bounds.inflate((st.width as f64) * 2.5 + 8.0, (st.width as f64) * 2.5 + 8.0);
+                                        scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
+                                        draw_stroke_with_width(scene, st, st.width * 2.0, tr, &gpath, bounds, eff_opacity);
+                                        scene.push_layer(
+                                            Fill::NonZero,
+                                            PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                                            1.0,
+                                            tr,
+                                            &clip_rect,
+                                        );
+                                        scene.fill(Fill::NonZero, tr, Color::WHITE, None, &gpath);
+                                        scene.pop_layer();
+                                        scene.pop_layer();
+                                    }
+                                }
                             }
-                            draw_paint_fill(scene, &flat_doc.spans[seg.span_idx].fill, Fill::NonZero, tr, &gpath, bounds, eff_opacity);
+                            draw_paint_fill(scene, span_fill, Fill::NonZero, tr, &gpath, bounds, eff_opacity);
+                            if let Some(st) = stroke_spec {
+                                match st.align {
+                                    StrokeAlign::Center => {
+                                        draw_stroke(scene, st, tr, &gpath, bounds, eff_opacity);
+                                    }
+                                    StrokeAlign::Inside => {
+                                        scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &gpath);
+                                        draw_stroke_with_width(scene, st, st.width * 2.0, tr, &gpath, bounds, eff_opacity);
+                                        scene.pop_layer();
+                                    }
+                                    StrokeAlign::Outside => {}
+                                }
+                            }
                             continue;
                         }
                     }
 
                     let single = std::iter::once(vello::Glyph { id: g.id, x: 0.0, y: 0.0 });
-                    if let Some(st) = stroke_spec {
-                        let st_color = match &st.paint {
+                    let resolve_stroke_col = |p: &Paint| -> Color {
+                        match p {
                             Paint::Solid(c) => c
                                 .to_rgba8()
                                 .map(|[r, g_c, b, a]| Color::from_rgba8(r, g_c, b, a))
                                 .unwrap_or(Color::BLACK),
-                            _ => Color::BLACK,
-                        };
-                        let vello_stroke = Stroke::new(st.width as f64);
-                        scene
-                            .draw_glyphs(&font)
-                            .font_size(run.font_size)
-                            .normalized_coords(&run.normalized_coords)
-                            .brush(st_color)
-                            .transform(glyph_tr)
-                            .draw(&vello_stroke, single.clone());
+                            Paint::LinearGradient { stops, .. }
+                            | Paint::RadialGradient { stops, .. }
+                            | Paint::ConicGradient { stops, .. } => stops
+                                .first()
+                                .and_then(|s| s.color.to_rgba8())
+                                .map(|[r, g_c, b, a]| Color::from_rgba8(r, g_c, b, a))
+                                .unwrap_or(Color::BLACK),
+                        }
+                    };
+                    if let Some(st) = stroke_spec {
+                        if st.align == StrokeAlign::Outside {
+                            let st_color = resolve_stroke_col(&st.paint);
+                            let vello_stroke = map_stroke_spec_with_width(st, st.width * 2.0);
+                            if is_opaque_solid_paint(&flat_doc.spans[seg.span_idx].fill) {
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(st_color)
+                                    .transform(glyph_tr)
+                                    .draw(&vello_stroke, single.clone());
+                            } else {
+                                let fs = (run.font_size as f64) * 2.0 + (st.width as f64) * 2.5 + 8.0;
+                                let g_clip = Rect::new(-fs, -fs, fs, fs);
+                                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, glyph_tr, &g_clip);
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(st_color)
+                                    .transform(glyph_tr)
+                                    .draw(&vello_stroke, single.clone());
+                                scene.push_layer(
+                                    Fill::NonZero,
+                                    PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                                    1.0,
+                                    glyph_tr,
+                                    &g_clip,
+                                );
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(Color::WHITE)
+                                    .transform(glyph_tr)
+                                    .draw(Fill::NonZero, single.clone());
+                                scene.pop_layer();
+                                scene.pop_layer();
+                            }
+                        }
                     }
                     scene
                         .draw_glyphs(&font)
@@ -1675,7 +1830,52 @@ fn draw_text_on_path_into_scene(
                         .normalized_coords(&run.normalized_coords)
                         .brush(solid_color)
                         .transform(glyph_tr)
-                        .draw(Fill::NonZero, single);
+                        .draw(Fill::NonZero, single.clone());
+                    if let Some(st) = stroke_spec {
+                        let st_color = resolve_stroke_col(&st.paint);
+                        match st.align {
+                            StrokeAlign::Center => {
+                                let vello_stroke = map_stroke_spec_with_width(st, st.width);
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(st_color)
+                                    .transform(glyph_tr)
+                                    .draw(&vello_stroke, single);
+                            }
+                            StrokeAlign::Inside => {
+                                let fs = (run.font_size as f64) * 2.0 + (st.width as f64) * 2.5 + 8.0;
+                                let g_clip = Rect::new(-fs, -fs, fs, fs);
+                                let vello_stroke = map_stroke_spec_with_width(st, st.width * 2.0);
+                                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, glyph_tr, &g_clip);
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(Color::WHITE)
+                                    .transform(glyph_tr)
+                                    .draw(Fill::NonZero, single.clone());
+                                scene.push_layer(
+                                    Fill::NonZero,
+                                    PenikoBlendMode::new(Mix::Normal, Compose::SrcIn),
+                                    1.0,
+                                    glyph_tr,
+                                    &g_clip,
+                                );
+                                scene
+                                    .draw_glyphs(&font)
+                                    .font_size(run.font_size)
+                                    .normalized_coords(&run.normalized_coords)
+                                    .brush(st_color)
+                                    .transform(glyph_tr)
+                                    .draw(&vello_stroke, single);
+                                scene.pop_layer();
+                                scene.pop_layer();
+                            }
+                            StrokeAlign::Outside => {}
+                        }
+                    }
                 }
             }
             cursor_x += seg.width;
@@ -1774,10 +1974,42 @@ fn draw_warped_text_doc_into_scene(
                         scene.fill(Fill::NonZero, sh_tr, sh_col, None, &warped);
                     }
                 }
+                let span_fill = &doc.spans[seg.span_idx].fill;
                 if let Some(st) = stroke_spec {
-                    draw_stroke(scene, st, tr, &warped, bounds, eff_opacity);
+                    if st.align == StrokeAlign::Outside {
+                        if is_opaque_solid_paint(span_fill) {
+                            draw_stroke_with_width(scene, st, st.width * 2.0, tr, &warped, bounds, eff_opacity);
+                        } else {
+                            let clip_rect = bounds.inflate((st.width as f64) * 2.5 + 8.0, (st.width as f64) * 2.5 + 8.0);
+                            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
+                            draw_stroke_with_width(scene, st, st.width * 2.0, tr, &warped, bounds, eff_opacity);
+                            scene.push_layer(
+                                Fill::NonZero,
+                                PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                                1.0,
+                                tr,
+                                &clip_rect,
+                            );
+                            scene.fill(Fill::NonZero, tr, Color::WHITE, None, &warped);
+                            scene.pop_layer();
+                            scene.pop_layer();
+                        }
+                    }
                 }
-                draw_paint_fill(scene, &doc.spans[seg.span_idx].fill, Fill::NonZero, tr, &warped, bounds, eff_opacity);
+                draw_paint_fill(scene, span_fill, Fill::NonZero, tr, &warped, bounds, eff_opacity);
+                if let Some(st) = stroke_spec {
+                    match st.align {
+                        StrokeAlign::Center => {
+                            draw_stroke(scene, st, tr, &warped, bounds, eff_opacity);
+                        }
+                        StrokeAlign::Inside => {
+                            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &warped);
+                            draw_stroke_with_width(scene, st, st.width * 2.0, tr, &warped, bounds, eff_opacity);
+                            scene.pop_layer();
+                        }
+                        StrokeAlign::Outside => {}
+                    }
+                }
             }
             cur_x += seg.width;
         }

@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 use vello::kurbo::{self, Affine, BezPath, Point, Rect, Shape};
-use vello::peniko::{Color, Fill, Mix};
+use vello::peniko::{BlendMode as PenikoBlendMode, Color, Compose, Fill, Mix};
 
 /// State for the GPU-resident accumulator (`accum_buf` in `GpuSurfacePool`).
 pub(crate) struct GpuAccumState<'a> {
@@ -443,9 +443,33 @@ pub(crate) fn draw_item_into_scene<'f>(
             out_h,
             &mut gpu_accum,
         );
+        let has_opaque_fill = body_fill
+            .into_iter()
+            .chain(item.style.fills.iter())
+            .any(|p| match p {
+                Paint::Solid(c) => c.to_rgba8().is_some_and(|rgba| rgba[3] == 255),
+                _ => false,
+            });
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
             if st.align == StrokeAlign::Outside && st.width > 0.001 {
-                draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
+                if has_opaque_fill {
+                    draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
+                } else {
+                    let pad = (st.width as f64) * 2.5 + 4.0;
+                    let outer_clip = bounds.inflate(pad, pad);
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &outer_clip);
+                    draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
+                    scene.push_layer(
+                        fill_rule,
+                        PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                        1.0,
+                        tr,
+                        shape,
+                    );
+                    scene.fill(fill_rule, tr, Color::WHITE, None, shape);
+                    scene.pop_layer();
+                    scene.pop_layer();
+                }
             }
         }
         if let Some(p) = body_fill {
@@ -527,7 +551,13 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let total = count * 2;
                 (0..total)
                     .map(|i| {
-                        let r = if i % 2 == 0 { outer_r } else { *ir } as f64;
+                        let r = if i % 2 == 0 {
+                            outer_r
+                        } else if *ir <= 1.0 {
+                            outer_r * (*ir).clamp(0.05, 0.99)
+                        } else {
+                            (*ir).min(outer_r * 0.99)
+                        } as f64;
                         let a = -std::f64::consts::FRAC_PI_2
                             + (i as f64 / total as f64) * std::f64::consts::TAU;
                         [r * a.cos(), r * a.sin()]
@@ -703,19 +733,18 @@ pub(crate) fn draw_item_into_scene<'f>(
                         }
                     });
                 let fill_target = region_fill_owned.as_ref().unwrap_or(effective_path);
-                for b in &item.style.fills {
-                    let p = b;
-                    draw_paint_fill(scene, p, vello_rule, path_tr, fill_target, bounds, 1.0);
-                }
-                draw_inner_shadows_for_shape(scene, fill_target, path_tr, &item.style.shadows, bw, bh);
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                 let has_var_width = network.as_ref().is_some_and(|vn| vn.has_variable_width());
-                for st in &item.style.strokes {
+                let path_has_opaque_fill = item.style.fills.iter().any(|p| match p {
+                    Paint::Solid(c) => c.to_rgba8().is_some_and(|rgba| rgba[3] == 255),
+                    _ => false,
+                });
+                let draw_path_stroke_pass = |scene: &mut vello::Scene, st: &ResolvedStroke, width_mult: f32| {
                     if !is_trimmed && has_var_width {
                         if let Some(vn) = network.as_ref() {
                             let raw_vw = build_variable_width_stroke_outline(
                                 vn,
-                                (st.width as f64) / vb_scale.max(1e-3),
+                                ((st.width * width_mult) as f64) / vb_scale.max(1e-3),
                                 st.line_cap,
                                 st.line_join,
                                 st.miter_limit as f64,
@@ -748,6 +777,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 ((s + (*trim_offset as f64)) * total_len).rem_euclid(total_len);
                             let dash_off = (-start_pos).rem_euclid(period);
                             let mut vstroke = map_stroke_spec(st);
+                            vstroke.width *= width_mult as f64;
                             vstroke.dash_pattern = vec![dash_len, gap_len].into();
                             vstroke.dash_offset = dash_off;
                             draw_paint_stroke(
@@ -760,8 +790,51 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 1.0,
                             );
                         }
+                    } else if (width_mult - 1.0).abs() > 1e-3 {
+                        draw_stroke_with_width(scene, st, st.width * width_mult, path_tr, effective_path, bounds, 1.0);
                     } else {
                         draw_stroke(scene, st, path_tr, effective_path, bounds, 1.0);
+                    }
+                };
+                for st in &item.style.strokes {
+                    if st.align == StrokeAlign::Outside && st.width > 0.001 {
+                        if path_has_opaque_fill {
+                            draw_path_stroke_pass(scene, st, 2.0);
+                        } else {
+                            let pad = (st.width as f64) * 2.5 + 4.0;
+                            let outer_clip = bounds.inflate(pad, pad);
+                            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, path_tr, &outer_clip);
+                            draw_path_stroke_pass(scene, st, 2.0);
+                            scene.push_layer(
+                                vello_rule,
+                                PenikoBlendMode::new(Mix::Normal, Compose::DestOut),
+                                1.0,
+                                path_tr,
+                                fill_target,
+                            );
+                            scene.fill(vello_rule, path_tr, Color::WHITE, None, fill_target);
+                            scene.pop_layer();
+                            scene.pop_layer();
+                        }
+                    }
+                }
+                for b in &item.style.fills {
+                    let p = b;
+                    draw_paint_fill(scene, p, vello_rule, path_tr, fill_target, bounds, 1.0);
+                }
+                draw_inner_shadows_for_shape(scene, fill_target, path_tr, &item.style.shadows, bw, bh);
+                for st in &item.style.strokes {
+                    if st.width <= 0.001 {
+                        continue;
+                    }
+                    match st.align {
+                        StrokeAlign::Outside => {}
+                        StrokeAlign::Center => draw_path_stroke_pass(scene, st, 1.0),
+                        StrokeAlign::Inside => {
+                            scene.push_layer(vello_rule, Mix::Normal, 1.0, path_tr, fill_target);
+                            draw_path_stroke_pass(scene, st, 2.0);
+                            scene.pop_layer();
+                        }
                     }
                 }
                 if is_cropped {

@@ -446,11 +446,11 @@ impl ViewportSession {
         let plan = self.cached_plan.as_ref()?;
         let item = plan.items.iter().find(|i| i.node_id == node_id)?;
         let node = find_node_ref(&self.scene.root, node_id)?;
-        if let Content::Shape(ShapeGeometry::Path {
+        if let Content::Shape { geometry: ShapeGeometry::Path {
             view_box,
             network: Some(ref net),
             ..
-        }) = node.content
+        }, .. } = node.content
         {
             Some((VectorTransform::from_item(item, view_box), net))
         } else {
@@ -547,12 +547,12 @@ impl ViewportSession {
         let Some(node) = find_node_mut(&mut self.scene.root, node_id) else {
             return false;
         };
-        let Content::Shape(ShapeGeometry::Path {
+        let Content::Shape { geometry: ShapeGeometry::Path {
             ref mut d,
             ref mut view_box,
             network: Some(ref mut net),
             ..
-        }) = node.content
+        }, .. } = node.content
         else {
             return false;
         };
@@ -622,7 +622,7 @@ impl ViewportSession {
         let v0 = net.add_vertex(world_pt.x, world_pt.y, 0.0);
         let mut node = Node::new(
             "Path",
-            Content::Shape(ShapeGeometry::Path {
+            Content::Shape { geometry: ShapeGeometry::Path {
                 d: Bindable::static_val(net.to_svg_path()),
                 view_box: Some([0.0, 0.0, sw, sh]),
                 trim_start: 0.0,
@@ -630,7 +630,7 @@ impl ViewportSession {
                 trim_offset: 0.0,
                 fill_rule: rona_core::FillRule::NonZero,
                 network: Some(net),
-            }),
+            }, morph: None },
         );
         node.frame = Frame::rect(0.0, 0.0, sw, sh);
         node.style.strokes.push(rona_core::StrokeSpec {
@@ -856,11 +856,11 @@ impl ViewportSession {
                             let Some(node) = find_node_ref(&self.scene.root, item.node_id) else {
                                 continue;
                             };
-                            let Content::Shape(ShapeGeometry::Path {
+                            let Content::Shape { geometry: ShapeGeometry::Path {
                                 view_box,
                                 network: Some(net),
                                 ..
-                            }) = &node.content
+                            }, .. } = &node.content
                             else {
                                 continue;
                             };
@@ -878,10 +878,10 @@ impl ViewportSession {
                         // tanpa menghapus vertex atau membelah segmen pada klik pertama.
                         // Bila yang diklik adalah ujung terbuka (degree <= 1), langsung siapkan sambungan rantai.
                         if let Some(node) = find_node_ref(&self.scene.root, nid) {
-                            if let Content::Shape(ShapeGeometry::Path {
+                            if let Content::Shape { geometry: ShapeGeometry::Path {
                                 network: Some(net),
                                 ..
-                            }) = &node.content
+                            }, .. } = &node.content
                             {
                                 if let Some(crate::vector_edit::VectorHit::Vertex(v_idx)) =
                                     ve.hit_test(pos, net, &xf, &self.camera)
@@ -921,7 +921,7 @@ impl ViewportSession {
                         .and_then(|p| p.items.iter().rev().find(|it| !it.locked && it.world_bounds.min_x <= world_pt.x && world_pt.x <= it.world_bounds.max_x && it.world_bounds.min_y <= world_pt.y && world_pt.y <= it.world_bounds.max_y).map(|it| it.node_id));
                     if let Some(nid) = hit_id {
                         let is_shape = find_node_ref(&self.scene.root, nid)
-                            .is_some_and(|n| matches!(n.content, Content::Shape(_)));
+                            .is_some_and(|n| matches!(n.content, Content::Shape { .. }));
                         if is_shape {
                             let (ew, eh) = self
                                 .cached_plan
@@ -945,7 +945,7 @@ impl ViewportSession {
                             let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                                 let item = p.items.iter().find(|i| i.node_id == nid)?;
                                 let node = find_node_ref(&self.scene.root, nid)?;
-                                if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                                if let Content::Shape { geometry: ShapeGeometry::Path { view_box, .. }, .. } = node.content {
                                     Some(VectorTransform::from_item(item, view_box))
                                 } else {
                                     None
@@ -953,11 +953,11 @@ impl ViewportSession {
                             });
                             if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
                                 if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
-                                    if let Content::Shape(ShapeGeometry::Path {
+                                    if let Content::Shape { geometry: ShapeGeometry::Path {
                                         ref mut d,
                                         network: Some(ref mut net),
                                         ..
-                                    }) = node.content
+                                    }, .. } = node.content
                                     {
                                         if ve.pointer_down(pos, modifiers, net, &xf, &self.camera) {
                                             *d = Bindable::static_val(net.to_svg_path());
@@ -985,7 +985,7 @@ impl ViewportSession {
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                         let item = p.items.iter().find(|i| i.node_id == node_id)?;
                         let node = find_node_ref(&self.scene.root, node_id)?;
-                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                        if let Content::Shape { geometry: ShapeGeometry::Path { view_box, .. }, .. } = node.content {
                             Some(VectorTransform::from_item(item, view_box))
                         } else {
                             None
@@ -998,10 +998,10 @@ impl ViewportSession {
                         let hit_current = match (xf_opt.as_ref(), self.vector_edit.as_ref()) {
                             (Some(xf), Some(ve)) => find_node_ref(&self.scene.root, node_id)
                                 .and_then(|n| match n.content {
-                                    Content::Shape(ShapeGeometry::Path {
+                                    Content::Shape { geometry: ShapeGeometry::Path {
                                         network: Some(ref net),
                                         ..
-                                    }) => Some(ve.hit_test(pos, net, xf, &self.camera).is_some()),
+                                    }, .. } => Some(ve.hit_test(pos, net, xf, &self.camera).is_some()),
                                     _ => None,
                                 })
                                 .unwrap_or(false),
@@ -1031,7 +1031,7 @@ impl ViewportSession {
                         self.exit_vector_edit(&mut events);
                         if let Some(new_id) = other_hit {
                             let is_shape = find_node_ref(&self.scene.root, new_id)
-                                .is_some_and(|n| matches!(n.content, Content::Shape(_)));
+                                .is_some_and(|n| matches!(n.content, Content::Shape { .. }));
                             self.gizmo.set_selection(vec![new_id]);
                             events.push(ViewportEvent::SelectionChanged { ids: vec![new_id] });
                             if is_shape {
@@ -1063,11 +1063,11 @@ impl ViewportSession {
                         let mut is_dragging = false;
                         if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
                             if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
-                                if let Content::Shape(ShapeGeometry::Path {
+                                if let Content::Shape { geometry: ShapeGeometry::Path {
                                     ref mut d,
                                     network: Some(ref mut net),
                                     ..
-                                }) = node.content
+                                }, .. } = node.content
                                 {
                                     mutated = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
                                     is_dragging = ve.is_dragging();
@@ -1145,7 +1145,7 @@ impl ViewportSession {
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                         let item = p.items.iter().find(|i| i.node_id == node_id)?;
                         let node = find_node_ref(&self.scene.root, node_id)?;
-                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                        if let Content::Shape { geometry: ShapeGeometry::Path { view_box, .. }, .. } = node.content {
                             Some(VectorTransform::from_item(item, view_box))
                         } else {
                             None
@@ -1154,11 +1154,11 @@ impl ViewportSession {
                     let mut mutated = false;
                     if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
                         if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
-                            if let Content::Shape(ShapeGeometry::Path {
+                            if let Content::Shape { geometry: ShapeGeometry::Path {
                                 ref mut d,
                                 network: Some(ref mut net),
                                 ..
-                            }) = node.content
+                            }, .. } = node.content
                             {
                                 mutated = ve.pointer_move(pos, modifiers, net, &xf, &self.camera);
                                 if mutated {
@@ -1232,7 +1232,7 @@ impl ViewportSession {
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                         let item = p.items.iter().find(|i| i.node_id == node_id)?;
                         let node = find_node_ref(&self.scene.root, node_id)?;
-                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                        if let Content::Shape { geometry: ShapeGeometry::Path { view_box, .. }, .. } = node.content {
                             Some(VectorTransform::from_item(item, view_box))
                         } else {
                             None
@@ -1241,11 +1241,11 @@ impl ViewportSession {
                     let mut up_mutated = false;
                     if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
                         if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
-                            if let Content::Shape(ShapeGeometry::Path {
+                            if let Content::Shape { geometry: ShapeGeometry::Path {
                                 ref mut d,
                                 network: Some(ref mut net),
                                 ..
-                            }) = node.content
+                            }, .. } = node.content
                             {
                                 up_mutated = ve.pointer_up(net, &xf, &self.camera);
                                 if up_mutated {
@@ -1375,7 +1375,7 @@ impl ViewportSession {
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                         let item = p.items.iter().find(|i| i.node_id == node_id)?;
                         let node = find_node_ref(&self.scene.root, node_id)?;
-                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                        if let Content::Shape { geometry: ShapeGeometry::Path { view_box, .. }, .. } = node.content {
                             Some(VectorTransform::from_item(item, view_box))
                         } else {
                             None
@@ -1384,11 +1384,11 @@ impl ViewportSession {
                     let mut toggled = false;
                     if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
                         if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
-                            if let Content::Shape(ShapeGeometry::Path {
+                            if let Content::Shape { geometry: ShapeGeometry::Path {
                                 ref mut d,
                                 network: Some(ref mut net),
                                 ..
-                            }) = node.content
+                            }, .. } = node.content
                             {
                                 toggled = ve.double_click(pos, net, &xf, &self.camera);
                                 if toggled {
@@ -1411,7 +1411,7 @@ impl ViewportSession {
                 }
                 if let Some(id) = hit_id {
                     if let Some(n) = find_node_ref(&self.scene.root, id) {
-                        if matches!(n.content, Content::Shape(_)) {
+                        if matches!(n.content, Content::Shape { .. }) {
                             self.enter_vector_edit(id, VectorEditTool::Move, &mut events);
                             self.sync_cursor_event(&mut events);
                             return events;
@@ -1542,7 +1542,7 @@ impl ViewportSession {
                 } else {
                     let selected_shape = self.gizmo.selected.first().copied().filter(|id| {
                         find_node_ref(&self.scene.root, *id)
-                            .is_some_and(|n| matches!(n.content, Content::Shape(_)))
+                            .is_some_and(|n| matches!(n.content, Content::Shape { .. }))
                     });
                     if let Some(nid) = selected_shape {
                         let _ = self.evaluate();
@@ -1588,7 +1588,7 @@ impl ViewportSession {
                         let Some(node) = self.scene.root.children.iter().find(|n| n.id == nid) else {
                             continue;
                         };
-                        let Content::Shape(ref geom) = node.content else {
+                        let Content::Shape { geometry: ref geom, .. } = node.content else {
                             continue;
                         };
                         let lbw = item.local_bounds.width().max(1.0);
@@ -1687,7 +1687,7 @@ impl ViewportSession {
                             };
                             let mut node = Node::new(
                                 name,
-                                Content::Shape(ShapeGeometry::Path {
+                                Content::Shape { geometry: ShapeGeometry::Path {
                                     d: Bindable::static_val(net.to_svg_path()),
                                     view_box: Some([0.0, 0.0, w, h]),
                                     trim_start: 0.0,
@@ -1695,7 +1695,7 @@ impl ViewportSession {
                                     trim_offset: 0.0,
                                     fill_rule: rona_core::FillRule::EvenOdd,
                                     network: Some(net),
-                                }),
+                                }, morph: None },
                             );
                             node.frame = Frame::rect(min_x, min_y, w, h);
                             node.frame.z = base_z;
@@ -1743,11 +1743,11 @@ impl ViewportSession {
                     let r = radius.max(0.0);
                     let mut changed = false;
                     if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
-                        if let Content::Shape(ShapeGeometry::Path {
+                        if let Content::Shape { geometry: ShapeGeometry::Path {
                             ref mut d,
                             network: Some(ref mut net),
                             ..
-                        }) = node.content
+                        }, .. } = node.content
                         {
                             for vi in selected {
                                 net.set_vertex_radius(vi, r);
@@ -1770,10 +1770,10 @@ impl ViewportSession {
                     let selected = ve.selected_vertices.clone();
                     let mut changed = false;
                     if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
-                        if let Content::Shape(ShapeGeometry::Path {
+                        if let Content::Shape { geometry: ShapeGeometry::Path {
                             network: Some(ref mut net),
                             ..
-                        }) = node.content
+                        }, .. } = node.content
                         {
                             for vi in selected {
                                 net.set_vertex_mirroring(vi, mirroring);
@@ -1796,11 +1796,11 @@ impl ViewportSession {
                     let mut changed = false;
                     if !indices.is_empty() {
                         if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
-                            if let Content::Shape(ShapeGeometry::Path {
+                            if let Content::Shape { geometry: ShapeGeometry::Path {
                                 ref mut d,
                                 network: Some(ref mut net),
                                 ..
-                            }) = node.content
+                            }, .. } = node.content
                             {
                                 // Hapus dari indeks terbesar ke terkecil agar indeks tidak bergeser
                                 for vi in indices.into_iter().rev() {

@@ -103,10 +103,10 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
   },
   {
     id: "track",
-    label: "Track",
-    shortLabel: "Track",
-    title: "Motion Tracker",
-    tabs: [{ id: "tracker", label: "Tracker" }],
+    label: "Tracking",
+    shortLabel: "Tracking",
+    title: "Motion Tracking",
+    tabs: [{ id: "tracker", label: "Track Points" }],
   },
   {
     id: "effects",
@@ -147,7 +147,6 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     title: "Curve",
     tabs: [
       { id: "easing", label: "Easing" },
-      { id: "speed", label: "Speed" },
       { id: "loop", label: "Loop" },
     ],
   },
@@ -196,8 +195,9 @@ function classifyLayer(layer: LayerSummary | undefined) {
   const isEffect = kind === "effect" || Boolean(layer.effect_id);
   const isTransition = kind === "transition";
   const isComposition = kind === "composition";
-  const isGroup = kind === "group" || kind === "empty" || kind === "frame";
-  const isVisual = !isAudio && !isEffect && !isTransition;
+  const isTrackPoint = kind === "track_point" || layer.role === "track_point";
+  const isGroup = !isTrackPoint && (kind === "group" || kind === "empty" || kind === "frame");
+  const isVisual = !isAudio && !isEffect && !isTransition && !isTrackPoint;
   return {
     isCanvas: false,
     isText,
@@ -208,6 +208,7 @@ function classifyLayer(layer: LayerSummary | undefined) {
     isEffect,
     isTransition,
     isComposition,
+    isTrackPoint,
     isGroup,
     isVisual,
   };
@@ -255,7 +256,7 @@ export function getPanelAvailability(
         : { enabled: false, reason: "Mask & Crop only applies to visual layers." };
     case "track":
       if (ctx.mode === "forma") {
-        return { enabled: false, reason: "Motion Tracker is available in Reel mode." };
+        return { enabled: false, reason: "Motion Tracking is available in Reel mode." };
       }
       return { enabled: true };
     case "effects":
@@ -456,9 +457,6 @@ export function getTabAvailability(
       if (tabId === "easing") {
         return { enabled: true };
       }
-      if (tabId === "speed") {
-        return { enabled: false, reason: "Speed and reverse are configured in Transform → Timing." };
-      }
       if (tabId === "loop") {
         return (layer?.keyframes?.length ?? 0) > 0
           ? { enabled: true }
@@ -527,6 +525,9 @@ export function getAutoFocusTarget(
     }
     if (c.isTransition) {
       return { panel: "effects", tab: "transition" };
+    }
+    if (c.isTrackPoint && ctx.mode !== "forma") {
+      return { panel: "track", tab: "tracker" };
     }
   }
 

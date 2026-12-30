@@ -104,24 +104,50 @@ pub fn all() -> Vec<EasingPreset> {
 }
 
 /// Mengurai nama preset (`"base:ease_in_out"` maupun shorthand `"ease_in_out"`) menjadi primitif `EasingKind`.
+pub const fn quad_in() -> EasingKind {
+    EasingKind::CubicBezier([0.11, 0.0, 0.5, 0.0])
+}
+pub const fn quad_out() -> EasingKind {
+    EasingKind::CubicBezier([0.5, 1.0, 0.89, 1.0])
+}
+pub const fn quad_in_out() -> EasingKind {
+    EasingKind::CubicBezier([0.45, 0.0, 0.55, 1.0])
+}
+pub const fn quart_out() -> EasingKind {
+    EasingKind::CubicBezier([0.25, 1.0, 0.5, 1.0])
+}
+pub const fn quint_out() -> EasingKind {
+    EasingKind::CubicBezier([0.22, 1.0, 0.36, 1.0])
+}
+
 pub fn resolve(name: &str) -> Option<EasingKind> {
     let key = name.trim().to_ascii_lowercase();
     let stripped = key.strip_prefix("base:").unwrap_or(&key);
     match stripped {
         "linear" => Some(linear()),
         "hold" | "step" => Some(hold()),
-        "ease_in" | "ease_in_quad" => Some(ease_in()),
-        "ease_out" | "ease_out_quad" => Some(ease_out()),
-        "ease_in_out" | "ease_in_out_quad" => Some(ease_in_out()),
-        "ease_in_cubic" => Some(ease_in_cubic()),
-        "ease_out_cubic" => Some(ease_out_cubic()),
-        "ease_in_out_cubic" => Some(ease_in_out_cubic()),
+        "ease_in" => Some(ease_in()),
+        "ease_out" => Some(ease_out()),
+        "ease_in_out" => Some(ease_in_out()),
+        "quad_in" | "ease_in_quad" => Some(quad_in()),
+        "quad_out" | "ease_out_quad" => Some(quad_out()),
+        "quad_in_out" | "ease_in_out_quad" => Some(quad_in_out()),
+        "cubic_in" | "ease_in_cubic" => Some(ease_in_cubic()),
+        "cubic_out" | "ease_out_cubic" => Some(ease_out_cubic()),
+        "cubic_in_out" | "ease_in_out_cubic" => Some(ease_in_out_cubic()),
+        "quart_out" | "ease_out_quart" => Some(quart_out()),
+        "quint_out" | "ease_out_quint" => Some(quint_out()),
         "expo_out" | "ease_out_expo" => Some(expo_out()),
-        "ease_in_back" => Some(ease_in_back()),
-        "ease_out_back" => Some(ease_out_back()),
-        "ease_in_out_back" => Some(ease_in_out_back()),
+        "back_in" | "ease_in_back" => Some(ease_in_back()),
+        "back_out" | "ease_out_back" => Some(ease_out_back()),
+        "back_in_out" | "ease_in_out_back" => Some(ease_in_out_back()),
         "spring" => Some(spring()),
-        "spring_bouncy" | "ease_out_bounce" | "ease_out_elastic" => Some(spring_bouncy()),
+        "spring_bouncy" | "bounce_out" | "ease_out_bounce" => Some(spring_bouncy()),
+        "elastic_out" | "ease_out_elastic" => Some(EasingKind::Spring {
+            stiffness: 260.0,
+            damping: 10.0,
+            mass: 1.0,
+        }),
         _ => None,
     }
 }
@@ -139,8 +165,28 @@ pub fn label_key(easing: &EasingKind) -> &'static str {
         EasingKind::Linear => "linear",
         EasingKind::Hold => "hold",
         EasingKind::Steps { .. } => "hold",
-        EasingKind::Spring { .. } => "spring",
+        EasingKind::Spring { stiffness, damping, .. } => {
+            if (*stiffness - 260.0).abs() < 1.0 && (*damping - 10.0).abs() < 1.0 {
+                "elastic_out"
+            } else if *damping <= 14.0 {
+                "bounce_out"
+            } else {
+                "spring"
+            }
+        }
         EasingKind::CubicBezier(pts) => {
+            let extra: [(&'static str, [f32; 4]); 5] = [
+                ("quad_in", [0.11, 0.0, 0.5, 0.0]),
+                ("quad_out", [0.5, 1.0, 0.89, 1.0]),
+                ("quad_in_out", [0.45, 0.0, 0.55, 1.0]),
+                ("quart_out", [0.25, 1.0, 0.5, 1.0]),
+                ("quint_out", [0.22, 1.0, 0.36, 1.0]),
+            ];
+            for (k, p) in extra {
+                if approx_bezier(*pts, p) {
+                    return k;
+                }
+            }
             for preset in all() {
                 if let EasingKind::CubicBezier(p) = preset.easing {
                     if approx_bezier(*pts, p) {
@@ -148,7 +194,7 @@ pub fn label_key(easing: &EasingKind) -> &'static str {
                     }
                 }
             }
-            "ease_in_out"
+            "custom"
         }
     }
 }

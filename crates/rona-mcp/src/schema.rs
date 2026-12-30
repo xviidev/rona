@@ -108,7 +108,7 @@ pub(crate) fn all_tools() -> Vec<McpTool> {
         },
         McpTool {
             name: "set_keyframes".to_string(),
-            description: "Sets per-property animation track keyframes on a node (open property path, e.g. 'frame.pos.x', 'style.opacity', 'effect.radius').".to_string(),
+            description: "Sets per-property animation track keyframes on a node (numeric or hex color string; e.g. 'frame.x', 'style.opacity', 'style.fill', 'style.fills.0', 'style.stroke', 'style.stroke_width', 'style.stroke_dash_offset', 'style.strokes.0.color', 'style.shadow.color', 'style.shadow.blur', 'style.crop.left', 'style.warp.intensity', 'content.morph_progress', 'content.trim_offset', 'content.polygon.inner_radius', 'content.text_path.start_offset', 'layout.gap.x', 'effect.radius').".to_string(),
             input_schema: json!({
                 "type": "object",
                 "required": ["node_id", "property", "keyframes"],
@@ -122,7 +122,7 @@ pub(crate) fn all_tools() -> Vec<McpTool> {
                             "required": ["time", "value"],
                             "properties": {
                                 "time": { "type": "number" },
-                                "value": { "type": "number" },
+                                "value": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
                                 "easing": { "type": "string" }
                             }
                         }

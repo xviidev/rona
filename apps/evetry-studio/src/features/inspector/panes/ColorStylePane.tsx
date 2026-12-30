@@ -276,6 +276,42 @@ export function ColorStylePane({
             ]}
             onChange={(align) => onPatchNode(layer.id, { stroke_align: align })}
           />
+          <InspectorRow label="Style">
+            <SegmentedControl
+              value={layer.stroke_dash ?? "solid"}
+              disabled={strokeW <= 0}
+              options={[
+                { value: "solid", label: "Solid" },
+                { value: "dashed", label: "Dashed" },
+                { value: "dotted", label: "Dotted" },
+              ]}
+              onChange={(dash) => onPatchNode(layer.id, { stroke_dash: dash })}
+            />
+          </InspectorRow>
+          <InspectorRow label="Cap">
+            <SegmentedControl
+              value={layer.stroke_cap ?? "round"}
+              disabled={strokeW <= 0}
+              options={[
+                { value: "butt", label: "Butt" },
+                { value: "round", label: "Round" },
+                { value: "square", label: "Square" },
+              ]}
+              onChange={(cap) => onPatchNode(layer.id, { stroke_cap: cap })}
+            />
+          </InspectorRow>
+          <InspectorRow label="Join">
+            <SegmentedControl
+              value={layer.stroke_join ?? "round"}
+              disabled={strokeW <= 0}
+              options={[
+                { value: "miter", label: "Miter" },
+                { value: "round", label: "Round" },
+                { value: "bevel", label: "Bevel" },
+              ]}
+              onChange={(join) => onPatchNode(layer.id, { stroke_join: join })}
+            />
+          </InspectorRow>
         </PanelSection>
 
         <PanelSection

@@ -108,7 +108,7 @@ fn build_package_preview_scene(
         }
         "animation" => {
             // Latar studio gelap monokrom + kartu foto rounded yang dianimasikan oleh preset asli
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            let mut bg = Node::new("Bg", Content::shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
             bg.style.fills = vec![Paint::solid(Color::hex("#0C0C0F")).into()];
@@ -134,7 +134,7 @@ fn build_package_preview_scene(
             (t * dur).min(dur - 0.001).max(0.0)
         }
         "shape" => {
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            let mut bg = Node::new("Bg", Content::shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(1.0));
             bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];
@@ -148,7 +148,7 @@ fn build_package_preview_scene(
                 let sx = (wf - dw) * 0.5;
                 let sy = (hf - dh) * 0.5;
 
-                let mut shape_node = Node::new("Shape", Content::Shape(desc.geometry.clone()))
+                let mut shape_node = Node::new("Shape", Content::shape(desc.geometry.clone()))
                     .with_frame(Frame::rect(sx, sy, dw, dh))
                     .with_timing(0.0, Some(1.0));
                 shape_node.transform.scale = Vec2::new(fit, fit);
@@ -172,7 +172,7 @@ fn build_package_preview_scene(
             0.0
         }
         "element" => {
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            let mut bg = Node::new("Bg", Content::shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
             bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];
@@ -213,7 +213,7 @@ fn build_package_preview_scene(
             target_eval
         }
         "text" => {
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            let mut bg = Node::new("Bg", Content::shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
             bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];
@@ -301,7 +301,7 @@ fn build_package_preview_scene(
             target_eval
         }
         "subtitle" => {
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            let mut bg = Node::new("Bg", Content::shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
             bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];

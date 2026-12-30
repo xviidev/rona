@@ -87,7 +87,7 @@ mod tests {
     #[test]
     fn base_presets_generate_standard_core_tracks() {
         let mut scene = Scene::new("PresetTest", 1080, 1920, 30);
-        let mut node = Node::new("Card", Content::Shape(ShapeGeometry::Rect))
+        let mut node = Node::new("Card", Content::shape(ShapeGeometry::Rect))
             .with_frame(Frame::rect(100.0, 100.0, 400.0, 200.0))
             .with_timing(0.0, Some(3.0));
         node.anim = presets::pop_in(1.0);

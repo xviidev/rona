@@ -167,8 +167,8 @@ export function InspectorPanel({
       : undefined;
   const rawLayer: LayerSummary | undefined = selectedInfo?.layer;
 
-  const [draft, setDraft] = useState<Record<string, unknown>>({});
-  const draftSeqRef = useRef(0);
+  const [draftsByNode, setDraftsByNode] = useState<Record<string, Record<string, unknown>>>({});
+  const draftSeqByNodeRef = useRef<Record<string, number>>({});
   const [activePanel, setActivePanel] =
     useState<InspectorRailPanelId>("transform");
   const [activeTab, setActiveTab] = useState<string>("geometry");
@@ -188,20 +188,37 @@ export function InspectorPanel({
     useState<boolean>(false);
 
   useEffect(() => {
-    setDraft({});
+    setDraftsByNode({});
+    draftSeqByNodeRef.current = {};
   }, [rawLayer?.id]);
 
+  const selfDraft = rawLayer ? draftsByNode[rawLayer.id] : undefined;
   const layer: LayerSummary | undefined = rawLayer
     ? {
         ...rawLayer,
-        ...(draft as Partial<LayerSummary>),
+        ...(selfDraft as Partial<LayerSummary> | undefined),
         effect_params:
-          draft.effect_params && typeof draft.effect_params === "object"
+          selfDraft?.effect_params && typeof selfDraft.effect_params === "object"
             ? {
                 ...(rawLayer.effect_params ?? {}),
-                ...(draft.effect_params as Record<string, unknown>),
+                ...(selfDraft.effect_params as Record<string, unknown>),
               }
             : rawLayer.effect_params,
+        attached_effects: rawLayer.attached_effects?.map((fx) => {
+          const fxDraft = draftsByNode[fx.id];
+          if (!fxDraft) return fx;
+          return {
+            ...fx,
+            ...(fxDraft as Partial<typeof fx>),
+            effect_params:
+              fxDraft.effect_params && typeof fxDraft.effect_params === "object"
+                ? {
+                    ...(fx.effect_params ?? {}),
+                    ...(fxDraft.effect_params as Record<string, unknown>),
+                  }
+                : fx.effect_params,
+          };
+        }),
       }
     : undefined;
 
@@ -276,8 +293,10 @@ export function InspectorPanel({
   ]);
 
   const patchNode = (nodeId: string, patch: Record<string, unknown>) => {
-    const seq = ++draftSeqRef.current;
-    setDraft((prev) => {
+    const seq = (draftSeqByNodeRef.current[nodeId] ?? 0) + 1;
+    draftSeqByNodeRef.current[nodeId] = seq;
+    setDraftsByNode((prevAll) => {
+      const prev = prevAll[nodeId] ?? {};
       const next: Record<string, unknown> = { ...prev, ...patch };
       if (
         prev.effect_params &&
@@ -290,11 +309,16 @@ export function InspectorPanel({
           ...(patch.effect_params as Record<string, unknown>),
         };
       }
-      return next;
+      return { ...prevAll, [nodeId]: next };
     });
     void Promise.resolve(onUpdateNode(nodeId, patch)).finally(() => {
-      if (seq === draftSeqRef.current) {
-        setDraft({});
+      if (seq === draftSeqByNodeRef.current[nodeId]) {
+        setDraftsByNode((prevAll) => {
+          if (!(nodeId in prevAll)) return prevAll;
+          const copy = { ...prevAll };
+          delete copy[nodeId];
+          return copy;
+        });
       }
     });
   };
@@ -768,6 +792,7 @@ export function InspectorPanel({
                 {resolvedPanel === "effects" && (
                   <EffectsPane
                     activeTab={resolvedTab}
+                    mode={mode}
                     layer={layer}
                     trLayer={trLayer}
                     state={state}

@@ -54,10 +54,25 @@ pub(super) fn compute_hybrid_layout(
                 let c = pos_i % cols;
                 let r = pos_i / cols;
                 let child = &children[child_idx];
-                let w = child.frame.width.resolve(cell_w, cell_w);
-                let h = child.frame.height.resolve(cell_h, cell_h);
-                let x = layout.padding.left + c as f32 * (cell_w + gap_x);
-                let y = layout.padding.top + r as f32 * (cell_h + gap_y);
+                let mut w = child.frame.width.resolve(cell_w, cell_w);
+                let mut h = child.frame.height.resolve(cell_h, cell_h);
+                let cell_x = layout.padding.left + c as f32 * (cell_w + gap_x);
+                let cell_y = layout.padding.top + r as f32 * (cell_h + gap_y);
+                let x = match layout.justify {
+                    LayoutJustify::Center => cell_x + (cell_w - w) * 0.5,
+                    LayoutJustify::End => cell_x + (cell_w - w),
+                    _ => cell_x,
+                };
+                let y = match layout.align {
+                    LayoutAlign::Center => cell_y + (cell_h - h) * 0.5,
+                    LayoutAlign::End => cell_y + (cell_h - h),
+                    LayoutAlign::Stretch => {
+                        w = cell_w;
+                        h = cell_h;
+                        cell_y
+                    }
+                    LayoutAlign::Start => cell_y,
+                };
                 out.insert(child_idx, (Vec2::new(x, y), Vec2::new(w, h)));
             }
         }
@@ -216,14 +231,14 @@ pub(super) fn default_content_size(content: &Content, parent_size: Vec2) -> Vec2
     match content {
         Content::Empty => parent_size,
         Content::Effect(_) | Content::Transition(_) => parent_size,
-        Content::Shape(ShapeGeometry::Line { from, to }) => {
+        Content::Shape { geometry: ShapeGeometry::Line { from, to }, .. } => {
             Vec2::new((to.x - from.x).abs(), (to.y - from.y).abs())
         }
         Content::Composition { scene, .. } => scene
             .as_ref()
             .map(|sc| Vec2::new(sc.width.max(1) as f32, sc.height.max(1) as f32))
             .unwrap_or_else(|| Vec2::new(200.0, 200.0)),
-        Content::Shape(_) | Content::Image { .. } | Content::Video { .. } => Vec2::new(200.0, 200.0),
+        Content::Shape { .. } | Content::Image { .. } | Content::Video { .. } => Vec2::new(200.0, 200.0),
         Content::Text(doc) => {
             let plain = doc.plain_text();
             let lines: Vec<&str> = if plain.is_empty() {

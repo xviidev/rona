@@ -718,12 +718,7 @@ async fn run_motion_track(
         let editors = state.0.lock().map_err(|e| e.to_string())?;
         let ctrl = editors.active();
         let tr = ctrl
-            .session
-            .scene
-            .tracks
-            .iter()
-            .find(|t| t.id == tid)
-            .cloned()
+            .get_motion_track_spec(tid)
             .ok_or_else(|| "Track not found".to_string())?;
         let src = ctrl
             .session

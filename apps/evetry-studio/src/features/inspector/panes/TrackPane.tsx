@@ -8,7 +8,7 @@ import {
   LinkIcon,
   UndoIcon,
 } from "@hugeicons/core-free-icons";
-import { Button, IconButton, PillToggle } from "@/components/ui/button";
+import { Button, IconButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { PanelEmptyState, PanelSection } from "@/components/ui/panel";
@@ -79,6 +79,8 @@ function collectTargetLayerOptions(
       if (
         !isLegacyTrack &&
         node.id !== excludeId &&
+        node.role !== "track_point" &&
+        kind !== "track_point" &&
         kind !== "audio" &&
         kind !== "transition" &&
         kind !== "effect"
@@ -133,8 +135,12 @@ export function TrackPane({
   const [applyRotation, setApplyRotation] = useState<boolean>(false);
 
   const activeTrack = useMemo(
-    () => tracks.find((t) => t.id === activeTrackId) ?? tracks[0] ?? null,
-    [tracks, activeTrackId]
+    () =>
+      (layer.role === "track_point" ? tracks.find((t) => t.id === layer.id) : undefined) ??
+      tracks.find((t) => t.id === activeTrackId) ??
+      tracks[0] ??
+      null,
+    [tracks, activeTrackId, layer.id, layer.role]
   );
 
   const targetOptions = useMemo(
@@ -169,7 +175,7 @@ export function TrackPane({
 
   return (
     <div className="space-y-3">
-      <PanelSection title="1. Source Track">
+      <PanelSection title="1. Track Point">
         {canCreateSourceTrack ? (
           <Button
             variant="default"
@@ -179,19 +185,19 @@ export function TrackPane({
             className="h-7 w-full justify-center text-[11px]"
           >
             <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
-            <span>New Track on {layer.name || "Clip"}</span>
+            <span>New Track Point on {layer.name || "Clip"}</span>
           </Button>
         ) : (
           <div className="rounded-[5px] border border-[#23232a] bg-[#141418] px-2.5 py-2 text-[11px] leading-relaxed text-[#8a8a93]">
             {tracks.length > 0
-              ? "Select a track below and click Apply Track to attach motion to this layer."
-              : "Select a Video or Image layer first to create a motion track."}
+              ? "Select a Track Point below to track motion, attach a layer, or query its .x / .y in Rona Script."
+              : "Select a Video or Image layer first to create a Track Point."}
           </div>
         )}
       </PanelSection>
 
       <PanelSection
-        title="Active Tracks"
+        title="Track Points"
         headerRight={
           tracks.length > 0 ? (
             <span className="font-mono text-[10px] text-[#7e7e88]">{tracks.length}</span>
@@ -200,8 +206,8 @@ export function TrackPane({
       >
         {tracks.length === 0 ? (
           <PanelEmptyState
-            title="No tracks yet"
-            subtitle="Create a motion track on a video or image layer to follow an object."
+            title="No track points yet"
+            subtitle="Create a Track Point on a video or image layer to follow an object."
           />
         ) : (
           <div className="space-y-1.5">
@@ -256,11 +262,11 @@ export function TrackPane({
                     )}
                     <div className="flex shrink-0 items-center gap-1">
                       <span className="rounded-[3px] border border-[#2a2a33] bg-[#111115] px-1 py-0.5 text-[9.5px] text-[#a1a1aa]">
-                        2D Track
+                        Point
                       </span>
                       {onDeleteTrack && (
                         <IconButton
-                          title="Delete track"
+                          title="Delete track point"
                           disabled={isTracking}
                           onClick={(ev) => {
                             ev.stopPropagation();
@@ -308,28 +314,41 @@ export function TrackPane({
                   </span>
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={isTracking || !onRunTrack}
-                  onClick={() => onRunTrack?.(activeTrack.id, "backward")}
-                  className="h-7 justify-center text-[11px]"
-                >
-                  <HugeiconsIcon icon={ArrowLeft01Icon} size={12} strokeWidth={2} />
-                  <span>Track Backward</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={isTracking || !onRunTrack}
-                  onClick={() => onRunTrack?.(activeTrack.id, "forward")}
-                  className="h-7 justify-center text-[11px]"
-                >
-                  <span>Track Forward</span>
-                  <HugeiconsIcon icon={ArrowRight01Icon} size={12} strokeWidth={2} />
-                </Button>
-              </div>
+              {(() => {
+                const isWebRuntime =
+                  typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
+                return (
+                  <>
+                    {isWebRuntime && (
+                      <div className="rounded-[5px] border border-[#2a2a33] bg-[#141418] px-2.5 py-1.5 text-[10.5px] text-[#a1a1aa]">
+                        Desktop app required for frame tracking.
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        disabled={isTracking || !onRunTrack || isWebRuntime}
+                        onClick={() => onRunTrack?.(activeTrack.id, "backward")}
+                        className="h-7 justify-center text-[11px]"
+                      >
+                        <HugeiconsIcon icon={ArrowLeft01Icon} size={12} strokeWidth={2} />
+                        <span>Track Backward</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="default"
+                        disabled={isTracking || !onRunTrack || isWebRuntime}
+                        onClick={() => onRunTrack?.(activeTrack.id, "forward")}
+                        className="h-7 justify-center text-[11px]"
+                      >
+                        <span>Track Forward</span>
+                        <HugeiconsIcon icon={ArrowRight01Icon} size={12} strokeWidth={2} />
+                      </Button>
+                    </div>
+                  </>
+                );
+              })()}
               <Button
                 size="sm"
                 variant="subtle"
@@ -399,8 +418,14 @@ export function TrackPane({
                 className="h-7 w-full justify-center text-[11px]"
               >
                 <HugeiconsIcon icon={LinkIcon} size={12} strokeWidth={2} />
-                <span>{activeTrack.sample_count > 0 ? "Apply Track" : "Track Motion First"}</span>
+                <span>{activeTrack.sample_count > 0 ? "Apply Track Point" : "Track Motion First"}</span>
               </Button>
+              <div className="rounded-[5px] border border-[#23232a] bg-[#111115] px-2 py-1.5 font-mono text-[10px] text-[#8a8a93]">
+                <span className="text-[#71717a]">Script: </span>
+                <span className="text-[#d4d4d8]">
+                  scene.querySelector(&quot;#{activeTrack.name}&quot;)
+                </span>
+              </div>
             </div>
           </PanelSection>
         </>

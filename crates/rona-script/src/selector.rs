@@ -47,7 +47,7 @@ pub(crate) fn node_type_tag(node: &Node) -> &'static str {
                 "group"
             }
         }
-        Content::Shape(_) => "shape",
+        Content::Shape { .. } => "shape",
         Content::Text(_) => "text",
         Content::Image { .. } => "image",
         Content::Video { .. } => "video",

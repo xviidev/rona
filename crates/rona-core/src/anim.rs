@@ -27,8 +27,22 @@ pub mod prop {
 
     pub const STYLE_OPACITY: &str = "style.opacity";
     pub const STYLE_FILL: &str = "style.fill";
+    pub const STYLE_STROKE: &str = "style.stroke";
     pub const STYLE_STROKE_WIDTH: &str = "style.stroke_width";
+    pub const STYLE_STROKE_DASH_OFFSET: &str = "style.stroke_dash_offset";
     pub const STYLE_CORNER_RADIUS: &str = "style.corner_radius";
+    pub const STYLE_SHADOW_COLOR: &str = "style.shadow.color";
+    pub const STYLE_SHADOW_BLUR: &str = "style.shadow.blur";
+    pub const STYLE_SHADOW_OFFSET_X: &str = "style.shadow.offset_x";
+    pub const STYLE_SHADOW_OFFSET_Y: &str = "style.shadow.offset_y";
+    pub const STYLE_CROP_LEFT: &str = "style.crop.left";
+    pub const STYLE_CROP_TOP: &str = "style.crop.top";
+    pub const STYLE_CROP_RIGHT: &str = "style.crop.right";
+    pub const STYLE_CROP_BOTTOM: &str = "style.crop.bottom";
+    pub const STYLE_WARP_INTENSITY: &str = "style.warp.intensity";
+
+    pub const LAYOUT_GAP_X: &str = "layout.gap.x";
+    pub const LAYOUT_GAP_Y: &str = "layout.gap.y";
 
     pub const AUDIO_VOLUME: &str = "audio.volume";
     pub const AUDIO_PAN: &str = "audio.pan";
@@ -36,10 +50,15 @@ pub mod prop {
     pub const MEDIA_SPEED: &str = "content.speed";
     pub const PATH_TRIM_START: &str = "content.trim_start";
     pub const PATH_TRIM_END: &str = "content.trim_end";
+    pub const PATH_TRIM_OFFSET: &str = "content.trim_offset";
     pub const SHAPE_MORPH_PROGRESS: &str = "content.morph_progress";
+    pub const POLYGON_INNER_RADIUS: &str = "content.polygon.inner_radius";
+    pub const POLYGON_CORNER_ROUNDING: &str = "content.polygon.corner_rounding";
     pub const TEXT_FONT_SIZE: &str = "content.font_size";
     pub const TEXT_LETTER_SPACING: &str = "content.letter_spacing";
     pub const TEXT_REVEAL: &str = "content.text_reveal";
+    pub const TEXT_PATH_OFFSET: &str = "content.text_path.start_offset";
+    pub const TEXT_PATH_BASELINE_OFFSET: &str = "content.text_path.baseline_offset";
 
     /// Helper membentuk path parameter efek, mis. `effect_param("radius")` -> `"effect.radius"`.
     pub fn effect_param(name: &str) -> String {
@@ -365,10 +384,24 @@ impl EvalAnimation {
 
 /// Memetakan waktu lokal sesuai konfigurasi `LoopSpec`.
 pub fn resolve_loop_time(local_t: f64, duration: f64, max_kf_t: f64, looping: &LoopSpec) -> f64 {
-    let mut t = local_t.max(0.0);
+    let t = local_t.max(0.0);
     if looping.fit_to_duration && duration > 1e-6 && max_kf_t > 1e-6 {
-        t = (t / duration).clamp(0.0, 1.0) * max_kf_t;
-        return t;
+        let cycles = match looping.mode {
+            LoopMode::Clamp => 1u32,
+            LoopMode::Repeat | LoopMode::PingPong => looping.count.unwrap_or(1).max(1),
+        };
+        let norm = (t / duration).clamp(0.0, 1.0) * (cycles as f64);
+        let cycle_idx = (norm.floor() as u64).min(cycles.saturating_sub(1) as u64);
+        let frac = if norm >= cycles as f64 {
+            1.0
+        } else {
+            norm - (cycle_idx as f64)
+        };
+        let mapped = match looping.mode {
+            LoopMode::PingPong if cycle_idx % 2 == 1 => 1.0 - frac,
+            _ => frac,
+        };
+        return mapped * max_kf_t;
     }
 
     let cycle = looping.duration.unwrap_or(max_kf_t);

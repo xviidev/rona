@@ -13,7 +13,7 @@ use rona_core::{
 use rona_render::{scene_to_svg, AssetStore, EffectRegistry, RenderConfig, RenderContext};
 
 fn rect_node(name: &str, x: f32, y: f32, w: f32, h: f32, hex: &str) -> Node {
-    let mut node = Node::new(name, Content::Shape(ShapeGeometry::Rect));
+    let mut node = Node::new(name, Content::shape(ShapeGeometry::Rect));
     node.frame = Frame::sized(w, h);
     node.frame.x = Length::Px(x);
     node.frame.y = Length::Px(y);
@@ -124,7 +124,7 @@ fn gpu_pipeline_renders_v1_scene_effects_masks_and_layout() {
         .with_child(rect_node("B", 0.0, 0.0, 48.0, 48.0, "#22C55EFF"));
 
     // Masked target
-    let mut mask = Node::new("CircleMask", Content::Shape(ShapeGeometry::Ellipse));
+    let mut mask = Node::new("CircleMask", Content::shape(ShapeGeometry::Ellipse));
     mask.frame = Frame::sized(48.0, 48.0);
     mask.frame.x = Length::Px(40.0);
     mask.frame.y = Length::Px(64.0);
