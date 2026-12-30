@@ -18,7 +18,9 @@ use rona_script::BoaScriptRuntime;
 use rona_studio::{
     build_demo_scene, build_forma_scene, parse_hex_rgba_srgb, StudioCore, StudioSnapshotMeta,
 };
-use rona_viewport::{GizmoConfig, InteractionConfig, ViewportConfig, ViewportInput, ViewportSession};
+use rona_viewport::{
+    GizmoConfig, InteractionConfig, ViewportConfig, ViewportInput, ViewportSession,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -231,7 +233,15 @@ impl StudioController {
             let still_waiting = self.buffering_since.is_some();
             if still_waiting {
                 // Jangan majukan clock dulu: tunggu frame video pada timestamp saat ini selesai didekode
-                self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, true, false)?;
+                self.render_to_surface(
+                    presenter,
+                    viewport_rect,
+                    dpr,
+                    scale,
+                    show_canvas,
+                    true,
+                    false,
+                )?;
                 let pending = self.media.had_pending_video_frame();
                 let timed_out = self
                     .buffering_since
@@ -247,7 +257,10 @@ impl StudioController {
                 }
             } else {
                 let dt_secs = match self.last_tick_instant {
-                    Some(prev) => now.saturating_duration_since(prev).as_secs_f64().clamp(0.001, 0.05),
+                    Some(prev) => now
+                        .saturating_duration_since(prev)
+                        .as_secs_f64()
+                        .clamp(0.001, 0.05),
                     None => 1.0 / (self.core.session.clock.fps.max(1) as f64),
                 };
                 self.last_tick_instant = Some(now);
@@ -256,7 +269,15 @@ impl StudioController {
                 let now_playing = self.core.session.clock.is_playing;
                 self.media.set_playing(now_playing);
 
-                self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, false, false)?;
+                self.render_to_surface(
+                    presenter,
+                    viewport_rect,
+                    dpr,
+                    scale,
+                    show_canvas,
+                    false,
+                    false,
+                )?;
 
                 if now_playing && self.media.had_pending_video_frame() {
                     self.buffering_since = Some(now);
@@ -272,7 +293,15 @@ impl StudioController {
         } else {
             self.last_tick_instant = None;
             self.buffering_since = None;
-            self.render_to_surface(presenter, viewport_rect, dpr, scale, show_canvas, false, false)?;
+            self.render_to_surface(
+                presenter,
+                viewport_rect,
+                dpr,
+                scale,
+                show_canvas,
+                false,
+                false,
+            )?;
         }
 
         let fps = self.core.session.clock.fps.max(1);
@@ -322,11 +351,17 @@ impl StudioController {
         Ok(self.snapshot())
     }
 
-    pub fn register_package_files(&mut self, files: Vec<(String, String)>) -> Result<Value, String> {
+    pub fn register_package_files(
+        &mut self,
+        files: Vec<(String, String)>,
+    ) -> Result<Value, String> {
         const MAX_PACKAGE_FILES: usize = 2_048;
         const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
         if files.len() > MAX_PACKAGE_FILES {
-            return Err(format!("Terlalu banyak berkas paket ({} > {MAX_PACKAGE_FILES})", files.len()));
+            return Err(format!(
+                "Terlalu banyak berkas paket ({} > {MAX_PACKAGE_FILES})",
+                files.len()
+            ));
         }
         let mut total = 0usize;
         let mut sanitized = Vec::with_capacity(files.len());
@@ -335,11 +370,15 @@ impl StudioController {
             if norm.is_empty()
                 || norm.starts_with('/')
                 || norm.contains([':', '\0'])
-                || norm.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+                || norm
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
             {
                 return Err(format!("Path berkas paket tidak aman: '{rel}'"));
             }
-            total = total.saturating_add(norm.len()).saturating_add(content.len());
+            total = total
+                .saturating_add(norm.len())
+                .saturating_add(content.len());
             if total > MAX_PACKAGE_BYTES {
                 return Err("Ukuran total berkas paket melebihi batas 32 MiB".to_string());
             }
@@ -355,7 +394,8 @@ impl StudioController {
         preset_id: Option<&str>,
         phase: Option<&str>,
     ) -> Result<Value, String> {
-        self.core.apply_animation_preset(node_id, preset_id, phase)?;
+        self.core
+            .apply_animation_preset(node_id, preset_id, phase)?;
         Ok(self.snapshot())
     }
 
@@ -367,7 +407,8 @@ impl StudioController {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
-        self.core.render_package_preview(kind, id, progress, width, height)
+        self.core
+            .render_package_preview(kind, id, progress, width, height)
     }
 
     pub fn compact_children(&mut self, parent_id: Option<&str>) -> Result<Value, String> {
@@ -516,7 +557,8 @@ impl StudioController {
         target_parent_id: Option<&str>,
         target_index: Option<usize>,
     ) -> Result<Value, String> {
-        self.core.move_node(node_id, target_parent_id, target_index)?;
+        self.core
+            .move_node(node_id, target_parent_id, target_index)?;
         if self.core.session.clock.is_playing {
             self.sync_audio(false);
         }
@@ -530,7 +572,8 @@ impl StudioController {
         transition_id: &str,
         duration: Option<f64>,
     ) -> Result<Value, String> {
-        self.core.upsert_transition(clip_a_id, clip_b_id, transition_id, duration)?;
+        self.core
+            .upsert_transition(clip_a_id, clip_b_id, transition_id, duration)?;
         Ok(self.snapshot())
     }
 
@@ -612,8 +655,14 @@ impl StudioController {
     }
 
     /// Menyiapkan snapshot penyimpanan `.rona` (<1ms di bawah lock) untuk dijalankan secara async.
-    pub fn prepare_save_project(&self, path_opt: Option<&str>) -> Result<SaveProjectSnapshot, String> {
-        let target: PathBuf = match path_opt.map(|p| p.trim().trim_matches('"')).filter(|p| !p.is_empty()) {
+    pub fn prepare_save_project(
+        &self,
+        path_opt: Option<&str>,
+    ) -> Result<SaveProjectSnapshot, String> {
+        let target: PathBuf = match path_opt
+            .map(|p| p.trim().trim_matches('"'))
+            .filter(|p| !p.is_empty())
+        {
             Some(p) => studio_extra::validate_output_file_path(
                 p,
                 &[rona_core::RONA_EXTENSION],
@@ -631,7 +680,12 @@ impl StudioController {
             .map(|info| (info.id, info.name.clone(), info.path.clone()))
             .collect();
         let mut scene = self.core.session.scene.clone();
-        scene.sync_active_page(Some(self.core.bg_hex.clone()));
+        if scene.has_pages() && !self.core.bg_hex.trim().is_empty() {
+            scene.active_page_node_mut().extras.insert(
+                "bg_hex".to_string(),
+                serde_json::Value::String(self.core.bg_hex.clone()),
+            );
+        }
         Ok(SaveProjectSnapshot {
             target,
             scene,
@@ -665,7 +719,10 @@ impl StudioController {
             } else {
                 65
             };
-            on_progress(&format!("Bundling media {}/{}...", idx + 1, total.max(1)), pct);
+            on_progress(
+                &format!("Bundling media {}/{}...", idx + 1, total.max(1)),
+                pct,
+            );
             if let Ok(bytes) = std::fs::read(path) {
                 let mut safe_name = studio_extra::sanitize_single_filename(name, "asset.bin");
                 if Path::new(&safe_name).extension().is_none() {
@@ -716,10 +773,8 @@ impl StudioController {
         F: FnMut(&str, u8),
     {
         on_progress("Reading .rona archive...", 12);
-        let target = studio_extra::validate_input_file_path(
-            path_str,
-            Some(&[rona_core::RONA_EXTENSION]),
-        )?;
+        let target =
+            studio_extra::validate_input_file_path(path_str, Some(&[rona_core::RONA_EXTENSION]))?;
         let mut pkg = load_package(&target).map_err(|e| e.to_string())?;
         let project_mode = pkg.manifest.mode.trim().to_ascii_lowercase();
         let default_bg = if project_mode == "forma" {
@@ -783,7 +838,11 @@ impl StudioController {
         // muat ulang Video/Image/Audio langsung dari path `src` yang tersimpan pada node scene.
         on_progress("Verifying linked media...", 86);
         let project_dir = target.parent();
-        Self::restore_missing_media_from_node(&mut pkg.scene.root, project_dir, &mut restored_media);
+        Self::restore_missing_media_from_node(
+            &mut pkg.scene.root,
+            project_dir,
+            &mut restored_media,
+        );
         on_progress("Preparing workspace...", 95);
         Ok(PreparedOpenProject {
             target,
@@ -930,7 +989,8 @@ impl StudioController {
         } else {
             Vec::new()
         };
-        self.audio_engine.sync(is_playing, time, explicit_seek, clips);
+        self.audio_engine
+            .sync(is_playing, time, explicit_seek, clips);
     }
 
     pub fn sync_audio_time(&mut self, explicit_seek: bool) {
@@ -939,7 +999,6 @@ impl StudioController {
         self.audio_engine.sync_time(is_playing, time, explicit_seek);
     }
 
-
     /// Merender frame GPU aktif dan membungkusnya dalam paket biner mentah tanpa copy ulang buffer:
     /// `[rgba8_bytes..., width_u32_le, height_u32_le]`.
     pub fn render_rgba_packet(&mut self, scale: f32) -> Result<Vec<u8>, String> {
@@ -947,7 +1006,8 @@ impl StudioController {
         let assets = self.media.as_asset_store();
         let mut video_provider = self.media.clone_provider();
         let (w, h, mut rgba) = self
-            .core.session
+            .core
+            .session
             .render_to_rgba_scaled(scale, Some(&mut video_provider), &assets)
             .map_err(|e| e.to_string())?;
 
@@ -1009,10 +1069,12 @@ impl StudioController {
             self.attach_shared_renderer(ctx);
         }
 
-        let crop = self
-            .core
-            .session
-            .compute_viewport_crop(viewport_rect, scene_rect, scale, defer_rerender);
+        let crop = self.core.session.compute_viewport_crop(
+            viewport_rect,
+            scene_rect,
+            scale,
+            defer_rerender,
+        );
         let scrub_updated = !self.core.session.clock.is_playing && self.media.take_scrub_updated();
         let is_heavy_scene = self.core.session.has_heavy_media_or_effects();
         let can_defer_blit = defer_rerender
@@ -1123,11 +1185,16 @@ impl StudioController {
                 .session
                 .render_overlay_from_frame(&overlay, ov_w, ov_h, dpr_safe, ov_view, false)
                 .map_err(|e| e.to_string())?;
-            self.core
-                .session
-                .extract_sdf_handles_from_frame(&overlay, [viewport_rect[0], viewport_rect[1]], dpr_safe)
+            self.core.session.extract_sdf_handles_from_frame(
+                &overlay,
+                [viewport_rect[0], viewport_rect[1]],
+                dpr_safe,
+            )
         } else {
-            ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
+            (
+                [rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES],
+                0,
+            )
         };
 
         let scene_bg = parse_hex_rgba_srgb(&self.core.bg_hex);
@@ -1147,7 +1214,11 @@ impl StudioController {
             .map_err(|e| e.to_string())
     }
 
-    fn build_node_from_media(&self, info: &ImportedMedia, _as_overlay: bool) -> Result<Node, String> {
+    fn build_node_from_media(
+        &self,
+        info: &ImportedMedia,
+        _as_overlay: bool,
+    ) -> Result<Node, String> {
         let scene_w = self.core.session.scene.width as f32;
         let scene_h = self.core.session.scene.height as f32;
         let scene_dur = self.core.session.scene.effective_duration().unwrap_or(6.0);
@@ -1184,13 +1255,16 @@ impl StudioController {
                 let x = ((scene_w - w) * 0.5).max(0.0);
                 let y = ((scene_h - h) * 0.5).max(0.0);
                 let video_tail = self
-                    .core.session
+                    .core
+                    .session
                     .scene
                     .root
                     .children
                     .iter()
                     .filter(|c| matches!(c.content, Content::Video { .. }))
-                    .map(|c| c.timing.start.max(0.0) + c.timing.duration.unwrap_or(scene_dur).max(0.1))
+                    .map(|c| {
+                        c.timing.start.max(0.0) + c.timing.duration.unwrap_or(scene_dur).max(0.1)
+                    })
                     .fold(0.0_f64, f64::max);
                 Node::new(
                     &info.name,
@@ -1265,7 +1339,8 @@ impl StudioController {
         parent_id: Option<&str>,
         start_time: Option<f64>,
     ) -> Result<Value, String> {
-        let id = Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
+        let id =
+            Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
         let info = self
             .media
             .assets
@@ -1290,7 +1365,8 @@ impl StudioController {
 
     /// Menghapus aset media dari pustaka proyek.
     pub fn remove_media_asset(&mut self, asset_id_str: &str) -> Result<Value, String> {
-        let id = Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
+        let id =
+            Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
         self.media.remove_media(id);
         Ok(self.snapshot())
     }
@@ -1321,7 +1397,6 @@ impl StudioController {
         run_export_png(self.export_snapshot(), output_path)
     }
 
-
     /// Mengumpulkan seluruh klip audio aktif dari `Scene` untuk playback maupun export WAV.
     pub fn build_audio_clips(&self) -> Vec<AudioTrackClip> {
         let mut clips = Vec::new();
@@ -1344,12 +1419,15 @@ impl StudioController {
         run_export_image_sequence(self.export_snapshot(), dir_path)
     }
 
-
     pub fn import_media_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<Value, String> {
         if bytes.is_empty() {
             return Err("Data gambar kosong".to_string());
         }
-        let safe_name = if name.trim().is_empty() { "clipboard.png" } else { name.trim() };
+        let safe_name = if name.trim().is_empty() {
+            "clipboard.png"
+        } else {
+            name.trim()
+        };
         let tmp = std::env::temp_dir().join(format!("rona_clip_{}_{}", Uuid::new_v4(), safe_name));
         std::fs::write(&tmp, bytes).map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
         self.import_media(&tmp.to_string_lossy())
@@ -1358,7 +1436,6 @@ impl StudioController {
     pub fn export_mp4(&mut self, output_path: &str) -> Result<String, String> {
         run_export_mp4(self.export_snapshot(), output_path)
     }
-
 
     pub fn get_brand_kit(&self) -> BrandKit {
         studio_extra::load_brand_kit()
@@ -1385,15 +1462,20 @@ impl StudioController {
         if let Some(am) = val.get("angle_magnet_deg").and_then(Value::as_f64) {
             self.core.session.snap.config.angle_magnet_deg = (am as f32).clamp(0.5, 20.0);
         }
-        if let Some(g) = val.get("gizmo").and_then(|v| serde_json::from_value::<GizmoConfig>(v.clone()).ok()) {
+        if let Some(g) = val
+            .get("gizmo")
+            .and_then(|v| serde_json::from_value::<GizmoConfig>(v.clone()).ok())
+        {
             self.core.session.set_gizmo_config(g);
         }
-        if let Some(ic) = val.get("interaction").and_then(|v| serde_json::from_value::<InteractionConfig>(v.clone()).ok()) {
+        if let Some(ic) = val
+            .get("interaction")
+            .and_then(|v| serde_json::from_value::<InteractionConfig>(v.clone()).ok())
+        {
             self.core.session.set_interaction_config(ic);
         }
         Ok(val)
     }
-
 }
 
 fn collect_audio_clips(
@@ -1489,7 +1571,14 @@ fn collect_audio_clips_inner(
         ..
     } = &node.content
     {
-        collect_audio_clips_inner(&sub_scene.root, abs_start, combined_vol, combined_pan, media, out);
+        collect_audio_clips_inner(
+            &sub_scene.root,
+            abs_start,
+            combined_vol,
+            combined_pan,
+            media,
+            out,
+        );
     }
     for child in &node.children {
         collect_audio_clips_inner(child, abs_start, combined_vol, combined_pan, media, out);
@@ -1517,8 +1606,7 @@ pub fn run_export_png(snap: ExportSnapshot, output_path: &str) -> Result<String,
 /// Merender mixdown audio WAV 48kHz stereo dari `ExportSnapshot` tanpa mengunci `StudioController`.
 pub fn run_export_wav(snap: ExportSnapshot, output_path: &str) -> Result<String, String> {
     let target = studio_extra::validate_output_file_path(output_path, &["wav"], Some("wav"))?;
-    rona_export::export_wav(&snap.scene, &snap.audio_clips, &target)
-        .map_err(|e| e.to_string())
+    rona_export::export_wav(&snap.scene, &snap.audio_clips, &target).map_err(|e| e.to_string())
 }
 
 static EXPORT_RENDER_CTX: OnceLock<Mutex<Option<rona_render::RenderContext>>> = OnceLock::new();
@@ -1526,18 +1614,15 @@ static EXPORT_RENDER_CTX: OnceLock<Mutex<Option<rona_render::RenderContext>>> = 
 /// Meminjam `RenderContext` headless yang tetap hangat antar-export sehingga `wgpu::Device`,
 /// `vello::Renderer`, dan kompilasi shader WGSL tidak diulang di setiap export.
 /// Setelah selesai, `trim_memory()` dipanggil untuk mengembalikan VRAM scratch ke preview.
-fn with_reusable_export_ctx<T, F>(
-    initial_cfg: rona_render::RenderConfig,
-    f: F,
-) -> Result<T, String>
+fn with_reusable_export_ctx<T, F>(initial_cfg: rona_render::RenderConfig, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut rona_render::RenderContext) -> Result<T, String>,
 {
     let mutex = EXPORT_RENDER_CTX.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
-        let ctx = rona_render::RenderContext::new_headless(initial_cfg)
-            .map_err(|e| e.to_string())?;
+        let ctx =
+            rona_render::RenderContext::new_headless(initial_cfg).map_err(|e| e.to_string())?;
         *guard = Some(ctx);
     }
     let ctx = guard.as_mut().expect("export RenderContext initialized");
@@ -1564,8 +1649,9 @@ where
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
-    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(1), snap.scene.height.max(1))
-        .with_background_opt(Some(snap.bg_hex.clone()));
+    let init_cfg =
+        rona_render::RenderConfig::new(snap.scene.width.max(1), snap.scene.height.max(1))
+            .with_background_opt(Some(snap.bg_hex.clone()));
     let stats = with_reusable_export_ctx(init_cfg, |ctx| {
         rona_export::export_image_sequence_with_ctx(
             &snap.scene,
@@ -1609,8 +1695,9 @@ where
         background_hex: Some(snap.bg_hex.clone()),
         ..Default::default()
     };
-    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
-        .with_background_opt(Some(snap.bg_hex.clone()));
+    let init_cfg =
+        rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
+            .with_background_opt(Some(snap.bg_hex.clone()));
     let stats = with_reusable_export_ctx(init_cfg, |ctx| {
         rona_export::export_video_with_ctx(
             &snap.scene,
@@ -1723,11 +1810,8 @@ pub fn run_export_video_with_progress<F>(
 where
     F: FnMut(rona_export::ExportProgress),
 {
-    let target = studio_extra::validate_output_file_path(
-        output_path,
-        &["mp4", "mov", "webm", "gif"],
-        None,
-    )?;
+    let target =
+        studio_extra::validate_output_file_path(output_path, &["mp4", "mov", "webm", "gif"], None)?;
     let assets = snap.media.as_asset_store();
     let mut video_provider = snap.media.clone_for_export();
     let script_rt = BoaScriptRuntime::new();
@@ -1752,8 +1836,9 @@ where
         audio_bitrate_bps: params.audio_bitrate_kbps.clamp(64, 512) * 1000,
         background_hex: Some(snap.bg_hex.clone()),
     };
-    let init_cfg = rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
-        .with_background_opt(Some(snap.bg_hex.clone()));
+    let init_cfg =
+        rona_render::RenderConfig::new(snap.scene.width.max(2), snap.scene.height.max(2))
+            .with_background_opt(Some(snap.bg_hex.clone()));
     let stats = with_reusable_export_ctx(init_cfg, |ctx| {
         rona_export::export_video_with_ctx(
             &snap.scene,
@@ -1774,5 +1859,3 @@ where
         stats.output_path, stats.total_frames, stats.fps, stats.encoder_used
     ))
 }
-
-
