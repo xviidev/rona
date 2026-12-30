@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Copy01Icon,
-  Delete02Icon,
-  Image01Icon,
-  MusicNote01Icon,
-  Video01Icon,
-} from "@hugeicons/core-free-icons";
+  Icon,
+  AudioIcon,
+  DuplicateIcon,
+  ImageIcon,
+  TrashIcon,
+  VideoIcon,
+} from "@/components/icons";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   PanelContent,
@@ -93,7 +93,7 @@ export function MediaPanel({
                   className="flex-1 justify-center"
                   onClick={() => onImportMedia({ addToTimeline: false, asOverlay: addAsOverlay })}
                 >
-                  <HugeiconsIcon icon={mode === "forma" ? Image01Icon : Video01Icon} size={13} strokeWidth={1.7} />
+                  <Icon icon={mode === "forma" ? ImageIcon : VideoIcon} size={13} strokeWidth={1.7} />
                   Import Media
                 </Button>
               )}
@@ -104,7 +104,7 @@ export function MediaPanel({
                   title="Paste image from clipboard (Ctrl+V)"
                   onClick={() => onPasteMedia({ asOverlay: addAsOverlay })}
                 >
-                  <HugeiconsIcon icon={Copy01Icon} size={13} strokeWidth={1.7} />
+                  <DuplicateIcon size={13} strokeWidth={1.7} />
                 </Button>
               )}
             </div>
@@ -214,10 +214,8 @@ export function MediaPanel({
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-[#71717a]">
-                      <HugeiconsIcon
-                        icon={
-                          isVideo ? Video01Icon : isAudio ? MusicNote01Icon : Image01Icon
-                        }
+                      <Icon
+                        icon={isVideo ? VideoIcon : isAudio ? AudioIcon : ImageIcon}
                         size={15}
                         strokeWidth={1.6}
                       />
@@ -284,7 +282,7 @@ export function MediaPanel({
                       title="Remove media from project"
                       className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[4px] text-[#71717a] transition-colors hover:bg-red-500/10 hover:text-red-400"
                     >
-                      <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.7} />
+                      <TrashIcon size={12} strokeWidth={1.7} />
                     </button>
                   )}
                 </div>

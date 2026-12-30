@@ -1,11 +1,5 @@
+import { AiSparkIcon, FolderOpenIcon, LayersIcon, VideoIcon } from "@/components/icons";
 import { useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  FolderOpenIcon,
-  Layers01Icon,
-  SparklesIcon,
-  Video01Icon,
-} from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { getPlatformCapabilities } from "@/lib/platform";
 import type { RecentProjectEntry, TemplateEntry } from "@/lib/rona-types";
@@ -55,7 +49,7 @@ export function LauncherView({
             </p>
           </div>
           <Button variant="subtle" onClick={() => onOpenProject()}>
-            <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
+            <FolderOpenIcon size={14} strokeWidth={1.8} />
             <span>Buka Proyek</span>
           </Button>
         </div>
@@ -67,7 +61,7 @@ export function LauncherView({
             className="group flex cursor-pointer flex-col items-start gap-2.5 rounded-[10px] border border-[#23232a] bg-[#141418] p-5 text-left transition-colors hover:border-[#fafafa]/45 hover:bg-[#191920]"
           >
             <div className="flex h-9 w-9 items-center justify-center rounded-[7px] border border-[#272730] bg-[#1c1c23] text-[#fafafa]">
-              <HugeiconsIcon icon={Layers01Icon} size={18} strokeWidth={1.7} />
+              <LayersIcon size={18} strokeWidth={1.7} />
             </div>
             <div className="text-[15px] font-medium text-[#fafafa]">Forma — Design Studio</div>
             <p className="text-[12px] leading-relaxed text-[#8a8a93]">
@@ -81,7 +75,7 @@ export function LauncherView({
             className="group flex cursor-pointer flex-col items-start gap-2.5 rounded-[10px] border border-[#23232a] bg-[#141418] p-5 text-left transition-colors hover:border-[#fafafa]/45 hover:bg-[#191920]"
           >
             <div className="flex h-9 w-9 items-center justify-center rounded-[7px] border border-[#272730] bg-[#1c1c23] text-[#fafafa]">
-              <HugeiconsIcon icon={Video01Icon} size={18} strokeWidth={1.7} />
+              <VideoIcon size={18} strokeWidth={1.7} />
             </div>
             <div className="text-[15px] font-medium text-[#fafafa]">
               Reel — Video &amp; Motion Editor
@@ -96,7 +90,7 @@ export function LauncherView({
           <section className="space-y-3">
             <div className="flex items-center justify-between gap-3">
               <h2 className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-[#71717a]">
-                <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} /> Quick Templates
+                <AiSparkIcon size={13} strokeWidth={1.8} /> Quick Templates
               </h2>
               <div className="flex items-center gap-1 rounded-[6px] border border-[#23232a] bg-[#141418] p-0.5">
                 {(["all", "forma", "reel"] as const).map((tab) => (

@@ -1,11 +1,5 @@
+import { AiSparkIcon, ItalicIcon, StrikethroughIcon, UnderlineIcon } from "@/components/icons";
 import { useEffect, useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  SparklesIcon,
-  TextItalicIcon,
-  TextStrikethroughIcon,
-  TextUnderlineIcon,
-} from "@hugeicons/core-free-icons";
 import { FontPicker } from "@/components/FontPicker";
 import { formatWeightOptions, TextEditorSection } from "@/components/TextEditorSection";
 import {
@@ -356,7 +350,7 @@ export function TextInspectorPane({
                 onClick={() => patchAllActiveStyle({ active_italic: !activeItalic })}
                 className="h-[26px] gap-1 text-[10.5px]"
               >
-                <HugeiconsIcon icon={TextItalicIcon} size={11} strokeWidth={1.8} />
+                <ItalicIcon size={11} strokeWidth={1.8} />
                 <span>Italic</span>
               </PillToggle>
               <PillToggle
@@ -364,7 +358,7 @@ export function TextInspectorPane({
                 onClick={() => patchAllActiveStyle({ active_underline: !activeUnderline })}
                 className="h-[26px] gap-1 text-[10.5px]"
               >
-                <HugeiconsIcon icon={TextUnderlineIcon} size={11} strokeWidth={1.8} />
+                <UnderlineIcon size={11} strokeWidth={1.8} />
                 <span>Underline</span>
               </PillToggle>
               <PillToggle
@@ -374,7 +368,7 @@ export function TextInspectorPane({
                 }
                 className="h-[26px] gap-1 text-[10.5px]"
               >
-                <HugeiconsIcon icon={TextStrikethroughIcon} size={11} strokeWidth={1.8} />
+                <StrikethroughIcon size={11} strokeWidth={1.8} />
                 <span>Strike</span>
               </PillToggle>
             </div>
@@ -861,7 +855,7 @@ export function TextInspectorPane({
             onClick={distributeEvenly}
             className="h-[30px] w-full justify-center gap-1.5"
           >
-            <HugeiconsIcon icon={SparklesIcon} size={12} strokeWidth={1.8} />
+            <AiSparkIcon size={12} strokeWidth={1.8} />
             <span>Distribute Timing Evenly</span>
           </Button>
 

@@ -1,5 +1,5 @@
+import { Icon, type IconComponent } from "@/components/icons";
 import type { ReactNode } from "react";
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { cn } from "@/lib/utils";
 
 export interface RailNavProps {
@@ -53,7 +53,7 @@ export function RailNav({
 export interface RailButtonProps {
   side: "left" | "right";
   orientation?: "vertical" | "horizontal";
-  icon: IconSvgElement;
+  icon: IconComponent;
   label: string;
   title?: string;
   active: boolean;
@@ -91,7 +91,7 @@ export function RailButton({
         className
       )}
     >
-      <HugeiconsIcon icon={icon} size={isHorizontal ? 16 : 15} strokeWidth={active ? 2 : 1.7} />
+      <Icon icon={icon} size={isHorizontal ? 16 : 15} strokeWidth={active ? 2 : 1.7} />
       <span
         className={cn(
           "truncate leading-none font-medium",

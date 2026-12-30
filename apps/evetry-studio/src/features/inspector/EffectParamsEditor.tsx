@@ -1,5 +1,4 @@
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ColorPickerIcon } from "@hugeicons/core-free-icons";
+import { EyedropperIcon } from "@/components/icons";
 import type { EffectDescriptor, EffectParamSchema } from "../../lib/rona-types";
 import {
   ColorPickerRow,
@@ -188,7 +187,7 @@ export function EffectParamsEditor({
                         }
                       }}
                     >
-                      <HugeiconsIcon icon={ColorPickerIcon} size={13} strokeWidth={1.7} />
+                      <EyedropperIcon size={13} strokeWidth={1.7} />
                     </IconButton>
                   </Tooltip>
                 ) : null}

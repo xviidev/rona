@@ -1,6 +1,5 @@
+import { ExportIcon } from "@/components/icons";
 import { useEffect, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { Download01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { SegmentedGroup } from "@/components/ui/input";
 import { Panel, PanelContent, PanelFooter, PanelSection } from "@/components/ui/panel";
@@ -406,7 +405,7 @@ export function ExportPanel({
           }}
           className="h-[34px] w-full"
         >
-          <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
+          <ExportIcon size={14} strokeWidth={2} />
           <span>
             {exporting
               ? "Exporting..."

@@ -1,3 +1,4 @@
+import { ChevronDownIcon, CloseIcon } from "@/components/icons";
 import {
   createContext,
   useCallback,
@@ -10,8 +11,6 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 
@@ -138,7 +137,7 @@ export function Panel({
                 title={closeTitle}
                 className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[#8a8a93] transition-colors duration-100 hover:bg-[#1e1e24] hover:text-white"
               >
-                <HugeiconsIcon icon={Cancel01Icon} size={15} strokeWidth={1.8} />
+                <CloseIcon size={15} strokeWidth={1.8} />
               </button>
             )}
           </div>
@@ -173,7 +172,7 @@ export function Panel({
               title={closeTitle}
               className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[4px] text-[#8a8a93] transition-colors duration-100 hover:bg-[#1e1e24] hover:text-white"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={14} strokeWidth={1.8} />
+              <CloseIcon size={14} strokeWidth={1.8} />
             </button>
           )}
         </div>
@@ -607,7 +606,7 @@ export function PanelSection({
               isOpen ? "rotate-0" : "-rotate-90"
             )}
           >
-            <HugeiconsIcon icon={ArrowDown01Icon} size={13} strokeWidth={1.9} />
+            <ChevronDownIcon size={13} strokeWidth={1.9} />
           </span>
         </button>
 

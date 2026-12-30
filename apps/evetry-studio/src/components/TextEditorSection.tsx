@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  Icon,
+  BoldIcon,
   EraserIcon,
+  ItalicIcon,
+  StrikethroughIcon,
   TextAlignCenterIcon,
   TextAlignLeftIcon,
   TextAlignRightIcon,
-  TextBoldIcon,
-  TextItalicIcon,
-  TextStrikethroughIcon,
-  TextUnderlineIcon,
+  UnderlineIcon,
   UndoIcon,
-} from "@hugeicons/core-free-icons";
+} from "@/components/icons";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FontPicker } from "@/components/FontPicker";
 import { IconButton, PillToggle } from "@/components/ui/button";
 import { ColorSwatchPicker } from "@/components/ui/color-picker";
@@ -589,7 +589,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 aria-label="Bold"
                 className="h-6 w-6"
               >
-                <HugeiconsIcon icon={TextBoldIcon} size={13} strokeWidth={2} />
+                <BoldIcon size={13} strokeWidth={2} />
               </IconButton>
             </Tooltip>
             <Tooltip label="Italic (Ctrl+I)">
@@ -600,7 +600,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 aria-label="Italic"
                 className="h-6 w-6"
               >
-                <HugeiconsIcon icon={TextItalicIcon} size={13} strokeWidth={1.9} />
+                <ItalicIcon size={13} strokeWidth={1.9} />
               </IconButton>
             </Tooltip>
             <Tooltip label="Underline (Ctrl+U)">
@@ -611,7 +611,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 aria-label="Underline"
                 className="h-6 w-6"
               >
-                <HugeiconsIcon icon={TextUnderlineIcon} size={13} strokeWidth={1.9} />
+                <UnderlineIcon size={13} strokeWidth={1.9} />
               </IconButton>
             </Tooltip>
             <Tooltip label="Strikethrough">
@@ -622,7 +622,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 aria-label="Strikethrough"
                 className="h-6 w-6"
               >
-                <HugeiconsIcon icon={TextStrikethroughIcon} size={13} strokeWidth={1.9} />
+                <StrikethroughIcon size={13} strokeWidth={1.9} />
               </IconButton>
             </Tooltip>
             <Tooltip label={hasSelection ? "Clear selected formatting" : "Clear all formatting"}>
@@ -632,7 +632,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 aria-label="Clear formatting"
                 className="h-6 w-6"
               >
-                <HugeiconsIcon icon={EraserIcon} size={13} strokeWidth={1.8} />
+                <EraserIcon size={13} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
 
@@ -722,7 +722,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 })
               }
             >
-              <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              <UndoIcon size={12} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
         }
@@ -786,7 +786,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
               onClick={() => onPatch(layer.id, { text_align: al })}
               className="h-[26px] gap-1 text-[10.5px]"
             >
-              <HugeiconsIcon icon={icon} size={11} strokeWidth={1.7} />
+              <Icon icon={icon} size={11} strokeWidth={1.7} />
               <span>{lbl}</span>
             </PillToggle>
           ))}

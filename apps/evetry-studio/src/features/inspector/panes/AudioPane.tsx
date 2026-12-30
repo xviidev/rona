@@ -1,15 +1,15 @@
-import { useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  Delete02Icon,
+  Icon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  HiddenIcon,
+  MuteIcon,
+  TrashIcon,
   UndoIcon,
-  ViewIcon,
-  ViewOffIcon,
-  VolumeHighIcon,
-  VolumeMute02Icon,
-} from "@hugeicons/core-free-icons";
+  VisibleIcon,
+  VolumeIcon,
+} from "@/components/icons";
+import { useMemo, useState } from "react";
 import {
   CompactNumberRow,
   IconButton,
@@ -518,7 +518,7 @@ export function AudioPane({
                   onPatchNode(layer.id, { audio_fade_in: 0, audio_fade_out: 0 })
                 }
               >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                <UndoIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           }
@@ -657,10 +657,8 @@ export function AudioPane({
                           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-[#fafafa]/40"
                         >
                           <span className="flex h-5 w-4 shrink-0 items-center justify-center text-[#8a8a93]">
-                            <HugeiconsIcon
-                              icon={
-                                isCollapsed ? ArrowRight01Icon : ArrowDown01Icon
-                              }
+                            <Icon
+                              icon={isCollapsed ? ChevronRightIcon : ChevronDownIcon}
                               size={11}
                               strokeWidth={2}
                             />
@@ -706,8 +704,8 @@ export function AudioPane({
                                 aria-label="Reset audio effect parameters"
                                 onPress={() => resetEffectParams(fx.id, desc)}
                               >
-                                <HugeiconsIcon
-                                  icon={UndoIcon}
+                                <UndoIcon
+                                  
                                   size={12}
                                   strokeWidth={1.8}
                                 />
@@ -729,8 +727,8 @@ export function AudioPane({
                                 onPatchNode(fx.id, { visible: !fx.visible })
                               }
                             >
-                              <HugeiconsIcon
-                                icon={fx.visible ? ViewIcon : ViewOffIcon}
+                              <Icon
+                                icon={fx.visible ? VisibleIcon : HiddenIcon}
                                 size={12}
                                 strokeWidth={1.8}
                               />
@@ -744,8 +742,8 @@ export function AudioPane({
                                 className="h-5 w-5 hover:bg-rose-500/15 hover:text-rose-400"
                                 onPress={() => onRemoveNodeById(fx.id)}
                               >
-                                <HugeiconsIcon
-                                  icon={Delete02Icon}
+                                <TrashIcon
+                                  
                                   size={12}
                                   strokeWidth={1.8}
                                 />
@@ -837,8 +835,8 @@ export function AudioPane({
         defaultOpen
         headerRight={
           <div className="flex items-center gap-1">
-            <HugeiconsIcon
-              icon={muted ? VolumeMute02Icon : VolumeHighIcon}
+            <Icon
+              icon={muted ? MuteIcon : VolumeIcon}
               size={13}
               strokeWidth={1.8}
               className={muted ? "text-rose-400" : "text-[#d4d4d8]"}
@@ -857,7 +855,7 @@ export function AudioPane({
                   })
                 }
               >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                <UndoIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           </div>
@@ -923,8 +921,8 @@ export function AudioPane({
                     aria-label="Center stereo pan"
                     onPress={() => onPatchNode(layer.id, { audio_pan: 0 })}
                   >
-                    <HugeiconsIcon
-                      icon={UndoIcon}
+                    <UndoIcon
+                      
                       size={12}
                       strokeWidth={1.8}
                     />

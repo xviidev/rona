@@ -206,10 +206,52 @@ fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn send_input(input: ViewportInput, state: State<'_, AppState>) -> Result<Value, String> {
+fn send_input(
+    input: ViewportInput,
+    include_layers: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
-    Ok(ctrl.handle_input(input))
+    Ok(ctrl.handle_input_opts(input, include_layers))
+}
+
+/// Memproses input viewport dan langsung present ke `wgpu::Surface` dalam 1× IPC + 1× Mutex lock.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn send_input_and_present(
+    input: ViewportInput,
+    include_layers: Option<bool>,
+    scale: Option<f32>,
+    force: Option<bool>,
+    defer_rerender: Option<bool>,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let mut rt = native.0.lock().map_err(|e| e.to_string())?;
+    let viewport_rect = rt.viewport_rect;
+    let dpr = rt.dpr;
+    let show_canvas = rt.show_canvas;
+    let ctrl = editors.active_mut();
+    let Some(presenter) = rt.presenter.as_mut() else {
+        let mut out = ctrl.handle_input_opts(input, include_layers);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("presented".into(), serde_json::json!(false));
+        }
+        return Ok(out);
+    };
+    ctrl.handle_input_and_present(
+        input,
+        include_layers,
+        presenter,
+        viewport_rect,
+        dpr,
+        scale.unwrap_or(1.0),
+        show_canvas,
+        force.unwrap_or(false),
+        defer_rerender.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -1719,6 +1761,7 @@ pub fn run() {
             present_native_frame,
             get_state,
             send_input,
+            send_input_and_present,
             tick_playback,
             tick_and_present,
             render_frame,

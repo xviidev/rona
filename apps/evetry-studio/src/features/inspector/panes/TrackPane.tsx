@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
-  Delete02Icon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   LinkIcon,
+  PlusIcon,
+  TrashIcon,
   UndoIcon,
-} from "@hugeicons/core-free-icons";
+} from "@/components/icons";
+import { useEffect, useMemo, useState } from "react";
 import { Button, IconButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -184,7 +183,7 @@ export function TrackPane({
             onClick={() => onCreateTrack?.(layer.id, "point_2d")}
             className="h-7 w-full justify-center text-[11px]"
           >
-            <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
+            <PlusIcon size={12} strokeWidth={2} />
             <span>New Track Point on {layer.name || "Clip"}</span>
           </Button>
         ) : (
@@ -274,7 +273,7 @@ export function TrackPane({
                           }}
                           className="h-5 w-5 text-[#7e7e88] hover:text-red-300"
                         >
-                          <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                          <TrashIcon size={11} strokeWidth={1.8} />
                         </IconButton>
                       )}
                     </div>
@@ -332,7 +331,7 @@ export function TrackPane({
                         onClick={() => onRunTrack?.(activeTrack.id, "backward")}
                         className="h-7 justify-center text-[11px]"
                       >
-                        <HugeiconsIcon icon={ArrowLeft01Icon} size={12} strokeWidth={2} />
+                        <ChevronLeftIcon size={12} strokeWidth={2} />
                         <span>Track Backward</span>
                       </Button>
                       <Button
@@ -343,7 +342,7 @@ export function TrackPane({
                         className="h-7 justify-center text-[11px]"
                       >
                         <span>Track Forward</span>
-                        <HugeiconsIcon icon={ArrowRight01Icon} size={12} strokeWidth={2} />
+                        <ChevronRightIcon size={12} strokeWidth={2} />
                       </Button>
                     </div>
                   </>
@@ -356,7 +355,7 @@ export function TrackPane({
                 onClick={() => onResetTrackQuad?.(activeTrack.id)}
                 className="h-6 w-full justify-center text-[11px]"
               >
-                <HugeiconsIcon icon={UndoIcon} size={11} strokeWidth={1.9} />
+                <UndoIcon size={11} strokeWidth={1.9} />
                 <span>Reset Box</span>
               </Button>
               {isTracking && (
@@ -417,7 +416,7 @@ export function TrackPane({
                 }
                 className="h-7 w-full justify-center text-[11px]"
               >
-                <HugeiconsIcon icon={LinkIcon} size={12} strokeWidth={2} />
+                <LinkIcon size={12} strokeWidth={2} />
                 <span>{activeTrack.sample_count > 0 ? "Apply Track Point" : "Track Motion First"}</span>
               </Button>
               <div className="rounded-[5px] border border-[#23232a] bg-[#111115] px-2 py-1.5 font-mono text-[10px] text-[#8a8a93]">

@@ -1,6 +1,5 @@
+import { CloseIcon, SettingsIcon } from "@/components/icons";
 import { useEffect, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { Cancel01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -60,12 +59,12 @@ export function SceneSettingsDialog({
         <DialogHeader>
           <DialogTitle>
             <span className="flex items-center gap-2">
-              <HugeiconsIcon icon={Settings01Icon} size={15} strokeWidth={1.8} className="text-zinc-400" />
+              <SettingsIcon size={15} strokeWidth={1.8} className="text-zinc-400" />
               {mode === "forma" ? "Canvas Settings" : "Scene Settings"}
             </span>
           </DialogTitle>
           <DialogClose className="cursor-pointer rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white">
-            <HugeiconsIcon icon={Cancel01Icon} size={14} strokeWidth={1.9} />
+            <CloseIcon size={14} strokeWidth={1.9} />
           </DialogClose>
         </DialogHeader>
 

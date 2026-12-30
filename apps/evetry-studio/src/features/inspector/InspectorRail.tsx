@@ -1,19 +1,19 @@
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  AlignSelectionIcon,
-  ArrowLeft01Icon,
+  AiSparkIcon,
+  AlignIcon,
   BlurIcon,
-  EaseInOutIcon,
+  ChevronLeftIcon,
+  ColorIcon,
+  EasingIcon,
   InfoIcon,
   KeyframeAddIcon,
-  LayerMask01Icon,
-  MagnetIcon,
-  Shapes01Icon,
-  SparklesIcon,
-  SwatchBookIcon,
+  MaskIcon,
+  ShapesIcon,
+  SnapIcon,
   TextIcon,
-  VolumeHighIcon,
-} from "@hugeicons/core-free-icons";
+  VolumeIcon,
+  type IconComponent,
+} from "@/components/icons";
 import { RailButton, RailNav } from "@/components/ui/rail";
 import type { LayerSummary } from "@/lib/rona-types";
 import {
@@ -23,17 +23,17 @@ import {
   type InspectorRailPanelId,
 } from "./inspector-schema";
 
-const PANEL_ICON: Record<InspectorRailPanelId, typeof AlignSelectionIcon> = {
-  transform: AlignSelectionIcon,
+const PANEL_ICON: Record<InspectorRailPanelId, IconComponent> = {
+  transform: AlignIcon,
   text: TextIcon,
-  shape: Shapes01Icon,
-  color: SwatchBookIcon,
-  mask_warp: LayerMask01Icon,
+  shape: ShapesIcon,
+  color: ColorIcon,
+  mask_warp: MaskIcon,
   effects: BlurIcon,
-  audio: VolumeHighIcon,
+  audio: VolumeIcon,
   animation: KeyframeAddIcon,
-  curve: EaseInOutIcon,
-  track: MagnetIcon,
+  curve: EasingIcon,
+  track: SnapIcon,
   properties: InfoIcon,
 };
 
@@ -79,7 +79,7 @@ export function InspectorRail({
             aria-label="Back to main dock"
             className="flex h-[44px] w-[42px] shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[7px] bg-[#1a1a21] text-[#fafafa] transition-colors hover:bg-[#25252e]"
           >
-            <HugeiconsIcon icon={ArrowLeft01Icon} size={16} strokeWidth={2} />
+            <ChevronLeftIcon size={16} strokeWidth={2} />
             <span className="text-[9px] leading-none font-medium text-[#b4b4bd]">Back</span>
           </button>
           <div className="ml-1.5 h-6 w-px bg-[#23232a]" />
@@ -116,7 +116,7 @@ export function InspectorRail({
           <RailButton
             side="right"
             orientation={orientation}
-            icon={SparklesIcon}
+            icon={AiSparkIcon}
             label="AI"
             title="AI Copilot (Ctrl+J)"
             active={aiOpen}

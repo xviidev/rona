@@ -148,6 +148,10 @@ impl StudioController {
     }
 
     pub fn handle_input(&mut self, input: ViewportInput) -> Value {
+        self.handle_input_opts(input, None)
+    }
+
+    pub fn handle_input_opts(&mut self, input: ViewportInput, include_layers_override: Option<bool>) -> Value {
         let is_tick = matches!(input, ViewportInput::Tick { .. });
         let is_non_audio_ui = matches!(
             input,
@@ -179,9 +183,11 @@ impl StudioController {
             self.sync_audio(is_explicit_seek);
         }
         let state_val = if is_hot {
-            let include_layers = is_click_edge
-                || self.core.session.needs_render()
-                || self.core.session.is_interactive_dragging();
+            let include_layers = include_layers_override.unwrap_or_else(|| {
+                is_click_edge
+                    || self.core.session.needs_render()
+                    || self.core.session.is_interactive_dragging()
+            });
             self.core.hot_snapshot(include_layers)
         } else {
             self.snapshot()
@@ -190,6 +196,36 @@ impl StudioController {
             "events": events,
             "state": state_val,
         })
+    }
+
+    /// Satu siklus input + present GPU atomik (1× Mutex lock, 1× IPC round-trip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_input_and_present(
+        &mut self,
+        input: ViewportInput,
+        include_layers_override: Option<bool>,
+        presenter: &mut rona_render::SurfacePresenter,
+        viewport_rect: [f32; 4],
+        dpr: f32,
+        scale: f32,
+        show_canvas: bool,
+        force_rerender: bool,
+        defer_rerender: bool,
+    ) -> Result<Value, String> {
+        let mut out = self.handle_input_opts(input, include_layers_override);
+        self.render_to_surface(
+            presenter,
+            viewport_rect,
+            dpr,
+            scale,
+            show_canvas,
+            force_rerender,
+            defer_rerender,
+        )?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("presented".into(), json!(true));
+        }
+        Ok(out)
     }
 
     /// Memajukan playback satu tick tanpa menserialisasi seluruh `StudioState` (menghindari beban JSON 60Hz).

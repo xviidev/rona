@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  Cancel01Icon,
-  Delete02Icon,
+  Icon,
+  AiSparkIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
   InfoIcon,
   PlayIcon,
-  SparklesIcon,
   TextAlignLeftIcon,
-  TextWrapIcon,
-} from "@hugeicons/core-free-icons";
+  TrashIcon,
+  WrapIcon,
+} from "@/components/icons";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
 import { formatJavaScript } from "@/lib/format-js";
 import { ConsoleLogRow } from "./ConsoleOutput";
@@ -363,7 +363,7 @@ export function BrandKitPanel({
                   onClick={() => handleRemoveColor(hex)}
                   className="absolute -right-1 -top-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-[#2a2a33] bg-[#141418] text-[#a1a1aa] hover:border-red-500/60 hover:text-red-300"
                 >
-                  <HugeiconsIcon icon={Cancel01Icon} size={9} strokeWidth={2} />
+                  <CloseIcon size={9} strokeWidth={2} />
                 </button>
               )}
             </div>
@@ -421,7 +421,7 @@ export function DataInputsPanel({
                       onClick={() => onUpdateScene?.({ remove_input_key: inp.key })}
                       className="h-5 w-5 text-[#71717a] data-[hovered]:text-[#f4f4f5]"
                     >
-                      <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
+                      <CloseIcon size={11} strokeWidth={1.8} />
                     </IconButton>
                   </Tooltip>
                 </div>
@@ -696,7 +696,7 @@ export function ScriptPanel({
               active={drawerTab === "snippets"}
               onClick={() => setDrawerTab((t) => (t === "snippets" ? "none" : "snippets"))}
             >
-              <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} />
+              <AiSparkIcon size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
           <Tooltip label="API Reference">
@@ -705,7 +705,7 @@ export function ScriptPanel({
               active={drawerTab === "docs"}
               onClick={() => setDrawerTab((t) => (t === "docs" ? "none" : "docs"))}
             >
-              <HugeiconsIcon icon={InfoIcon} size={13} strokeWidth={1.8} />
+              <InfoIcon size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
           <Tooltip label="Format code">
@@ -718,7 +718,7 @@ export function ScriptPanel({
                 onUpdateScene?.({ root_script: formatted });
               }}
             >
-              <HugeiconsIcon icon={TextAlignLeftIcon} size={13} strokeWidth={1.8} />
+              <TextAlignLeftIcon size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
           <Tooltip label={wordWrap ? "Word wrap: On" : "Word wrap: Off"}>
@@ -727,7 +727,7 @@ export function ScriptPanel({
               active={wordWrap}
               onClick={() => setWordWrap((w) => !w)}
             >
-              <HugeiconsIcon icon={TextWrapIcon} size={13} strokeWidth={1.8} />
+              <WrapIcon size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
           {scriptDraft.trim().length > 0 && (
@@ -740,7 +740,7 @@ export function ScriptPanel({
                   setRunResult(null);
                 }}
               >
-                <HugeiconsIcon icon={Delete02Icon} size={13} strokeWidth={1.8} />
+                <TrashIcon size={13} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           )}
@@ -761,7 +761,7 @@ export function ScriptPanel({
               className="h-6 gap-1 px-2 text-[10.5px]"
               onClick={() => void handleRun()}
             >
-              <HugeiconsIcon icon={PlayIcon} size={11} strokeWidth={2} />
+              <PlayIcon size={11} strokeWidth={2} />
               {running ? "Running…" : "Run"}
             </Button>
           </Tooltip>
@@ -937,8 +937,8 @@ export function ScriptPanel({
             onClick={() => setConsoleOpen((o) => !o)}
             className="h-5 gap-1 px-1 text-[10.5px] text-[#d4d4d8]"
           >
-            <HugeiconsIcon
-              icon={consoleOpen ? ArrowDown01Icon : ArrowRight01Icon}
+            <Icon
+              icon={consoleOpen ? ChevronDownIcon : ChevronRightIcon}
               size={11}
               strokeWidth={1.8}
             />
@@ -971,7 +971,7 @@ export function ScriptPanel({
                   onClick={() => setRunResult(null)}
                   className="h-5 w-5 text-[#71717a] data-[hovered]:text-[#f4f4f5]"
                 >
-                  <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                  <TrashIcon size={11} strokeWidth={1.8} />
                 </IconButton>
               </Tooltip>
             )}

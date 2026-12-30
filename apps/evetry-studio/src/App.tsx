@@ -2,25 +2,25 @@ import { collectOfflineBuiltinPackages } from "./packages/loader";
 import { hydrateInstalledPackages } from "./lib/package-registry";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
+  Icon,
+  AdjustIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CircleIcon,
-  Download01Icon,
-  FloppyDiskIcon,
+  ExportIcon,
   FolderOpenIcon,
-  Home01Icon,
-  Image01Icon,
-  MagnetIcon,
+  HomeIcon,
+  ImageIcon,
   PauseIcon,
   PlayIcon,
   RedoIcon,
-  SlidersHorizontalIcon,
+  SaveIcon,
+  SnapIcon,
   SquareIcon,
   TextIcon,
   UndoIcon,
-} from "@hugeicons/core-free-icons";
+} from "@/components/icons";
 import { ContextualToolsPopup, EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
 import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
@@ -552,12 +552,30 @@ export default function App() {
 
   const handleInput = useCallback(async (
     input: ViewportInput,
-    opts?: { skipReactState?: boolean }
+    opts?: {
+      skipReactState?: boolean;
+      includeLayers?: boolean;
+      presentScale?: number;
+      deferRerender?: boolean;
+      forceRerender?: boolean;
+      onPresented?: (presented: boolean) => void;
+    }
   ): Promise<StudioState | null> => {
     if (!ronaBridge.isAvailable()) return null;
     const seq = ++stateSeqRef.current;
     try {
-      const res = await ronaBridge.sendInput(input);
+      const res =
+        opts?.presentScale !== undefined
+          ? await ronaBridge.sendInputAndPresent(input, {
+              includeLayers: opts.includeLayers,
+              scale: opts.presentScale,
+              force: opts.forceRerender,
+              deferRerender: opts.deferRerender,
+            })
+          : await ronaBridge.sendInput(input, opts?.includeLayers);
+      if ("presented" in res && typeof res.presented === "boolean") {
+        opts?.onPresented?.(res.presented);
+      }
       const merged = mergeHotState(res.state);
       latestStateRef.current = merged;
       // Hot-path dari ViewportStage (pointer_move, zoom_at, pan) dirender frame-locked langsung
@@ -1175,7 +1193,7 @@ export default function App() {
               setMode("launcher");
             }}
           >
-            <HugeiconsIcon icon={Home01Icon} size={14} strokeWidth={1.8} />
+            <HomeIcon size={14} strokeWidth={1.8} />
           </Button>
 
           <span className="px-1 text-[13px] font-medium tracking-[-0.01em] text-[#fafafa]">
@@ -1192,7 +1210,7 @@ export default function App() {
                 title="Undo (Ctrl+Z)"
                 onClick={() => void runAction("Undo", () => ronaBridge.undo())}
               >
-                <HugeiconsIcon icon={UndoIcon} size={14} strokeWidth={1.8} />
+                <UndoIcon size={14} strokeWidth={1.8} />
               </Button>
               <Button
                 size="icon"
@@ -1201,7 +1219,7 @@ export default function App() {
                 title="Redo (Ctrl+Shift+Z)"
                 onClick={() => void runAction("Redo", () => ronaBridge.redo())}
               >
-                <HugeiconsIcon icon={RedoIcon} size={14} strokeWidth={1.8} />
+                <RedoIcon size={14} strokeWidth={1.8} />
               </Button>
               <div className="hidden items-center gap-1.5 md:flex">
                 <div className="mx-1 h-4 w-px bg-zinc-800" />
@@ -1218,7 +1236,7 @@ export default function App() {
                     })();
                   }}
                 >
-                  <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
+                  <FolderOpenIcon size={14} strokeWidth={1.8} />
                 </Button>
                 <Button
                   size="icon"
@@ -1232,7 +1250,7 @@ export default function App() {
                     })();
                   }}
                 >
-                  <HugeiconsIcon icon={FloppyDiskIcon} size={14} strokeWidth={1.8} />
+                  <SaveIcon size={14} strokeWidth={1.8} />
                 </Button>
               </div>
             </>
@@ -1251,7 +1269,7 @@ export default function App() {
                     : "bg-[#f4f4f5] text-[#09090b] hover:bg-white"
                 }`}
               >
-                <HugeiconsIcon icon={Download01Icon} size={13} strokeWidth={2} />
+                <ExportIcon size={13} strokeWidth={2} />
                 <span>{exporting ? `${exportProgress?.percent ?? 0}%` : "Export"}</span>
               </button>
 
@@ -1263,7 +1281,7 @@ export default function App() {
                 title={mode === "forma" ? "Canvas Settings" : "Scene Settings"}
                 onClick={() => setSceneOpen(true)}
               >
-                <HugeiconsIcon icon={SlidersHorizontalIcon} size={14} strokeWidth={1.8} />
+                <AdjustIcon size={14} strokeWidth={1.8} />
               </Button>
             </>
           )}
@@ -1457,7 +1475,7 @@ export default function App() {
                         title="Step back 1 frame"
                         className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
-                        <HugeiconsIcon icon={ArrowLeft01Icon} size={13} strokeWidth={1.9} />
+                        <ChevronLeftIcon size={13} strokeWidth={1.9} />
                       </motion.button>
                       <motion.button
                         type="button"
@@ -1480,7 +1498,7 @@ export default function App() {
                             transition={{ duration: 0.1 }}
                             className="inline-flex"
                           >
-                            <HugeiconsIcon
+                            <Icon
                               icon={isPlaying ? PauseIcon : PlayIcon}
                               size={13}
                               strokeWidth={2.2}
@@ -1502,7 +1520,7 @@ export default function App() {
                         title="Step forward 1 frame"
                         className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
                       >
-                        <HugeiconsIcon icon={ArrowRight01Icon} size={13} strokeWidth={1.9} />
+                        <ChevronRightIcon size={13} strokeWidth={1.9} />
                       </motion.button>
                     </div>
 
@@ -1729,7 +1747,7 @@ export default function App() {
                         )
                       }
                     >
-                      <HugeiconsIcon icon={MagnetIcon} size={13} strokeWidth={1.8} />
+                      <SnapIcon size={13} strokeWidth={1.8} />
                     </Button>
                   </div>
                 }
@@ -1839,7 +1857,7 @@ export default function App() {
                       title="Add Rectangle"
                       onClick={() => void handleAddNode("rect", null, "Added Rect")}
                     >
-                      <HugeiconsIcon icon={SquareIcon} size={14} strokeWidth={1.8} />
+                      <SquareIcon size={14} strokeWidth={1.8} />
                     </Button>
                     <Button
                       size="icon"
@@ -1849,7 +1867,7 @@ export default function App() {
                         void handleAddNode("ellipse", null, "Added Ellipse")
                       }
                     >
-                      <HugeiconsIcon icon={CircleIcon} size={14} strokeWidth={1.8} />
+                      <CircleIcon size={14} strokeWidth={1.8} />
                     </Button>
                     <Button
                       size="icon"
@@ -1857,7 +1875,7 @@ export default function App() {
                       title="Add Text"
                       onClick={() => void handleAddNode("text", null, "Added Text")}
                     >
-                      <HugeiconsIcon icon={TextIcon} size={14} strokeWidth={1.8} />
+                      <TextIcon size={14} strokeWidth={1.8} />
                     </Button>
                     <Button
                       size="icon"
@@ -1865,7 +1883,7 @@ export default function App() {
                       title="Import Media"
                       onClick={() => void handleImportMedia()}
                     >
-                      <HugeiconsIcon icon={Image01Icon} size={14} strokeWidth={1.8} />
+                      <ImageIcon size={14} strokeWidth={1.8} />
                     </Button>
                     <div className="mx-1 h-4 w-px bg-zinc-800" />
                     <EditorToolbar
@@ -1888,7 +1906,7 @@ export default function App() {
                         )
                       }
                     >
-                      <HugeiconsIcon icon={MagnetIcon} size={14} strokeWidth={1.8} />
+                      <SnapIcon size={14} strokeWidth={1.8} />
                     </Button>
                   </div>
 

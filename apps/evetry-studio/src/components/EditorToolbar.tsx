@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  AddCircleIcon,
-  ArrowDown01Icon,
-  BendToolIcon,
-  Cancel01Icon,
-  Cursor02Icon,
-  DashedLineCircleIcon,
+  Icon,
+  ChevronDownIcon,
+  CloseIcon,
+  DashedCircleIcon,
   DiameterIcon,
-  FitToScreenIcon,
-  HandIcon,
-  ImageUpscaleIcon,
-  MinusSignCircleIcon,
-  MousePointerIcon,
-  PenTool03Icon,
-} from "@hugeicons/core-free-icons";
+  DirectSelectIcon,
+  FitScreenIcon,
+  MinusCircleIcon,
+  MorphIcon,
+  PanIcon,
+  PenToolIcon,
+  PlusCircleIcon,
+  ScaleIcon,
+  SelectIcon,
+  type IconComponent,
+} from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { StudioState, VectorEditTool, ViewportInput } from "@/lib/rona-types";
@@ -28,7 +29,7 @@ interface UnifiedToolItem {
   id: UnifiedToolId;
   label: string;
   shortcut: string;
-  icon: typeof MousePointerIcon;
+  icon: IconComponent;
 }
 
 interface EditorToolbarProps {
@@ -50,25 +51,25 @@ export interface ContextualToolsPopupProps {
 }
 
 const UNIFIED_TOOLS: readonly UnifiedToolItem[] = [
-  { id: "select", label: "Select", shortcut: "V", icon: MousePointerIcon },
-  { id: "direct_select", label: "Direct Selection", shortcut: "A", icon: Cursor02Icon },
-  { id: "pen", label: "Pen Tool", shortcut: "P", icon: PenTool03Icon },
-  { id: "hand", label: "Hand", shortcut: "H", icon: HandIcon },
-  { id: "scale", label: "Scale", shortcut: "K", icon: ImageUpscaleIcon },
+  { id: "select", label: "Select", shortcut: "V", icon: SelectIcon },
+  { id: "direct_select", label: "Direct Selection", shortcut: "A", icon: DirectSelectIcon },
+  { id: "pen", label: "Pen Tool", shortcut: "P", icon: PenToolIcon },
+  { id: "hand", label: "Hand", shortcut: "H", icon: PanIcon },
+  { id: "scale", label: "Scale", shortcut: "K", icon: ScaleIcon },
 ];
 
 const VECTOR_SUB_TOOLS: readonly (readonly [
   VectorEditTool,
   string,
   string,
-  typeof DashedLineCircleIcon,
+  IconComponent,
 ])[] = [
-  ["move", "Direct Selection", "A", Cursor02Icon],
-  ["pen", "Pen Tool", "P", PenTool03Icon],
-  ["lasso", "Lasso", "L", DashedLineCircleIcon],
-  ["cut", "Add Node", "C", AddCircleIcon],
-  ["erase", "Remove", "E", MinusSignCircleIcon],
-  ["bend", "Bend", "B", BendToolIcon],
+  ["move", "Direct Selection", "A", DirectSelectIcon],
+  ["pen", "Pen Tool", "P", PenToolIcon],
+  ["lasso", "Lasso", "L", DashedCircleIcon],
+  ["cut", "Add Node", "C", PlusCircleIcon],
+  ["erase", "Remove", "E", MinusCircleIcon],
+  ["bend", "Bend", "B", MorphIcon],
   ["variable_width", "Variable Width", "Shift+W", DiameterIcon],
 ];
 
@@ -180,7 +181,7 @@ export function EditorToolbar({
             onClick={() => activateTool(activeTool.id)}
             className="inline-flex h-full w-7 cursor-pointer items-center justify-center transition-colors hover:bg-[#1d1d22] hover:text-[#f4f4f5]"
           >
-            <HugeiconsIcon icon={activeTool.icon} size={14} strokeWidth={1.8} />
+            <Icon icon={activeTool.icon} size={14} strokeWidth={1.8} />
           </button>
         </Tooltip>
         <div
@@ -198,7 +199,7 @@ export function EditorToolbar({
             aria-expanded={dropdownOpen}
             className="inline-flex h-full w-[18px] cursor-pointer items-center justify-center text-[#7e7e88] transition-colors hover:bg-[#1d1d22] hover:text-[#f4f4f5]"
           >
-            <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.9} />
+            <ChevronDownIcon size={11} strokeWidth={1.9} />
           </button>
         </Tooltip>
       </div>
@@ -227,7 +228,7 @@ export function EditorToolbar({
                   className="h-7 w-full justify-between px-2 text-[11px]"
                 >
                   <span className="inline-flex items-center gap-1.5">
-                    <HugeiconsIcon icon={t.icon} size={13} strokeWidth={1.8} />
+                    <Icon icon={t.icon} size={13} strokeWidth={1.8} />
                     <span>{t.label}</span>
                   </span>
                   <span
@@ -252,7 +253,7 @@ export function EditorToolbar({
           onClick={onFit}
           className="h-7 w-7"
         >
-          <HugeiconsIcon icon={FitToScreenIcon} size={14} strokeWidth={1.8} />
+          <FitScreenIcon size={14} strokeWidth={1.8} />
         </Button>
       </Tooltip>
 
@@ -345,7 +346,7 @@ export function ContextualToolsPopup({
               onClick={() => onInput({ type: "cancel_crop_edit" })}
               className="h-7 shrink-0 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <CloseIcon size={12} strokeWidth={1.9} />
               <span>Cancel</span>
             </Button>
           </Tooltip>
@@ -376,7 +377,7 @@ export function ContextualToolsPopup({
               onClick={() => onInput({ type: "cancel_multi_shape_builder" })}
               className="h-7 shrink-0 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <CloseIcon size={12} strokeWidth={1.9} />
               <span>Cancel</span>
             </Button>
           </Tooltip>
@@ -394,7 +395,7 @@ export function ContextualToolsPopup({
                 onClick={() => onInput({ type: "set_vector_tool", tool: toolId })}
                 className="h-7 w-7 shrink-0"
               >
-                <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
+                <Icon icon={icon} size={13} strokeWidth={1.8} />
               </Button>
             </Tooltip>
           ))}
@@ -409,7 +410,7 @@ export function ContextualToolsPopup({
               }}
               className="h-7 shrink-0 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <CloseIcon size={12} strokeWidth={1.9} />
               <span>Done</span>
             </Button>
           </Tooltip>
@@ -420,8 +421,7 @@ export function ContextualToolsPopup({
       {!ce && !sb && !ve && (directArmed || penArmed) && (
         <>
           <span className="inline-flex shrink-0 items-center gap-1.5 px-1 text-[11px] text-zinc-300">
-            <HugeiconsIcon
-              icon={penArmed ? PenTool03Icon : Cursor02Icon}
+            <Icon icon={penArmed ? PenToolIcon : DirectSelectIcon}
               size={13}
               strokeWidth={1.8}
               className="text-zinc-200"
@@ -443,7 +443,7 @@ export function ContextualToolsPopup({
               }}
               className="h-7 shrink-0 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
             >
-              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <CloseIcon size={12} strokeWidth={1.9} />
               <span>Done</span>
             </Button>
           </Tooltip>

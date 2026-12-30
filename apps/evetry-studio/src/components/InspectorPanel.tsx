@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  Icon,
+  HiddenIcon,
   LockIcon,
-  SquareUnlock01Icon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
+  UnlockIcon,
+  VisibleIcon,
+} from "@/components/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
@@ -476,8 +476,8 @@ export function InspectorPanel({
                       patchNode(layer.id, { visible: !layer.visible })
                     }
                   >
-                    <HugeiconsIcon
-                      icon={layer.visible ? ViewIcon : ViewOffIcon}
+                    <Icon
+                      icon={layer.visible ? VisibleIcon : HiddenIcon}
                       size={13}
                       strokeWidth={1.8}
                     />
@@ -488,8 +488,8 @@ export function InspectorPanel({
                       patchNode(layer.id, { locked: !layer.locked })
                     }
                   >
-                    <HugeiconsIcon
-                      icon={layer.locked ? LockIcon : SquareUnlock01Icon}
+                    <Icon
+                      icon={layer.locked ? LockIcon : UnlockIcon}
                       size={13}
                       strokeWidth={1.8}
                     />
@@ -748,14 +748,17 @@ export function InspectorPanel({
                 {/* ==================== PANEL: COLOR ==================== */}
                 {resolvedPanel === "color" && (
                   <ColorStylePane
+                    mode={mode}
                     activeTab={resolvedTab}
                     layer={layer}
                     state={state}
+                    absStart={absStart}
                     onPatchNode={patchNode}
                     onUpdateNodeDirect={onUpdateNode}
                     onUpdateScene={onUpdateScene}
                     onAttachLayerEffect={onAttachLayerEffect}
                     onRemoveNodeById={onRemoveNodeById}
+                    onTogglePropKeyframe={onTogglePropKeyframe}
                   />
                 )}
 

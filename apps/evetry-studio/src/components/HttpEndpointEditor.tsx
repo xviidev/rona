@@ -1,12 +1,11 @@
-import { useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
   CodeIcon,
-  Copy01Icon,
-  Delete02Icon,
+  DuplicateIcon,
   PlayIcon,
-} from "@hugeicons/core-free-icons";
+  PlusIcon,
+  TrashIcon,
+} from "@/components/icons";
+import { useMemo, useState } from "react";
 import { Button, IconButton, SubtleButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -84,7 +83,7 @@ function JsonCodeField({
             }}
             className="h-[22px] gap-1 px-2 text-[10.5px]"
           >
-            <HugeiconsIcon icon={CodeIcon} size={11} strokeWidth={1.8} />
+            <CodeIcon size={11} strokeWidth={1.8} />
             <span>Format</span>
           </SubtleButton>
         </div>
@@ -167,7 +166,7 @@ function KeyValueList({
                 onClick={() => onChange(items.filter((_, i) => i !== idx))}
                 className="h-[26px] w-[24px] shrink-0 text-[#71717a] hover:text-[#f87171]"
               >
-                <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.8} />
+                <TrashIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </div>
           ))}
@@ -177,7 +176,7 @@ function KeyValueList({
         onClick={() => onChange([...items, { enabled: true, key: "", value: "" }])}
         className="h-[26px] gap-1 px-2 text-[11px]"
       >
-        <HugeiconsIcon icon={Add01Icon} size={11} strokeWidth={2} />
+        <PlusIcon size={11} strokeWidth={2} />
         <span>{addLabel}</span>
       </SubtleButton>
     </div>
@@ -359,7 +358,7 @@ function RequestStageEditor({
                 }}
                 className="h-[22px] shrink-0 gap-1 px-1.5 text-[10px]"
               >
-                <HugeiconsIcon icon={Copy01Icon} size={10} strokeWidth={1.8} />
+                <DuplicateIcon size={10} strokeWidth={1.8} />
                 <span>{copiedToken === v.token ? "Disalin" : "Salin"}</span>
               </SubtleButton>
             </div>
@@ -482,7 +481,7 @@ export function HttpEndpointEditor({
           onClick={onTestConnection}
           className="h-[32px] w-full justify-center gap-1.5"
         >
-          <HugeiconsIcon icon={PlayIcon} size={12} strokeWidth={1.8} />
+          <PlayIcon size={12} strokeWidth={1.8} />
           <span>{testingConnection ? "Menguji Koneksi..." : "Tes Koneksi"}</span>
         </Button>
       )}

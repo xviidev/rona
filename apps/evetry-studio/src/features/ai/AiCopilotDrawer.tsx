@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
-  Cancel01Icon,
-  FitToScreenIcon,
-  Settings01Icon,
-  SparklesIcon,
-} from "@hugeicons/core-free-icons";
+  AiSparkIcon,
+  CloseIcon,
+  FitScreenIcon,
+  PlusIcon,
+  SettingsIcon,
+} from "@/components/icons";
+import { useEffect, useRef, useState } from "react";
 import { Button, IconButton } from "@/components/ui/button";
 import { ronaBridge } from "@/lib/rona-bridge";
 import type { AiAgentMessageInput, AppSettings, StudioState } from "@/lib/rona-types";
@@ -246,8 +245,8 @@ export function AiCopilotDrawer({
       {/* Compact Studio Header (matches Inspector / LeftSidebar density) */}
       <header className="flex h-[38px] shrink-0 items-center justify-between border-b border-[#1f1f25] bg-[#131317] px-3">
         <div className="flex min-w-0 items-center gap-2">
-          <HugeiconsIcon
-            icon={SparklesIcon}
+          <AiSparkIcon
+            
             size={13}
             strokeWidth={1.8}
             className="shrink-0 text-[#e4e4e7]"
@@ -268,7 +267,7 @@ export function AiCopilotDrawer({
               }}
               className="h-6 w-6 rounded-[5px]"
             >
-              <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={1.8} />
+              <PlusIcon size={12} strokeWidth={1.8} />
             </IconButton>
           )}
           <IconButton
@@ -276,21 +275,21 @@ export function AiCopilotDrawer({
             onClick={() => setFloating((v) => !v)}
             className="h-6 w-6 rounded-[5px]"
           >
-            <HugeiconsIcon icon={FitToScreenIcon} size={12} strokeWidth={1.8} />
+            <FitScreenIcon size={12} strokeWidth={1.8} />
           </IconButton>
           <IconButton
             title="AI Settings"
             onClick={onOpenSettings}
             className="h-6 w-6 rounded-[5px]"
           >
-            <HugeiconsIcon icon={Settings01Icon} size={12} strokeWidth={1.8} />
+            <SettingsIcon size={12} strokeWidth={1.8} />
           </IconButton>
           <IconButton
             title="Close (Ctrl+J)"
             onClick={onClose}
             className="h-6 w-6 rounded-[5px]"
           >
-            <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.8} />
+            <CloseIcon size={12} strokeWidth={1.8} />
           </IconButton>
         </div>
       </header>

@@ -1,12 +1,12 @@
-import { useMemo, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Delete02Icon,
-  SparklesIcon,
+  Icon,
+  AiSparkIcon,
+  HiddenIcon,
+  TrashIcon,
   UndoIcon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
+  VisibleIcon,
+} from "@/components/icons";
+import { useMemo, useState } from "react";
 import {
   IconButton,
   PanelEmptyState,
@@ -142,7 +142,7 @@ export function EffectsPane({
                     aria-label="Reset effect parameters"
                     onPress={() => resetEffectParams(layer.id, standaloneEffectDesc)}
                   >
-                    <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                    <UndoIcon size={12} strokeWidth={1.8} />
                   </IconButton>
                 </Tooltip>
               ) : undefined
@@ -181,7 +181,7 @@ export function EffectsPane({
                         aria-label="Reset effect parameters"
                         onPress={() => resetEffectParams(fx.id, desc)}
                       >
-                        <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                        <UndoIcon size={12} strokeWidth={1.8} />
                       </IconButton>
                     </Tooltip>
                   ) : undefined
@@ -233,8 +233,8 @@ export function EffectsPane({
                     className="flex items-center justify-between gap-1.5 rounded-[7px] border border-[#23232a] bg-[#141418] px-2.5 py-2"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <HugeiconsIcon
-                        icon={SparklesIcon}
+                      <AiSparkIcon
+                        
                         size={12}
                         strokeWidth={1.8}
                         className={fx.visible ? "shrink-0 text-[#fafafa]" : "shrink-0 text-[#52525b]"}
@@ -256,7 +256,7 @@ export function EffectsPane({
                             aria-label="Reset effect parameters"
                             onPress={() => resetEffectParams(fx.id, fxDesc)}
                           >
-                            <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                            <UndoIcon size={12} strokeWidth={1.8} />
                           </IconButton>
                         </Tooltip>
                       )}
@@ -267,8 +267,8 @@ export function EffectsPane({
                           aria-label={fx.visible ? "Disable effect" : "Enable effect"}
                           onPress={() => onPatchNode(fx.id, { visible: !fx.visible })}
                         >
-                          <HugeiconsIcon
-                            icon={fx.visible ? ViewIcon : ViewOffIcon}
+                          <Icon
+                            icon={fx.visible ? VisibleIcon : HiddenIcon}
                             size={12}
                             strokeWidth={1.8}
                           />
@@ -282,8 +282,8 @@ export function EffectsPane({
                             className="h-5 w-5 hover:bg-rose-500/15 hover:text-rose-400"
                             onPress={() => onRemoveNodeById(fx.id)}
                           >
-                            <HugeiconsIcon
-                              icon={Delete02Icon}
+                            <TrashIcon
+                              
                               size={12}
                               strokeWidth={1.8}
                             />

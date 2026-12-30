@@ -1,6 +1,5 @@
+import { ChevronDownIcon, FolderOpenIcon } from "@/components/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon, FolderOpenIcon } from "@hugeicons/core-free-icons";
 import { Button, IconButton } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
@@ -167,8 +166,8 @@ export function FontPicker({
         <span className="truncate" style={{ fontFamily: value || "sans-serif" }}>
           {value || placeholder}
         </span>
-        <HugeiconsIcon
-          icon={ArrowDown01Icon}
+        <ChevronDownIcon
+          
           size={12}
           strokeWidth={1.8}
           className={`shrink-0 text-[#8a8a93] transition-transform ${open ? "rotate-180" : ""}`}
@@ -221,7 +220,7 @@ export function FontPicker({
                 aria-label="Import .ttf / .otf font"
                 className="h-7 w-7 shrink-0 border border-[#23232a] bg-[#16161c]"
               >
-                <HugeiconsIcon icon={FolderOpenIcon} size={13} strokeWidth={1.8} />
+                <FolderOpenIcon size={13} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           </div>

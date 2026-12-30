@@ -1,3 +1,4 @@
+import { ChevronDownIcon } from "@/components/icons";
 import {
   Button as AriaButton,
   ListBox,
@@ -6,8 +7,6 @@ import {
   Select as AriaSelect,
   SelectValue,
 } from "react-aria-components";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { LabeledRow } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
@@ -58,7 +57,7 @@ export function RonaSelect<T extends string = string>({
           {({ defaultChildren }) => defaultChildren || placeholder}
         </SelectValue>
         <span aria-hidden="true" className="shrink-0 text-[#7e7e88]">
-          <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.8} />
+          <ChevronDownIcon size={11} strokeWidth={1.8} />
         </span>
       </AriaButton>
 

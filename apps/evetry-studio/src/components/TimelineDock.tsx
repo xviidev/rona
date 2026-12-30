@@ -1,29 +1,29 @@
+import {
+  Icon,
+  AiSparkIcon,
+  AudioIcon,
+  CloseIcon,
+  DuplicateIcon,
+  EasingIcon,
+  FolderIcon,
+  HiddenIcon,
+  KeyframeAddIcon,
+  KeyframeRemoveIcon,
+  LockIcon,
+  MuteIcon,
+  SplitIcon,
+  TextIcon,
+  TrashIcon,
+  UngroupIcon,
+  UnlockIcon,
+  VideoIcon,
+  VisibleIcon,
+  VolumeIcon,
+} from "@/components/icons";
 import { REEL_Z_OVERLAY_BASE, laneFromNodeZ, partitionReelLayers } from "../lib/reel-tracks";
 import { playbackClockStore } from "../lib/playback-clock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  Cancel01Icon,
-  Copy01Icon,
-  Delete02Icon,
-  EaseInOutIcon,
-  Folder01Icon,
-  KeyframeAddIcon,
-  KeyframeRemoveIcon,
-  LockIcon,
-  MusicNote01Icon,
-  Scissor01Icon,
-  SparklesIcon,
-  SquareUnlock01Icon,
-  TextIcon,
-  UngroupItemsIcon,
-  Video01Icon,
-  ViewIcon,
-  ViewOffIcon,
-  VolumeHighIcon,
-  VolumeMute02Icon,
-} from "@hugeicons/core-free-icons";
 import { VideoFilmstrip } from "@/features/timeline/VideoFilmstrip";
 import { WaveformCanvas } from "@/features/timeline/WaveformCanvas";
 import {
@@ -332,14 +332,14 @@ function trackMeta(key: TrackGroupKey) {
       return {
         label: "Video Utama",
         laneH: 48,
-        icon: Video01Icon,
+        icon: VideoIcon,
         iconClass: "text-zinc-400",
       };
     case "audio":
       return {
         label: "Audio",
         laneH: 28,
-        icon: MusicNote01Icon,
+        icon: AudioIcon,
         iconClass: "text-zinc-400",
       };
     default:
@@ -1615,8 +1615,8 @@ export function TimelineDock({
               </button>
               <span className="text-zinc-600">/</span>
               <span className="flex items-center gap-1 font-medium text-zinc-100">
-                <HugeiconsIcon
-                  icon={Folder01Icon}
+                <FolderIcon
+                  
                   size={12}
                   strokeWidth={1.8}
                   className="text-zinc-200"
@@ -1639,14 +1639,14 @@ export function TimelineDock({
                 disabled={selectedIds.length !== 1}
                 title="Split clip at playhead (Ctrl+B)"
               >
-                <HugeiconsIcon icon={Scissor01Icon} size={14} strokeWidth={1.75} />
+                <SplitIcon size={14} strokeWidth={1.75} />
               </ToolButton>
               <ToolButton
                 onClick={onDuplicateSelected}
                 disabled={selectedIds.length === 0}
                 title="Duplicate selected clip (Ctrl+D)"
               >
-                <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={1.75} />
+                <DuplicateIcon size={14} strokeWidth={1.75} />
               </ToolButton>
               <ToolButton
                 onClick={onDeleteSelected}
@@ -1654,7 +1654,7 @@ export function TimelineDock({
                 danger
                 title="Delete selected clip (Del)"
               >
-                <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.75} />
+                <TrashIcon size={14} strokeWidth={1.75} />
               </ToolButton>
 
               <div className="mx-1 h-4 w-px bg-zinc-800" />
@@ -1678,7 +1678,7 @@ export function TimelineDock({
                     : "cursor-pointer text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                 }`}
               >
-                <HugeiconsIcon
+                <Icon
                   icon={hasKeyframeAtPlayhead ? KeyframeRemoveIcon : KeyframeAddIcon}
                   size={14}
                   strokeWidth={1.8}
@@ -1698,10 +1698,10 @@ export function TimelineDock({
                       : "Move playhead to a keyframe, animation segment, or transition to adjust curve"
                 }
               >
-                <HugeiconsIcon icon={EaseInOutIcon} size={14} strokeWidth={1.8} />
+                <EasingIcon size={14} strokeWidth={1.8} />
               </ToolButton>
               <ToolButton onClick={onAddAdjustment} title="Add Adjustment / Effect Layer">
-                <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.75} />
+                <AiSparkIcon size={14} strokeWidth={1.75} />
               </ToolButton>
 
               <div className="mx-1 h-4 w-px bg-zinc-800" />
@@ -1711,14 +1711,14 @@ export function TimelineDock({
                 disabled={selectedIds.length < 2}
                 title="Create Compound Clip / Group (Ctrl+G)"
               >
-                <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.75} />
+                <FolderIcon size={14} strokeWidth={1.75} />
               </ToolButton>
               <ToolButton
                 onClick={onUngroupSelected}
                 disabled={selectedIds.length !== 1 || !isSelectedGroup}
                 title="Ungroup (Ctrl+Shift+G)"
               >
-                <HugeiconsIcon icon={UngroupItemsIcon} size={14} strokeWidth={1.75} />
+                <UngroupIcon size={14} strokeWidth={1.75} />
               </ToolButton>
               {isSelectedGroup && selectedLayer && (
                 <ToolButton
@@ -1782,7 +1782,7 @@ export function TimelineDock({
           >
             <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 py-1.5">
               <span className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-zinc-300">
-                <HugeiconsIcon icon={EaseInOutIcon} size={12} strokeWidth={1.8} className="text-zinc-400" />
+                <EasingIcon size={12} strokeWidth={1.8} className="text-zinc-400" />
                 Easing
                 {activeEasingTarget && (
                   <span className="mono rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
@@ -1830,7 +1830,7 @@ export function TimelineDock({
                 title="Close curve panel"
                 className="ml-auto shrink-0 cursor-pointer rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
               >
-                <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.8} />
+                <CloseIcon size={12} strokeWidth={1.8} />
               </button>
             </div>
           </motion.div>
@@ -1868,7 +1868,7 @@ export function TimelineDock({
                   className="box-border flex items-start justify-between border-b border-zinc-800/70 bg-zinc-950 px-2.5 pt-2"
                 >
                   <div className="flex min-w-0 items-center gap-2">
-                    <HugeiconsIcon
+                    <Icon
                       icon={meta.icon}
                       size={13}
                       strokeWidth={1.8}
@@ -1900,16 +1900,14 @@ export function TimelineDock({
                           : "text-zinc-300"
                       }`}
                     >
-                      <HugeiconsIcon
-                        icon={
-                          isAudio
+                      <Icon
+                        icon={isAudio
                             ? allVisible
-                              ? VolumeHighIcon
-                              : VolumeMute02Icon
+                              ? VolumeIcon
+                              : MuteIcon
                             : allVisible
-                              ? ViewIcon
-                              : ViewOffIcon
-                        }
+                              ? VisibleIcon
+                              : HiddenIcon}
                         size={12}
                         strokeWidth={1.75}
                       />
@@ -1927,8 +1925,8 @@ export function TimelineDock({
                           : "text-zinc-500 hover:text-zinc-200"
                       }`}
                     >
-                      <HugeiconsIcon
-                        icon={allLocked ? LockIcon : SquareUnlock01Icon}
+                      <Icon
+                        icon={allLocked ? LockIcon : UnlockIcon}
                         size={12}
                         strokeWidth={1.75}
                       />
@@ -2181,7 +2179,7 @@ export function TimelineDock({
                                       />
                                     ) : (
                                       <div className="flex h-full w-full items-center justify-center text-zinc-300">
-                                        <HugeiconsIcon icon={Video01Icon} size={14} strokeWidth={1.75} />
+                                        <VideoIcon size={14} strokeWidth={1.75} />
                                       </div>
                                     )}
                                     <span className="mono absolute inset-x-0 bottom-0 bg-zinc-950/80 py-[1px] text-center text-[8.5px] leading-tight text-zinc-200">
@@ -2207,7 +2205,7 @@ export function TimelineDock({
                                     />
                                   ) : (
                                     <div className="flex h-full w-full items-center justify-center text-zinc-100">
-                                      <HugeiconsIcon icon={Video01Icon} size={14} strokeWidth={1.8} />
+                                      <VideoIcon size={14} strokeWidth={1.8} />
                                     </div>
                                   )}
                                   <span className="mono absolute inset-x-0 bottom-0 bg-black/85 py-[1px] text-center text-[8.5px] font-medium leading-tight text-white">
@@ -2560,8 +2558,8 @@ export function TimelineDock({
                                 </span>
                               )}
                               {layer.locked && (
-                                <HugeiconsIcon
-                                  icon={LockIcon}
+                                <LockIcon
+                                  
                                   size={10}
                                   strokeWidth={1.8}
                                   className="shrink-0 text-amber-400"

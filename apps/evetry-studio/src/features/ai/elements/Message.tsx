@@ -1,6 +1,5 @@
+import { AiSparkIcon, DuplicateIcon, UndoIcon } from "@/components/icons";
 import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { Copy01Icon, SparklesIcon, UndoIcon } from "@hugeicons/core-free-icons";
 import { ToolCallCard } from "./ToolCallCard";
 import type { AiAgentToolStep } from "@/lib/rona-types";
 
@@ -54,7 +53,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
           }}
           className="flex items-center gap-1 text-[10px] text-[#a1a1aa] hover:text-[#fafafa]"
         >
-          <HugeiconsIcon icon={Copy01Icon} size={11} strokeWidth={1.8} />
+          <DuplicateIcon size={11} strokeWidth={1.8} />
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
@@ -138,7 +137,7 @@ export function Message({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div className="flex h-5 w-5 items-center justify-center rounded-md border border-[#27272f] bg-[#141419] text-[#fafafa]">
-            <HugeiconsIcon icon={SparklesIcon} size={11} strokeWidth={1.9} />
+            <AiSparkIcon size={11} strokeWidth={1.9} />
           </div>
           <span className="text-[11.5px] font-medium text-[#e4e4e7]">Copilot</span>
           {item.model && (
@@ -157,7 +156,7 @@ export function Message({
             }}
             className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[#71717a] hover:bg-[#191920] hover:text-[#e4e4e7]"
           >
-            <HugeiconsIcon icon={Copy01Icon} size={11} strokeWidth={1.8} />
+            <DuplicateIcon size={11} strokeWidth={1.8} />
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
@@ -193,7 +192,7 @@ export function Message({
               onClick={onUndo}
               className="inline-flex items-center gap-1 rounded-md border border-[#272730] bg-[#16161c] px-2 py-0.5 text-[10.5px] font-medium text-[#d4d4d8] transition-colors hover:border-[#3f3f4a] hover:bg-[#1f1f27] hover:text-[#fafafa]"
             >
-              <HugeiconsIcon icon={UndoIcon} size={11} strokeWidth={1.8} />
+              <UndoIcon size={11} strokeWidth={1.8} />
               Undo
             </button>
           </div>

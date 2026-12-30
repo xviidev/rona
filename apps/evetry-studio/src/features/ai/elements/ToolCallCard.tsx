@@ -1,6 +1,5 @@
+import { ChevronDownIcon, CodeIcon } from "@/components/icons";
 import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon, CodeIcon } from "@hugeicons/core-free-icons";
 import type { AiAgentToolStep } from "@/lib/rona-types";
 
 const TOOL_LABELS: Record<string, string> = {
@@ -47,8 +46,8 @@ export function ToolCallCard({ step }: { step: AiAgentToolStep }) {
                 : "h-1.5 w-1.5 shrink-0 rounded-full bg-[#ef4444]"
             }
           />
-          <HugeiconsIcon
-            icon={CodeIcon}
+          <CodeIcon
+            
             size={12}
             strokeWidth={1.8}
             className="shrink-0 text-[#71717a]"
@@ -69,8 +68,8 @@ export function ToolCallCard({ step }: { step: AiAgentToolStep }) {
           >
             {step.ok ? "Done" : "Error"}
           </span>
-          <HugeiconsIcon
-            icon={ArrowDown01Icon}
+          <ChevronDownIcon
+            
             size={12}
             strokeWidth={1.8}
             className={

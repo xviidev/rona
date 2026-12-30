@@ -1,6 +1,5 @@
+import { Icon, ChevronDownIcon, ChevronRightIcon } from "@/components/icons";
 import { useState, type ReactNode } from "react";
-import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 
 interface RonaConsoleNode {
   __rona_node: true;
@@ -375,8 +374,8 @@ function ConsoleTreeRow({
         className="flex min-w-0 cursor-pointer items-center whitespace-nowrap rounded-[3px] leading-[1.5] hover:bg-white/[0.04]"
       >
         <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#71717a]">
-          <HugeiconsIcon
-            icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+          <Icon
+            icon={expanded ? ChevronDownIcon : ChevronRightIcon}
             size={10}
             strokeWidth={2}
           />

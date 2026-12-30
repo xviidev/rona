@@ -252,10 +252,31 @@ export const ronaBridge = {
       : webStudioRuntime.setActiveEditor(mode),
   getState: () =>
     isDesktopTauri() ? invoke<StudioState>("get_state") : webStudioRuntime.getState(),
-  sendInput: (input: ViewportInput) =>
+  sendInput: (input: ViewportInput, includeLayers?: boolean) =>
     isDesktopTauri()
-      ? invoke<{ events: unknown[]; state: StudioState }>("send_input", { input })
+      ? invoke<{ events: unknown[]; state: StudioState }>("send_input", {
+          input,
+          ...(includeLayers !== undefined ? { includeLayers } : {}),
+        })
       : webStudioRuntime.sendInput(input),
+  sendInputAndPresent: (
+    input: ViewportInput,
+    opts?: {
+      includeLayers?: boolean;
+      scale?: number;
+      force?: boolean;
+      deferRerender?: boolean;
+    }
+  ): Promise<{ events: unknown[]; state: StudioState; presented: boolean }> =>
+    isDesktopTauri()
+      ? invoke<{ events: unknown[]; state: StudioState; presented: boolean }>("send_input_and_present", {
+          input,
+          ...(opts?.includeLayers !== undefined ? { includeLayers: opts.includeLayers } : {}),
+          scale: opts?.scale ?? 1,
+          force: opts?.force ?? false,
+          deferRerender: opts?.deferRerender ?? false,
+        })
+      : webStudioRuntime.sendInput(input).then((r) => ({ ...r, presented: false })),
   tickPlayback: (dtSecs: number): Promise<PlaybackTickResult> =>
     isDesktopTauri()
       ? invoke<PlaybackTickResult>("tick_playback", { dtSecs })

@@ -1,25 +1,26 @@
+import {
+  Icon,
+  AiSparkIcon,
+  AudioIcon,
+  ChevronRightIcon,
+  CircleIcon,
+  FolderIcon,
+  HiddenIcon,
+  ImageIcon,
+  LayersIcon,
+  LockIcon,
+  SnapIcon,
+  SquareIcon,
+  TextIcon,
+  TrashIcon,
+  UngroupIcon,
+  UnlockIcon,
+  VideoIcon,
+  VisibleIcon,
+  type IconComponent,
+} from "@/components/icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  ArrowRight01Icon,
-  CircleIcon,
-  Delete02Icon,
-  Folder01Icon,
-  Image01Icon,
-  Layers01Icon,
-  LockIcon,
-  MagnetIcon,
-  MusicNote01Icon,
-  SparklesIcon,
-  SquareIcon,
-  SquareUnlock01Icon,
-  TextIcon,
-  UngroupItemsIcon,
-  Video01Icon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
 import { PanelContent, PanelEmptyState, PanelSearchInput } from "@/components/ui/panel";
 import type { LayerSummary } from "@/lib/rona-types";
 import {
@@ -46,16 +47,16 @@ export {
 };
 
 function layerKindIcon(kind: string, role?: string | null) {
-  if (role === "page") return Layers01Icon;
+  if (role === "page") return LayersIcon;
   const k = kind.toLowerCase();
-  if (k === "group") return Folder01Icon;
+  if (k === "group") return FolderIcon;
   if (k === "text") return TextIcon;
-  if (k === "video") return Video01Icon;
-  if (k === "audio") return MusicNote01Icon;
-  if (k === "image") return Image01Icon;
+  if (k === "video") return VideoIcon;
+  if (k === "audio") return AudioIcon;
+  if (k === "image") return ImageIcon;
   if (k === "ellipse") return CircleIcon;
-  if (k === "effect") return SparklesIcon;
-  if (k === "track_point") return MagnetIcon;
+  if (k === "effect") return AiSparkIcon;
+  if (k === "track_point") return SnapIcon;
   return SquareIcon;
 }
 
@@ -124,25 +125,25 @@ export interface LayersPanelProps {
 
 const LANE_META: Record<
   ReelTrackRole,
-  { label: string; zBadge: string; hint: string; icon: typeof Layers01Icon }
+  { label: string; zBadge: string; hint: string; icon: IconComponent }
 > = {
   [REEL_TRACK_OVERLAY]: {
     label: "Overlay",
     zBadge: "Z2",
     hint: "Bebas (teks, shape, efek, media)",
-    icon: Layers01Icon,
+    icon: LayersIcon,
   },
   [REEL_TRACK_VIDEO]: {
     label: "Video Utama",
     zBadge: "Z1",
     hint: "Video & gambar (efek sebagai child)",
-    icon: Video01Icon,
+    icon: VideoIcon,
   },
   [REEL_TRACK_AUDIO]: {
     label: "Audio",
     zBadge: "Z0",
     hint: "Khusus audio",
-    icon: MusicNote01Icon,
+    icon: AudioIcon,
   },
 };
 
@@ -201,12 +202,12 @@ function DockedSlotCard({
         )}
         {hasKids ? (
           <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-zinc-500">
-            <HugeiconsIcon icon={ArrowRight01Icon} size={10} strokeWidth={2} />
+            <ChevronRightIcon size={10} strokeWidth={2} />
           </span>
         ) : (
           <span className="w-3 shrink-0" />
         )}
-        <HugeiconsIcon
+        <Icon
           icon={layerKindIcon(layer.kind, layer.role)}
           size={12}
           strokeWidth={1.65}
@@ -931,8 +932,8 @@ export function LayersPanel({
                   transition={{ duration: 0.14 }}
                   className="inline-flex"
                 >
-                  <HugeiconsIcon
-                    icon={ArrowRight01Icon}
+                  <ChevronRightIcon
+                    
                     size={10}
                     strokeWidth={2}
                   />
@@ -942,7 +943,7 @@ export function LayersPanel({
               <span className="w-3 shrink-0" />
             )}
 
-            <HugeiconsIcon
+            <Icon
               icon={kindIcon}
               size={12}
               strokeWidth={1.65}
@@ -1020,8 +1021,8 @@ export function LayersPanel({
                   }}
                   className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
                 >
-                  <HugeiconsIcon
-                    icon={UngroupItemsIcon}
+                  <UngroupIcon
+                    
                     size={11}
                     strokeWidth={1.7}
                   />
@@ -1033,8 +1034,8 @@ export function LayersPanel({
                 onClick={() => onToggleVisible(layer.id, !layer.visible)}
                 className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
-                <HugeiconsIcon
-                  icon={layer.visible ? ViewIcon : ViewOffIcon}
+                <Icon
+                  icon={layer.visible ? VisibleIcon : HiddenIcon}
                   size={11}
                   strokeWidth={1.7}
                   className={layer.visible ? "" : "text-zinc-600"}
@@ -1046,8 +1047,8 @@ export function LayersPanel({
                 onClick={() => onToggleLock(layer.id, !layer.locked)}
                 className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
-                <HugeiconsIcon
-                  icon={layer.locked ? LockIcon : SquareUnlock01Icon}
+                <Icon
+                  icon={layer.locked ? LockIcon : UnlockIcon}
                   size={11}
                   strokeWidth={1.7}
                   className={layer.locked ? "text-amber-400" : ""}
@@ -1060,8 +1061,8 @@ export function LayersPanel({
                   onClick={() => onDeleteNode(layer.id)}
                   className="cursor-pointer rounded p-0.5 text-zinc-500 hover:bg-red-500/15 hover:text-red-300"
                 >
-                  <HugeiconsIcon
-                    icon={Delete02Icon}
+                  <TrashIcon
+                    
                     size={11}
                     strokeWidth={1.7}
                   />
@@ -1166,8 +1167,8 @@ export function LayersPanel({
             >
               {hasKids ? (
                 <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-zinc-500">
-                  <HugeiconsIcon
-                    icon={ArrowRight01Icon}
+                  <ChevronRightIcon
+                    
                     size={10}
                     strokeWidth={2}
                   />
@@ -1175,7 +1176,7 @@ export function LayersPanel({
               ) : (
                 <span className="w-3 shrink-0" />
               )}
-              <HugeiconsIcon
+              <Icon
                 icon={layerKindIcon(dl.kind, dl.role)}
                 size={12}
                 strokeWidth={1.65}
@@ -1256,7 +1257,7 @@ export function LayersPanel({
               >
                 <div className="mb-1.5 flex items-center justify-between px-1">
                   <div className="flex items-center gap-1.5">
-                    <HugeiconsIcon
+                    <Icon
                       icon={meta.icon}
                       size={12}
                       strokeWidth={1.7}
@@ -1315,8 +1316,8 @@ export function LayersPanel({
           {filteredLayers.length === 0 ? (
             <PanelEmptyState>
               <div className="flex flex-col items-center gap-1.5 py-2">
-                <HugeiconsIcon
-                  icon={Layers01Icon}
+                <LayersIcon
+                  
                   size={16}
                   strokeWidth={1.5}
                   className="text-[#52525b]"

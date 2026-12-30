@@ -1,6 +1,5 @@
+import { CodeIcon, TrashIcon } from "@/components/icons";
 import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { CodeIcon, Delete02Icon } from "@hugeicons/core-free-icons";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
 import { Button, IconButton, SubtleButton } from "@/components/ui/button";
 import { ColorPickerRow } from "@/components/ui/color-picker";
@@ -84,7 +83,7 @@ export function PropertiesPane({
                         className="h-5 w-5 hover:bg-rose-500/15 hover:text-rose-400"
                         onPress={() => onUpdateScene({ remove_input_key: inp.key })}
                       >
-                        <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.8} />
+                        <TrashIcon size={12} strokeWidth={1.8} />
                       </IconButton>
                     </Tooltip>
                   </div>
@@ -255,7 +254,7 @@ export function PropertiesPane({
         title="Scene Script (DOM Tree)"
         defaultOpen={Boolean(layer.script?.trim())}
         headerRight={
-          <HugeiconsIcon icon={CodeIcon} size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
+          <CodeIcon size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
         }
       >
         <div className="flex flex-wrap gap-1">

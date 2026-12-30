@@ -1,0 +1,75 @@
+diff a/apps/evetry-studio/src/App.tsx b/apps/evetry-studio/src/App.tsx	(rejected hunks)
+@@ -1,29 +1,29 @@
+-import { collectOfflineBuiltinPackages } from "./packages/loader";
+-import { hydrateInstalledPackages } from "./lib/package-registry";
+-import { useCallback, useEffect, useRef, useState } from "react";
+-import { AnimatePresence, motion } from "motion/react";
+-import { HugeiconsIcon } from "@hugeicons/react";
+ import {
+-  Add01Icon,
+-  ArrowLeft01Icon,
+-  ArrowRight01Icon,
+-  Cancel01Icon,
++  Icon,
++  AdjustIcon,
++  ChevronLeftIcon,
++  ChevronRightIcon,
+   CircleIcon,
+-  Copy01Icon,
+-  Download01Icon,
+-  FloppyDiskIcon,
++  CloseIcon,
++  DuplicateIcon,
++  ExportIcon,
+   FolderOpenIcon,
+-  Home01Icon,
+-  Image01Icon,
+-  MagnetIcon,
++  HomeIcon,
++  ImageIcon,
+   PauseIcon,
+   PlayIcon,
++  PlusIcon,
+   RedoIcon,
+-  SlidersHorizontalIcon,
++  SaveIcon,
++  SnapIcon,
+   SquareIcon,
+   TextIcon,
+   UndoIcon,
+-} from "@hugeicons/core-free-icons";
++} from "@/components/icons";
++import { collectOfflineBuiltinPackages } from "./packages/loader";
++import { hydrateInstalledPackages } from "./lib/package-registry";
++import { useCallback, useEffect, useRef, useState } from "react";
++import { AnimatePresence, motion } from "motion/react";
+ import { ContextualToolsPopup, EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
+ import { ExportPanel } from "@/components/ExportPanel";
+ import { InspectorPanel } from "@/components/InspectorPanel";
+@@ -2017,7 +2017,7 @@ export default function App() {
+                                   }
+                                   className="h-5 w-5 opacity-0 transition-opacity group-hover:opacity-100"
+                                 >
+-                                  <HugeiconsIcon icon={Copy01Icon} size={11} strokeWidth={1.8} />
++                                  <DuplicateIcon size={11} strokeWidth={1.8} />
+                                 </IconButton>
+                               </Tooltip>
+                               {pages.length > 1 && (
+@@ -2031,7 +2031,7 @@ export default function App() {
+                                     }
+                                     className="h-5 w-5 opacity-0 transition-opacity hover:text-red-300 group-hover:opacity-100"
+                                   >
+-                                    <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
++                                    <CloseIcon size={11} strokeWidth={1.8} />
+                                   </IconButton>
+                                 </Tooltip>
+                               )}
+@@ -2047,7 +2047,7 @@ export default function App() {
+                           }
+                           className="h-6 px-2 text-[11px]"
+                         >
+-                          <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={1.9} />
++                          <PlusIcon size={12} strokeWidth={1.9} />
+                           <span>Add Page</span>
+                         </Button>
+                         <span className="ml-auto shrink-0 pl-2 text-[10px] text-[#71717a]">

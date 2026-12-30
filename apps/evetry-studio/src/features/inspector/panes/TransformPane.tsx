@@ -1,21 +1,21 @@
-import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  AlignEndHorizontalIcon,
-  AlignHorizontalCenterIcon,
-  AlignLeftIcon,
-  AlignRightIcon,
-  AlignStartHorizontalIcon,
-  AlignVerticalCenterIcon,
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
-  DiamondIcon,
-  FlipHorizontal01Icon,
-  FlipVertical01Icon,
+  Icon,
+  AlignBottomEdgeIcon,
+  AlignCenterHIcon,
+  AlignCenterVIcon,
+  AlignLeftEdgeIcon,
+  AlignRightEdgeIcon,
+  AlignTopEdgeIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FlipHIcon,
+  FlipVIcon,
+  KeyframeIcon,
   LinkIcon,
-  LinkOffIcon,
   UndoIcon,
-} from "@hugeicons/core-free-icons";
+  UnlinkIcon,
+} from "@/components/icons";
+import { useState } from "react";
 import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { DragNumberInput } from "@/components/ui/input";
 import {
@@ -289,7 +289,7 @@ function TransformNumberRow({
               title="Previous keyframe"
               className="h-5 w-4 rounded-[4px]"
             >
-              <HugeiconsIcon icon={ArrowLeft01Icon} size={11} strokeWidth={1.8} />
+              <ChevronLeftIcon size={11} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -297,8 +297,8 @@ function TransformNumberRow({
               title={hasKfAtPlayhead ? "Remove keyframe" : "Add keyframe"}
               className="h-5 w-5 rounded-[4px]"
             >
-              <HugeiconsIcon
-                icon={DiamondIcon}
+              <KeyframeIcon
+                
                 size={11}
                 strokeWidth={1.8}
                 className={
@@ -315,7 +315,7 @@ function TransformNumberRow({
               title="Next keyframe"
               className="h-5 w-4 rounded-[4px]"
             >
-              <HugeiconsIcon icon={ArrowRight01Icon} size={11} strokeWidth={1.8} />
+              <ChevronRightIcon size={11} strokeWidth={1.8} />
             </IconButton>
           </div>
         )}
@@ -560,7 +560,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { x: 0 })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignLeftIcon} size={13} strokeWidth={1.8} />
+              <AlignLeftEdgeIcon size={13} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -568,7 +568,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { x: Math.round((sceneW - layer.w) * 0.5) })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignHorizontalCenterIcon} size={13} strokeWidth={1.8} />
+              <AlignCenterHIcon size={13} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -576,7 +576,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { x: Math.round(sceneW - layer.w) })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignRightIcon} size={13} strokeWidth={1.8} />
+              <AlignRightEdgeIcon size={13} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -584,7 +584,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { y: 0 })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignStartHorizontalIcon} size={13} strokeWidth={1.8} />
+              <AlignTopEdgeIcon size={13} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -592,7 +592,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { y: Math.round((sceneH - layer.h) * 0.5) })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignVerticalCenterIcon} size={13} strokeWidth={1.8} />
+              <AlignCenterVIcon size={13} strokeWidth={1.8} />
             </IconButton>
             <IconButton
               size="sm"
@@ -600,7 +600,7 @@ export function TransformPane({
               onClick={() => onPatchNode(layer.id, { y: Math.round(sceneH - layer.h) })}
               className="h-6 w-full rounded-[4px]"
             >
-              <HugeiconsIcon icon={AlignEndHorizontalIcon} size={13} strokeWidth={1.8} />
+              <AlignBottomEdgeIcon size={13} strokeWidth={1.8} />
             </IconButton>
           </div>
         </PanelGroup>
@@ -661,8 +661,8 @@ export function TransformPane({
                   onClick={() => setLockAspect((v) => !v)}
                   className="h-5 w-5 rounded-[4px]"
                 >
-                  <HugeiconsIcon
-                    icon={lockAspect ? LinkIcon : LinkOffIcon}
+                  <Icon
+                    icon={lockAspect ? LinkIcon : UnlinkIcon}
                     size={11}
                     strokeWidth={1.8}
                   />
@@ -741,7 +741,7 @@ export function TransformPane({
                   })
                 }
               >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                <UndoIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           }
@@ -771,8 +771,8 @@ export function TransformPane({
                   onClick={() => setLockScale((v) => !v)}
                   className="h-5 w-5 rounded-[4px]"
                 >
-                  <HugeiconsIcon
-                    icon={lockScale ? LinkIcon : LinkOffIcon}
+                  <Icon
+                    icon={lockScale ? LinkIcon : UnlinkIcon}
                     size={11}
                     strokeWidth={1.8}
                   />
@@ -860,7 +860,7 @@ export function TransformPane({
                     : "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-transparent bg-transparent px-2 text-[11px] font-medium text-[#8a8a93] data-[hovered]:bg-transparent data-[hovered]:text-[#e4e4e7]"
                 }
               >
-                <HugeiconsIcon icon={FlipHorizontal01Icon} size={13} strokeWidth={1.8} />
+                <FlipHIcon size={13} strokeWidth={1.8} />
                 <span>Horizontal</span>
               </Button>
               <Button
@@ -873,7 +873,7 @@ export function TransformPane({
                     : "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-transparent bg-transparent px-2 text-[11px] font-medium text-[#8a8a93] data-[hovered]:bg-transparent data-[hovered]:text-[#e4e4e7]"
                 }
               >
-                <HugeiconsIcon icon={FlipVertical01Icon} size={13} strokeWidth={1.8} />
+                <FlipVIcon size={13} strokeWidth={1.8} />
                 <span>Vertical</span>
               </Button>
             </div>
@@ -895,7 +895,7 @@ export function TransformPane({
                 isDisabled={isAnchorDefault}
                 onPress={() => onPatchNode(layer.id, { anchor_x: 0.5, anchor_y: 0.5 })}
               >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                <UndoIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           }
@@ -962,7 +962,7 @@ export function TransformPane({
                         onPatchNode(layer.id, { media_fit: "cover", focal_x: 0.5, focal_y: 0.5 })
                       }
                     >
-                      <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                      <UndoIcon size={12} strokeWidth={1.8} />
                     </IconButton>
                   </Tooltip>
                 ) : undefined
@@ -1279,7 +1279,7 @@ export function TransformPane({
                 isDisabled={!hasWarp}
                 onPress={() => onPatchNode(layer.id, { warp_preset: "none" })}
               >
-                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                <UndoIcon size={12} strokeWidth={1.8} />
               </IconButton>
             </Tooltip>
           }

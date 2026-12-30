@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
-  Cancel01Icon,
-  Download01Icon,
-  SparklesIcon,
-  TextIcon,
+  AiSparkIcon,
+  CloseIcon,
+  ExportIcon,
   FolderOpenIcon,
-} from "@hugeicons/core-free-icons";
+  PlusIcon,
+  TextIcon,
+} from "@/components/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { LabeledRow } from "@/components/ui/input";
 import {
@@ -533,7 +532,7 @@ export function TextPanel({
         <PanelTab
           active={mode === "forma" || activeTab === "text"}
           onClick={() => setActiveTab("text")}
-          icon={<HugeiconsIcon icon={TextIcon} size={13} strokeWidth={1.7} />}
+          icon={<TextIcon size={13} strokeWidth={1.7} />}
         >
           Text
         </PanelTab>
@@ -598,7 +597,7 @@ export function TextPanel({
               className="w-full justify-center gap-1.5"
               onClick={() => onAddNode("text", "New Text")}
             >
-              <HugeiconsIcon icon={Add01Icon} size={13} strokeWidth={1.8} />
+              <PlusIcon size={13} strokeWidth={1.8} />
               <span>Add Plain Text</span>
             </Button>
           </PanelFooter>
@@ -626,7 +625,7 @@ export function TextPanel({
                 className="justify-center gap-1.5"
                 onClick={() => fileInputRef.current?.click()}
               >
-                <HugeiconsIcon icon={FolderOpenIcon} size={12} strokeWidth={1.8} />
+                <FolderOpenIcon size={12} strokeWidth={1.8} />
                 <span>Import Subtitle</span>
               </Button>
               <Button
@@ -636,7 +635,7 @@ export function TextPanel({
                 disabled={subtitleClips.length === 0}
                 onClick={handleExportSrt}
               >
-                <HugeiconsIcon icon={Download01Icon} size={12} strokeWidth={1.8} />
+                <ExportIcon size={12} strokeWidth={1.8} />
                 <span>Export .SRT</span>
               </Button>
             </div>
@@ -703,7 +702,7 @@ export function TextPanel({
                 }
                 className="w-full justify-center gap-1.5"
               >
-                <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.7} />
+                <AiSparkIcon size={13} strokeWidth={1.7} />
                 <span>{aiBusy ? "Generating AI Subtitles..." : "Generate AI Subtitles"}</span>
               </Button>
               {!aiSubReady && onOpenAiSettings && (
@@ -828,7 +827,7 @@ export function TextPanel({
                             onClick={() => onDeleteNode(clip.id)}
                             className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-[#71717a] opacity-0 transition-opacity hover:bg-[#27272f] hover:text-red-400 group-hover:opacity-100"
                           >
-                            <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
+                            <CloseIcon size={11} strokeWidth={1.8} />
                           </button>
                         )}
                       </div>

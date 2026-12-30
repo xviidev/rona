@@ -1,17 +1,18 @@
-import { useEffect, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
-  ArrowDown01Icon,
-  Cancel01Icon,
-  Cursor02Icon,
-  Delete02Icon,
-  SlidersHorizontalIcon,
-  SparklesIcon,
+  Icon,
+  AdjustIcon,
+  AiSparkIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  DirectSelectIcon,
+  HiddenIcon,
+  PlusIcon,
+  TrashIcon,
   UndoIcon,
-  ViewIcon,
-  ViewOffIcon,
-} from "@hugeicons/core-free-icons";
+  VisibleIcon,
+  type IconComponent,
+} from "@/components/icons";
+import { useEffect, useState } from "react";
 import { HttpEndpointEditor } from "@/components/HttpEndpointEditor";
 import { Button, IconButton } from "@/components/ui/button";
 import {
@@ -203,11 +204,11 @@ function normalizeAiConfig(src?: AiSettingsConfig): AiSettingsConfig {
 const NAV_ITEMS: Array<{
   id: SettingsPanelTab;
   label: string;
-  icon: typeof SparklesIcon;
+  icon: IconComponent;
 }> = [
-  { id: "ai", label: "AI & Models", icon: SparklesIcon },
-  { id: "viewport", label: "Viewport", icon: SlidersHorizontalIcon },
-  { id: "keymap", label: "Keymap", icon: Cursor02Icon },
+  { id: "ai", label: "AI & Models", icon: AiSparkIcon },
+  { id: "viewport", label: "Viewport", icon: AdjustIcon },
+  { id: "keymap", label: "Keymap", icon: DirectSelectIcon },
 ];
 
 export function SettingsModal({
@@ -495,8 +496,8 @@ export function SettingsModal({
             ) : (
               <span className="text-[10.5px] text-[#52525b]">Unassigned</span>
             )}
-            <HugeiconsIcon
-              icon={ArrowDown01Icon}
+            <ChevronDownIcon
+              
               size={12}
               strokeWidth={1.8}
               className={cn(
@@ -570,7 +571,7 @@ export function SettingsModal({
             title="Close"
             className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#7e7e88] transition-colors hover:bg-[#1e1e24] hover:text-[#f4f4f5]"
           >
-            <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.8} />
+            <CloseIcon size={13} strokeWidth={1.8} />
           </DialogClose>
         </DialogHeader>
 
@@ -596,7 +597,7 @@ export function SettingsModal({
                         : "text-[#8a8a93] hover:bg-[#17171d] hover:text-[#d4d4d8]"
                     )}
                   >
-                    <HugeiconsIcon
+                    <Icon
                       icon={item.icon}
                       size={13}
                       strokeWidth={1.8}
@@ -627,7 +628,7 @@ export function SettingsModal({
                   className="shrink-0 cursor-pointer text-[#71717a] hover:text-[#f4f4f5]"
                   aria-label="Dismiss"
                 >
-                  <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
+                  <CloseIcon size={11} strokeWidth={1.8} />
                 </button>
               </div>
             )}
@@ -648,7 +649,7 @@ export function SettingsModal({
                         onClick={() => openNewProvider()}
                         className="h-[22px] gap-1 px-2 text-[10.5px]"
                       >
-                        <HugeiconsIcon icon={Add01Icon} size={11} strokeWidth={2} />
+                        <PlusIcon size={11} strokeWidth={2} />
                         Add
                       </Button>
                     )}
@@ -733,8 +734,8 @@ export function SettingsModal({
                             onClick={() => setShowApiKey((v) => !v)}
                             className="h-6 w-6 shrink-0 rounded-[4px] border border-[#23232a] bg-[#141418]"
                           >
-                            <HugeiconsIcon
-                              icon={showApiKey ? ViewOffIcon : ViewIcon}
+                            <Icon
+                              icon={showApiKey ? HiddenIcon : VisibleIcon}
                               size={12}
                               strokeWidth={1.8}
                             />
@@ -859,7 +860,7 @@ export function SettingsModal({
                               onClick={() => removeProvider(idx)}
                               className="h-6 w-6 text-[#71717a] hover:text-[#ef4444]"
                             >
-                              <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.8} />
+                              <TrashIcon size={12} strokeWidth={1.8} />
                             </IconButton>
                           </div>
                         </div>
@@ -1138,7 +1139,7 @@ export function SettingsModal({
               }}
               className="gap-1 text-[#7e7e88] hover:text-[#f4f4f5]"
             >
-              <HugeiconsIcon icon={UndoIcon} size={11} strokeWidth={1.8} />
+              <UndoIcon size={11} strokeWidth={1.8} />
               Reset Defaults
             </Button>
           ) : (

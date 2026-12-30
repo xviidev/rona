@@ -1,12 +1,11 @@
-import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  Add01Icon,
-  BendToolIcon,
-  Delete02Icon,
+  CornerRadiusIcon,
   LinkIcon,
-  RadiusIcon,
-} from "@hugeicons/core-free-icons";
+  MorphIcon,
+  PlusIcon,
+  TrashIcon,
+} from "@/components/icons";
+import { useState } from "react";
 import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { Input, SegmentedGroup } from "@/components/ui/input";
 import {
@@ -304,7 +303,7 @@ export function ShapePane({
                 onClick={() => setPerCorner((v) => !v)}
                 className="h-[22px] w-[22px] rounded-[4px]"
               >
-                <HugeiconsIcon icon={RadiusIcon} size={12} strokeWidth={1.8} />
+                <CornerRadiusIcon size={12} strokeWidth={1.8} />
               </IconButton>
             )}
             <SectionResetButton
@@ -595,7 +594,7 @@ export function ShapePane({
                 onClick={() => onEnterVectorEdit(layer.id)}
                 className="h-[30px] w-full justify-center gap-1.5"
               >
-                <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+                <MorphIcon size={13} strokeWidth={1.8} />
                 <span>Edit Path</span>
               </Button>
             )}
@@ -605,7 +604,7 @@ export function ShapePane({
               onClick={() => onPatchNode(layer.id, { shape_kind: "path" })}
               className="h-[30px] w-full justify-center gap-1.5"
             >
-              <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+              <MorphIcon size={13} strokeWidth={1.8} />
               <span>Convert to Path</span>
             </Button>
           </div>
@@ -629,7 +628,7 @@ export function ShapePane({
               onClick={() => onEnterVectorEdit(layer.id)}
               className="h-[30px] w-full justify-center gap-1.5"
             >
-              <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+              <MorphIcon size={13} strokeWidth={1.8} />
               <span>
                 {state?.overlay?.vector_edit?.node_id === layer.id ? "Editing Path" : "Edit Path"}
               </span>
@@ -824,27 +823,6 @@ export function ShapePane({
 
     const clipDur = Math.max(0.1, layer.duration ?? state?.scene.duration ?? 5);
     const playheadPct = Math.min(100, Math.max(0, (localT / clipDur) * 100));
-    const comboProps: Array<{ prop: string; label: string }> = [
-      { prop: "style.fill", label: "Fill" },
-      { prop: "style.stroke", label: "Stroke" },
-      { prop: "style.stroke_width", label: "Width" },
-      { prop: "style.stroke_dash_offset", label: "Dash" },
-      { prop: "style.shadow.blur", label: "Glow" },
-      { prop: "style.shadow.color", label: "Shadow" },
-    ];
-    const keyframeMorphWithStyle = () => {
-      if (!onTogglePropKeyframe) return;
-      if (!hasKfAtPlayhead) {
-        onTogglePropKeyframe(layer.id, "content.morph_progress", morph.progress);
-      }
-      for (const cp of comboProps) {
-        const times = layer.prop_keyframes?.[cp.prop] ?? [];
-        const exists = times.some((t) => Math.abs(t - localT) <= 0.05);
-        if (!exists) {
-          onTogglePropKeyframe(layer.id, cp.prop);
-        }
-      }
-    };
 
     return (
       <div className="space-y-3">
@@ -954,44 +932,6 @@ export function ShapePane({
           )}
         </PanelGroup>
 
-        {showKf && (
-          <PanelSection title="Style Keyframe Combo" defaultOpen>
-            <div className="space-y-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                className="h-[26px] w-full justify-center text-[11px]"
-                onClick={keyframeMorphWithStyle}
-                title="Keyframe morph progress together with fill, stroke, width, dash offset, and shadow"
-              >
-                ◆ Keyframe Morph + Style
-              </Button>
-              <div className="grid grid-cols-3 gap-1">
-                {comboProps.map((cp) => {
-                  const times = layer.prop_keyframes?.[cp.prop] ?? [];
-                  const active = times.some((t) => Math.abs(t - localT) <= 0.05);
-                  return (
-                    <button
-                      key={cp.prop}
-                      type="button"
-                      onClick={() => onTogglePropKeyframe?.(layer.id, cp.prop)}
-                      className={`flex h-[22px] items-center justify-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] transition-colors ${
-                        active
-                          ? "border-[#3b82f6]/60 bg-[#3b82f6]/15 text-[#dbeafe]"
-                          : "border-[#23232a] bg-[#141418] text-[#a1a1aa] hover:border-[#32323b] hover:text-[#f4f4f5]"
-                      }`}
-                      title={`Toggle keyframe for ${cp.prop}`}
-                    >
-                      <span>{active ? "◆" : "◇"}</span>
-                      <span>{cp.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </PanelSection>
-        )}
-
         <PanelSection title={`Targets (${morph.targets.length})`} defaultOpen>
           <div className="space-y-2">
             <div className="grid grid-cols-2 gap-1.5">
@@ -1041,7 +981,7 @@ export function ShapePane({
                             className="inline-flex items-center gap-0.5 rounded-[4px] bg-[#23232a] px-1 py-0.5 text-[9.5px] text-[#9c9ca6]"
                             title="Live-linked to scene shape layer"
                           >
-                            <HugeiconsIcon icon={LinkIcon} size={10} strokeWidth={1.9} />
+                            <LinkIcon size={10} strokeWidth={1.9} />
                             Live
                           </span>
                         )}
@@ -1077,7 +1017,7 @@ export function ShapePane({
                           title="Remove Target"
                           onClick={() => removeTarget(tgt.id)}
                         >
-                          <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                          <TrashIcon size={11} strokeWidth={1.8} />
                         </IconButton>
                       </div>
                     </div>
@@ -1114,7 +1054,7 @@ export function ShapePane({
                 })
               }
             >
-              <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} />
+              <PlusIcon size={12} strokeWidth={2} />
               <span>Add Custom SVG Target</span>
             </Button>
           </div>

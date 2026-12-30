@@ -1,10 +1,5 @@
+import { Icon, EasingIcon, KeyframeAddIcon, KeyframeRemoveIcon } from "@/components/icons";
 import { useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  EaseInOutIcon,
-  KeyframeAddIcon,
-  KeyframeRemoveIcon,
-} from "@hugeicons/core-free-icons";
 import { CubicBezierEditor } from "@/components/CubicBezierEditor";
 import { EASING_PRESETS } from "@/features/inspector/CurvePanel";
 import {
@@ -195,7 +190,7 @@ export function AnimationPane({
                     : "h-6 gap-1 px-1.5 text-[10px]"
                 }
               >
-                <HugeiconsIcon
+                <Icon
                   icon={hasKfHere ? KeyframeRemoveIcon : KeyframeAddIcon}
                   size={11}
                   strokeWidth={1.8}
@@ -231,8 +226,8 @@ export function AnimationPane({
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[11px] text-[#8a8a93]">
                 <span className="flex items-center gap-1">
-                  <HugeiconsIcon
-                    icon={EaseInOutIcon}
+                  <EasingIcon
+                    
                     size={12}
                     strokeWidth={1.8}
                     className="text-[#d4d4d8]"

@@ -1,16 +1,17 @@
+import {
+  AdjustIcon,
+  CodeIcon,
+  ColorIcon,
+  FolderIcon,
+  ImageIcon,
+  LayersIcon,
+  SettingsIcon,
+  TemplateIcon,
+  TextIcon,
+  type IconComponent,
+} from "@/components/icons";
 import type { ReelTrackRole } from "@/lib/reel-tracks";
 import { useEffect, useState } from "react";
-import {
-  CodeIcon,
-  Folder01Icon,
-  Image01Icon,
-  Layers01Icon,
-  Settings01Icon,
-  SlidersHorizontalIcon,
-  AiCollageTemplateIcon,
-  SwatchBookIcon,
-  TextIcon,
-} from "@hugeicons/core-free-icons";
 import { Panel } from "@/components/ui/panel";
 import { RailButton, RailNav } from "@/components/ui/rail";
 import type { AppSettings, BrandKit, MediaImportProgress, StudioState } from "@/lib/rona-types";
@@ -79,7 +80,7 @@ export interface LeftSidebarProps {
 interface RailItem {
   id: LeftRailSection;
   label: string;
-  icon: typeof Layers01Icon;
+  icon: IconComponent;
 }
 
 /**
@@ -87,14 +88,14 @@ interface RailItem {
  * (consistent order, icons, and concise English labels).
  */
 const LEFT_RAIL: RailItem[] = [
-  { id: "templates", label: "Templates", icon: AiCollageTemplateIcon },
-  { id: "layers", label: "Layers", icon: Layers01Icon },
-  { id: "assets", label: "Assets", icon: Image01Icon },
+  { id: "templates", label: "Templates", icon: TemplateIcon },
+  { id: "layers", label: "Layers", icon: LayersIcon },
+  { id: "assets", label: "Assets", icon: ImageIcon },
   { id: "text", label: "Text", icon: TextIcon },
-  { id: "brand", label: "Brand", icon: SwatchBookIcon },
-  { id: "data", label: "Data", icon: SlidersHorizontalIcon },
+  { id: "brand", label: "Brand", icon: ColorIcon },
+  { id: "data", label: "Data", icon: AdjustIcon },
   { id: "script", label: "Script", icon: CodeIcon },
-  { id: "projects", label: "Project", icon: Folder01Icon },
+  { id: "projects", label: "Project", icon: FolderIcon },
 ];
 
 const SECTION_TITLE: Record<LeftRailSection, string> = {
@@ -208,7 +209,7 @@ export function LeftSidebar({
           <RailButton
             side="left"
             orientation={isMobile ? "horizontal" : "vertical"}
-            icon={Settings01Icon}
+            icon={SettingsIcon}
             label="Settings"
             title="Settings & Shortcuts"
             active={settingsOpen}

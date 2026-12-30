@@ -1,5 +1,4 @@
-import { HugeiconsIcon } from "@hugeicons/react";
-import { Delete02Icon, SwatchBookIcon } from "@hugeicons/core-free-icons";
+import { ColorIcon, KeyframeIcon, TrashIcon } from "@/components/icons";
 import { Button, IconButton } from "@/components/ui/button";
 import {
   ColorPill,
@@ -75,14 +74,54 @@ const ALL_ADJUST_KEYS = [
 const COLOR_ADJUST_EFFECT_ID = "base:color_adjust";
 
 export interface ColorStylePaneProps {
+  mode?: "forma" | "reel";
   activeTab: string;
   layer?: LayerSummary;
   state: StudioState | null;
+  absStart?: number;
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
   onUpdateNodeDirect: (nodeId: string, patch: Record<string, unknown>) => void | Promise<void>;
   onUpdateScene?: (patch: Record<string, unknown>) => void | Promise<void>;
   onAttachLayerEffect?: (parentId: string, effectId: string, name?: string | null) => void;
   onRemoveNodeById?: (nodeId: string) => void;
+  onTogglePropKeyframe?: (nodeId: string, prop: string, value?: number) => void;
+}
+
+function KfToggleButton({
+  active,
+  hasTrack,
+  title,
+  disabled,
+  onClick,
+}: {
+  active: boolean;
+  hasTrack: boolean;
+  title: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <IconButton
+      size="sm"
+      disabled={disabled}
+      onClick={onClick}
+      title={title}
+      className="h-5 w-5 shrink-0 rounded-[4px]"
+    >
+      <KeyframeIcon
+        size={11}
+        strokeWidth={1.8}
+        filled={active}
+        className={
+          active
+            ? "text-[#fafafa]"
+            : hasTrack
+              ? "text-[#a1a1aa]"
+              : "text-[#71717a]"
+        }
+      />
+    </IconButton>
+  );
 }
 
 function SwatchGrid({
@@ -118,15 +157,34 @@ function SwatchGrid({
 }
 
 export function ColorStylePane({
+  mode = "forma",
   activeTab,
   layer,
   state,
+  absStart = 0,
   onPatchNode,
   onUpdateNodeDirect,
   onUpdateScene,
   onAttachLayerEffect,
   onRemoveNodeById,
+  onTogglePropKeyframe,
 }: ColorStylePaneProps) {
+  const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
+  const showKf = mode === "reel" && Boolean(onTogglePropKeyframe);
+  const renderKf = (prop: string, label: string, disabled?: boolean, value?: number) => {
+    if (!showKf || !layer) return null;
+    const times = layer.prop_keyframes?.[prop] ?? [];
+    const active = times.some((t) => Math.abs(t - localT) <= 0.05);
+    return (
+      <KfToggleButton
+        active={active}
+        hasTrack={times.length > 0}
+        disabled={disabled}
+        title={active ? `Remove ${label} keyframe` : `Add ${label} keyframe`}
+        onClick={() => onTogglePropKeyframe?.(layer.id, prop, value)}
+      />
+    );
+  };
   // ==================== CANVAS MODE ====================
   if (!layer) {
     if (activeTab !== "fill" || !state || !onUpdateScene) {
@@ -193,10 +251,13 @@ export function ColorStylePane({
         />
 
         <InspectorRow label={isSolid ? "Color" : "Color 1"}>
-          <ColorPill
-            value={fillHex}
-            onChange={(hex) => onPatchNode(layer.id, { fill_hex: hex })}
-          />
+          <div className="flex items-center gap-1">
+            <ColorPill
+              value={fillHex}
+              onChange={(hex) => onPatchNode(layer.id, { fill_hex: hex })}
+            />
+            {renderKf("style.fill", "Fill Color")}
+          </div>
         </InspectorRow>
 
         {!isSolid && (
@@ -251,20 +312,26 @@ export function ColorStylePane({
           }
         >
           <InspectorRow label="Width">
-            <UnitNumberInput
-              value={strokeW}
-              unit="px"
-              min={0}
-              max={80}
-              onChange={(v) => onPatchNode(layer.id, { stroke_width: v })}
-            />
+            <div className="flex items-center gap-1">
+              <UnitNumberInput
+                value={strokeW}
+                unit="px"
+                min={0}
+                max={80}
+                onChange={(v) => onPatchNode(layer.id, { stroke_width: v })}
+              />
+              {renderKf("style.stroke_width", "Stroke Width", false, strokeW)}
+            </div>
           </InspectorRow>
           <InspectorRow label="Color">
-            <ColorPill
-              value={layer.stroke_hex ?? "#FFFFFF"}
-              disabled={strokeW <= 0}
-              onChange={(hex) => onPatchNode(layer.id, { stroke_hex: hex })}
-            />
+            <div className="flex items-center gap-1">
+              <ColorPill
+                value={layer.stroke_hex ?? "#FFFFFF"}
+                disabled={strokeW <= 0}
+                onChange={(hex) => onPatchNode(layer.id, { stroke_hex: hex })}
+              />
+              {renderKf("style.stroke", "Stroke Color", strokeW <= 0)}
+            </div>
           </InspectorRow>
           <SegmentedControl
             value={strokeAlign}
@@ -339,41 +406,65 @@ export function ColorStylePane({
             onCheckedChange={(v) => onPatchNode(layer.id, { shadow_enabled: v })}
           />
           <InspectorRow label="Color">
-            <ColorPill
-              value={layer.shadow_hex ?? "#00000080"}
-              disabled={!shadowOn}
-              onChange={(hex) => onPatchNode(layer.id, { shadow_hex: hex })}
-            />
+            <div className="flex items-center gap-1">
+              <ColorPill
+                value={layer.shadow_hex ?? "#00000080"}
+                disabled={!shadowOn}
+                onChange={(hex) => onPatchNode(layer.id, { shadow_hex: hex })}
+              />
+              {renderKf("style.shadow.color", "Shadow Color", !shadowOn)}
+            </div>
           </InspectorRow>
-          <SliderWithBadge
-            label="Blur"
-            value={Math.round(layer.shadow_blur ?? 16)}
-            min={0}
-            max={80}
-            step={1}
-            unit="px"
-            disabled={!shadowOn}
-            onChange={(v) => onPatchNode(layer.id, { shadow_blur: v })}
-          />
+          <div className="flex items-center gap-1">
+            <div className="min-w-0 flex-1">
+              <SliderWithBadge
+                label="Blur"
+                value={Math.round(layer.shadow_blur ?? 16)}
+                min={0}
+                max={80}
+                step={1}
+                unit="px"
+                disabled={!shadowOn}
+                onChange={(v) => onPatchNode(layer.id, { shadow_blur: v })}
+              />
+            </div>
+            {renderKf("style.shadow.blur", "Shadow Blur", !shadowOn, Math.round(layer.shadow_blur ?? 16))}
+          </div>
           <InspectorRow label="Offset X">
-            <UnitNumberInput
-              value={Math.round(layer.shadow_offset_x ?? 0)}
-              unit="px"
-              min={-200}
-              max={200}
-              disabled={!shadowOn}
-              onChange={(v) => onPatchNode(layer.id, { shadow_offset_x: v })}
-            />
+            <div className="flex items-center gap-1">
+              <UnitNumberInput
+                value={Math.round(layer.shadow_offset_x ?? 0)}
+                unit="px"
+                min={-200}
+                max={200}
+                disabled={!shadowOn}
+                onChange={(v) => onPatchNode(layer.id, { shadow_offset_x: v })}
+              />
+              {renderKf(
+                "style.shadow.offset_x",
+                "Shadow Offset X",
+                !shadowOn,
+                Math.round(layer.shadow_offset_x ?? 0)
+              )}
+            </div>
           </InspectorRow>
           <InspectorRow label="Offset Y">
-            <UnitNumberInput
-              value={Math.round(layer.shadow_offset_y ?? 4)}
-              unit="px"
-              min={-200}
-              max={200}
-              disabled={!shadowOn}
-              onChange={(v) => onPatchNode(layer.id, { shadow_offset_y: v })}
-            />
+            <div className="flex items-center gap-1">
+              <UnitNumberInput
+                value={Math.round(layer.shadow_offset_y ?? 4)}
+                unit="px"
+                min={-200}
+                max={200}
+                disabled={!shadowOn}
+                onChange={(v) => onPatchNode(layer.id, { shadow_offset_y: v })}
+              />
+              {renderKf(
+                "style.shadow.offset_y",
+                "Shadow Offset Y",
+                !shadowOn,
+                Math.round(layer.shadow_offset_y ?? 4)
+              )}
+            </div>
           </InspectorRow>
         </PanelSection>
 
@@ -473,15 +564,20 @@ export function ColorStylePane({
           />
         }
       >
-        <SliderWithBadge
-          label="Opacity"
-          value={Math.round(layer.opacity * 100)}
-          min={0}
-          max={100}
-          step={1}
-          unit="%"
-          onChange={(pct) => onPatchNode(layer.id, { opacity: pct / 100 })}
-        />
+        <div className="flex items-center gap-1">
+          <div className="min-w-0 flex-1">
+            <SliderWithBadge
+              label="Opacity"
+              value={Math.round(layer.opacity * 100)}
+              min={0}
+              max={100}
+              step={1}
+              unit="%"
+              onChange={(pct) => onPatchNode(layer.id, { opacity: pct / 100 })}
+            />
+          </div>
+          {renderKf("style.opacity", "Opacity", false, layer.opacity)}
+        </div>
         <SelectRow
           label="Blend Mode"
           value={layer.blend_mode ?? "normal"}
@@ -510,7 +606,7 @@ export function ColorStylePane({
             }
             className="h-[30px] w-full justify-center gap-1.5"
           >
-            <HugeiconsIcon icon={SwatchBookIcon} size={13} strokeWidth={1.8} />
+            <ColorIcon size={13} strokeWidth={1.8} />
             <span>Enable Color Adjust</span>
           </Button>
         </PanelGroup>
@@ -578,7 +674,7 @@ export function ColorStylePane({
                   onClick={() => onRemoveNodeById(adjustFx.id)}
                   className="h-[22px] w-[22px] rounded-[4px] hover:text-rose-400"
                 >
-                  <HugeiconsIcon icon={Delete02Icon} size={12} strokeWidth={1.8} />
+                  <TrashIcon size={12} strokeWidth={1.8} />
                 </IconButton>
               )}
             </div>

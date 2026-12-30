@@ -1,6 +1,5 @@
+import { SendIcon, SettingsIcon } from "@/components/icons";
 import { useRef, useEffect } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
-import { SentIcon, Settings01Icon } from "@hugeicons/core-free-icons";
 
 export interface PromptInputProps {
   value: string;
@@ -45,7 +44,7 @@ export function PromptInput({
           title="Configure AI Provider & Model"
           className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[4px] border border-[#23232a] bg-[#101014] px-1.5 py-[1px] font-mono text-[9.5px] text-[#a1a1aa] transition-colors hover:border-[#353540] hover:text-[#f4f4f5]"
         >
-          <HugeiconsIcon icon={Settings01Icon} size={9.5} strokeWidth={1.8} />
+          <SettingsIcon size={9.5} strokeWidth={1.8} />
           <span className="max-w-[128px] truncate">{modelLabel ?? "Configure AI"}</span>
         </button>
       </div>
@@ -93,7 +92,7 @@ export function PromptInput({
           ) : (
             <>
               <span>Send</span>
-              <HugeiconsIcon icon={SentIcon} size={11} strokeWidth={2} />
+              <SendIcon size={11} strokeWidth={2} />
             </>
           )}
         </button>

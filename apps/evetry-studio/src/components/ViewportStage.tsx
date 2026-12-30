@@ -38,7 +38,17 @@ interface ViewportStageProps {
   onState: (next: StudioState) => void;
   activeTrack?: MotionTrackSummary | null;
   onUpdateTrackQuad?: (trackId: string, quad: MotionTrackQuad) => void;
-  onInput: (input: ViewportInput, opts?: { skipReactState?: boolean }) => Promise<StudioState | null>;
+  onInput: (
+    input: ViewportInput,
+    opts?: {
+      skipReactState?: boolean;
+      includeLayers?: boolean;
+      presentScale?: number;
+      deferRerender?: boolean;
+      forceRerender?: boolean;
+      onPresented?: (presented: boolean) => void;
+    }
+  ) => Promise<StudioState | null>;
 }
 
 function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }, choice: string): boolean {
@@ -106,8 +116,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
   onInputRef.current = onInput;
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
-  const liveMoveHandlerRef = useRef<(nextState: StudioState, isZoomStep?: boolean) => Promise<void>>(async () => {});
+  const liveMoveHandlerRef = useRef<(nextState: StudioState, isZoomStep?: boolean, alreadyPresented?: boolean) => Promise<void>>(async () => {});
   const zoomSettleRenderRef = useRef<() => void>(() => {});
+  const computeTargetScaleRef = useRef<(s: StudioState | null) => number>(() => 1);
 
   const flushQueue = async () => {
     if (queueInFlightRef.current) return;
@@ -120,18 +131,42 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
         }
         const isHotPath =
           next.type === "pointer_move" || next.type === "zoom_at" || next.type === "pan";
-        const liveState = await onInputRef.current(
-          next,
-          isHotPath ? { skipReactState: true } : undefined
-        );
         // Auto-pan mengirim pasangan [pan, pointer_move] berurutan: tunda present pada `pan`
         // agar kamera & posisi objek yang di-drag dirender atomik dalam 1 frame (0 kedip/getar).
         const hasImmediateDragFollowup =
           next.type === "pan" &&
           queueRef.current.length > 0 &&
           queueRef.current[0].type === "pointer_move";
+        const nowTs = performance.now();
+        const wantLayers =
+          !isHotPath ||
+          (isDraggingRef.current && nowTs - lastDragStateSyncRef.current >= 120);
+        let alreadyPresented = false;
+        const canAtomicPresent =
+          isHotPath && nativeGpuRef.current && !hasImmediateDragFollowup;
+        const atomicScale = canAtomicPresent ? computeTargetScaleRef.current(stateRef.current) : undefined;
+        const liveState = await onInputRef.current(
+          next,
+          isHotPath
+            ? {
+                skipReactState: true,
+                includeLayers: wantLayers,
+                presentScale: atomicScale,
+                deferRerender: next.type === "zoom_at",
+                onPresented: (ok) => {
+                  alreadyPresented = ok;
+                  if (ok) {
+                    hasPresentedNativeRef.current = true;
+                    if (atomicScale !== undefined) {
+                      renderedScaleRef.current = atomicScale;
+                    }
+                  }
+                },
+              }
+            : undefined
+        );
         if (liveState && isHotPath && !hasImmediateDragFollowup) {
-          await liveMoveHandlerRef.current(liveState, next.type === "zoom_at");
+          await liveMoveHandlerRef.current(liveState, next.type === "zoom_at", alreadyPresented);
         }
       }
     } finally {
@@ -157,7 +192,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
     } else {
       q.push(input);
     }
-    if (input.type === "pan") {
+    if (input.type === "pan" || input.type === "pointer_move" || input.type === "zoom_at") {
       if (!queueInFlightRef.current && !wheelRafRef.current) {
         wheelRafRef.current = requestAnimationFrame(() => {
           wheelRafRef.current = 0;
@@ -172,7 +207,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
   enqueueRef.current = enqueueInput;
   const stateRef = useRef<StudioState | null>(state);
   stateRef.current = state;
-  const lastFrameRef = useRef<{ w: number; h: number; bitmap: ImageBitmap } | null>(null);
+  const lastFrameRef = useRef<{ w: number; h: number; canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; imageData?: ImageData } | null>(null);
   const renderedScaleRef = useRef(1);
   const queuedScaleRef = useRef<number | null>(null);
   const queuedForceRef = useRef(false);
@@ -263,7 +298,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
     if (lastFrameRef.current) {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(lastFrameRef.current.bitmap, sr.min_x, sr.min_y, sw, sh);
+      ctx.drawImage(lastFrameRef.current.canvas, sr.min_x, sr.min_y, sw, sh);
     }
   }, []);
 
@@ -338,10 +373,23 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
       const w = view.getUint32(payloadBytes, true);
       const h = view.getUint32(payloadBytes + 4, true);
       const rgba = new Uint8ClampedArray(buf, 0, payloadBytes);
-      const imgData = new ImageData(rgba, w, h);
-      const bmp = await createImageBitmap(imgData);
-      lastFrameRef.current?.bitmap.close();
-      lastFrameRef.current = { w, h, bitmap: bmp };
+      let stage = lastFrameRef.current;
+      if (!stage) {
+        const c = document.createElement("canvas");
+        const cctx = c.getContext("2d");
+        if (!cctx) return;
+        stage = { w: 0, h: 0, canvas: c, ctx: cctx };
+        lastFrameRef.current = stage;
+      }
+      if (stage.w !== w || stage.h !== h || !stage.imageData) {
+        stage.w = w;
+        stage.h = h;
+        stage.canvas.width = w;
+        stage.canvas.height = h;
+        stage.imageData = stage.ctx.createImageData(w, h);
+      }
+      stage.imageData.data.set(rgba);
+      stage.ctx.putImageData(stage.imageData, 0, 0);
       renderedScaleRef.current = targetScale;
       drawStage();
       pendingOverlayRef.current = null;
@@ -365,6 +413,8 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
     }
   }, [computeTargetScale, drawStage]);
 
+  computeTargetScaleRef.current = computeTargetScale;
+
   zoomSettleRenderRef.current = () => {
     const latest = stateRef.current;
     if (!latest || latest.clock.is_playing) return;
@@ -377,14 +427,18 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
     }
   };
 
-  liveMoveHandlerRef.current = async (liveState: StudioState, isZoomStep = false) => {
+  liveMoveHandlerRef.current = async (liveState: StudioState, isZoomStep = false, alreadyPresented = false) => {
     stateRef.current = liveState;
     // Perbarui kursor langsung di DOM tanpa menunggu siklus render React
     const el = containerRef.current;
     if (el && !spaceHeldRef.current && toolModeRef.current !== "hand") {
       el.style.cursor = CURSOR_MAP[liveState.overlay.cursor] ?? "default";
     }
-    if (liveState.needs_render) {
+    if (alreadyPresented) {
+      // Sudah di-present atomik oleh send_input_and_present (1× IPC): cukup gambar overlay.
+      pendingOverlayRef.current = null;
+      drawOverlay();
+    } else if (liveState.needs_render) {
       // Frame-locked sync: tunggu GPU selesai merender state terbaru dulu baru gambar overlay gizmo
       // di tick yang sama agar objek & bounding box 100% menempel (0 frame lag / desync saat drag cepat).
       pendingOverlayRef.current = liveState.overlay;
