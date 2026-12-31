@@ -9,7 +9,7 @@ export function CircleIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <circle cx="12" cy="12" r="8.5" />
+      <circle cx="12" cy="12" r="10" />
     </svg>
   );
 }

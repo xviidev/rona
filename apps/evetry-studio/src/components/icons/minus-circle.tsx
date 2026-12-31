@@ -9,7 +9,8 @@ export function MinusCircleIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <circle cx="12" cy="12" r="9" /><path d="M8 12h8" />
+      <path d="M16 12H8" />
+      <circle cx="12" cy="12" r="10" />
     </svg>
   );
 }

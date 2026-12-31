@@ -9,7 +9,12 @@ export function AdjustIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <path d="M4 6h4M12 6h8M4 12h10M18 12h2M4 18h6M14 18h6" /><circle cx="10" cy="6" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="12" cy="18" r="2" />
+      <path d="M2.99982 12.0002H10.9998" />
+      <path d="M13.9998 5.00015L20.9998 5.00015" />
+      <path d="M11.9998 19.0002L20.9998 19.0002" />
+      <path d="M2.99982 5.00015H9.99982M9.99982 5.00015V3.00015M9.99982 5.00015V7.00015" />
+      <path d="M2.99982 19.0002H7.99982M7.99982 19.0002V17.0002M7.99982 19.0002V21.0002" />
+      <path d="M14.9998 12.0002L20.9998 12.0002M14.9998 12.0002V10.0002M14.9998 12.0002V14.0002" />
     </svg>
   );
 }

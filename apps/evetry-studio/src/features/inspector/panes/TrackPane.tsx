@@ -136,8 +136,7 @@ export function TrackPane({
   const activeTrack = useMemo(
     () =>
       (layer.role === "track_point" ? tracks.find((t) => t.id === layer.id) : undefined) ??
-      tracks.find((t) => t.id === activeTrackId) ??
-      tracks[0] ??
+      (activeTrackId ? tracks.find((t) => t.id === activeTrackId) : undefined) ??
       null,
     [tracks, activeTrackId, layer.id, layer.role]
   );

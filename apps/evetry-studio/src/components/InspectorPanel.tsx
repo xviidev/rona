@@ -753,6 +753,7 @@ export function InspectorPanel({
                     layer={layer}
                     state={state}
                     absStart={absStart}
+                    onSeek={onSeek}
                     onPatchNode={patchNode}
                     onUpdateNodeDirect={onUpdateNode}
                     onUpdateScene={onUpdateScene}

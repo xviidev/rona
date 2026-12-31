@@ -9,7 +9,9 @@ export function ItalicIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <path d="M11 4h7M6 20h7M14.5 4l-5 16" />
+      <path d="M12 4H19" />
+      <path d="M8 20L16 4" />
+      <path d="M5 20H12" />
     </svg>
   );
 }

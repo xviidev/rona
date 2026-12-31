@@ -1,4 +1,5 @@
-import { UndoIcon } from "@/components/icons";
+import { ChevronLeftIcon, ChevronRightIcon, KeyframeIcon, UndoIcon } from "@/components/icons";
+import { IconButton } from "@/components/ui/button";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { RonaSlider } from "./slider";
 import { cn } from "@/lib/utils";
@@ -359,6 +360,68 @@ export function SliderWithBadge({
         disabled={disabled}
         onChange={onChange}
       />
+    </div>
+  );
+}
+
+export interface KeyframeStepperProps {
+  active: boolean;
+  hasTrack?: boolean;
+  hasPrev?: boolean;
+  hasNext?: boolean;
+  disabled?: boolean;
+  title?: string;
+  onPrev?: () => void;
+  onToggle: () => void;
+  onNext?: () => void;
+}
+
+/** Unified Prev / Diamond / Next keyframe stepper shared by Transform, Color, and Morph panes. */
+export function KeyframeStepper({
+  active,
+  hasTrack = false,
+  hasPrev = false,
+  hasNext = false,
+  disabled = false,
+  title,
+  onPrev,
+  onToggle,
+  onNext,
+}: KeyframeStepperProps) {
+  return (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <IconButton
+        size="sm"
+        disabled={disabled || !hasPrev || !onPrev}
+        onClick={onPrev}
+        title="Previous keyframe"
+        className="h-5 w-4 rounded-[4px]"
+      >
+        <ChevronLeftIcon size={11} strokeWidth={1.8} />
+      </IconButton>
+      <IconButton
+        size="sm"
+        disabled={disabled}
+        onClick={onToggle}
+        title={title ?? (active ? "Remove keyframe" : "Add keyframe")}
+        className="h-5 w-5 rounded-[4px]"
+      >
+        <KeyframeIcon
+          size={11}
+          strokeWidth={1.8}
+          filled={active}
+          className={active ? "text-[#fafafa]" : hasTrack ? "text-[#a1a1aa]" : "text-[#71717a]"}
+        />
+      </IconButton>
+      <IconButton
+        size="sm"
+        disabled={disabled || !hasNext || !onNext}
+        onClick={onNext}
+        title="Next keyframe"
+        className="h-5 w-4 rounded-[4px]"
+      >
+        <ChevronRightIcon size={11} strokeWidth={1.8} />
+      </IconButton>
     </div>
   );
 }

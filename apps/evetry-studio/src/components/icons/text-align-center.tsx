@@ -9,7 +9,10 @@ export function TextAlignCenterIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <path d="M4 6h16M7 10h10M4 14h16M8 18h8" />
+      <path d="M3 3H21" />
+      <path d="M8 9H16" />
+      <path d="M3 15H21" />
+      <path d="M8 21H16" />
     </svg>
   );
 }

@@ -353,6 +353,7 @@ export interface LayerSummary {
   path_fill_rule?: "non_zero" | "even_odd" | null;
   vector_network?: VectorNetwork | null;
   shape_morph?: ShapeMorph | null;
+  morph_progress_kfs?: Array<{ time: number; value: number }>;
   fill_kind?: "solid" | "linear" | "radial" | "conic";
   fill_hex?: string | null;
   fill_hex_2?: string | null;

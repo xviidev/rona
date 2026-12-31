@@ -1,7 +1,8 @@
-import { ColorIcon, KeyframeIcon, TrashIcon } from "@/components/icons";
+import { ColorIcon, TrashIcon } from "@/components/icons";
 import { Button, IconButton } from "@/components/ui/button";
 import {
   ColorPill,
+  KeyframeStepper,
   InspectorRow,
   SectionResetButton,
   SegmentedControl,
@@ -84,44 +85,8 @@ export interface ColorStylePaneProps {
   onUpdateScene?: (patch: Record<string, unknown>) => void | Promise<void>;
   onAttachLayerEffect?: (parentId: string, effectId: string, name?: string | null) => void;
   onRemoveNodeById?: (nodeId: string) => void;
+  onSeek?: (t: number) => void;
   onTogglePropKeyframe?: (nodeId: string, prop: string, value?: number) => void;
-}
-
-function KfToggleButton({
-  active,
-  hasTrack,
-  title,
-  disabled,
-  onClick,
-}: {
-  active: boolean;
-  hasTrack: boolean;
-  title: string;
-  disabled?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <IconButton
-      size="sm"
-      disabled={disabled}
-      onClick={onClick}
-      title={title}
-      className="h-5 w-5 shrink-0 rounded-[4px]"
-    >
-      <KeyframeIcon
-        size={11}
-        strokeWidth={1.8}
-        filled={active}
-        className={
-          active
-            ? "text-[#fafafa]"
-            : hasTrack
-              ? "text-[#a1a1aa]"
-              : "text-[#71717a]"
-        }
-      />
-    </IconButton>
-  );
 }
 
 function SwatchGrid({
@@ -167,6 +132,7 @@ export function ColorStylePane({
   onUpdateScene,
   onAttachLayerEffect,
   onRemoveNodeById,
+  onSeek,
   onTogglePropKeyframe,
 }: ColorStylePaneProps) {
   const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
@@ -175,13 +141,23 @@ export function ColorStylePane({
     if (!showKf || !layer) return null;
     const times = layer.prop_keyframes?.[prop] ?? [];
     const active = times.some((t) => Math.abs(t - localT) <= 0.05);
+    let prevT: number | undefined;
+    let nextT: number | undefined;
+    for (const t of times) {
+      if (t < localT - 0.05) prevT = t;
+      else if (t > localT + 0.05 && nextT === undefined) nextT = t;
+    }
     return (
-      <KfToggleButton
+      <KeyframeStepper
         active={active}
         hasTrack={times.length > 0}
+        hasPrev={prevT !== undefined && Boolean(onSeek)}
+        hasNext={nextT !== undefined && Boolean(onSeek)}
         disabled={disabled}
         title={active ? `Remove ${label} keyframe` : `Add ${label} keyframe`}
-        onClick={() => onTogglePropKeyframe?.(layer.id, prop, value)}
+        onPrev={() => prevT !== undefined && onSeek?.(Math.max(0, absStart + prevT))}
+        onToggle={() => onTogglePropKeyframe?.(layer.id, prop, value)}
+        onNext={() => nextT !== undefined && onSeek?.(Math.max(0, absStart + nextT))}
       />
     );
   };

@@ -9,7 +9,11 @@ export function HiddenIcon({
 }: IconProps) {
   return (
     <svg {...baseIconProps(size, strokeWidth, filled)} className={className} {...props}>
-      <path d="M3 3l18 18M10.6 10.6a2.8 2.8 0 0 0 3.9 3.9M9.9 5.3A9.7 9.7 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-3.1 4.2M6.2 6.8A16.5 16.5 0 0 0 2.5 12s3.5 7 9.5 7c1.4 0 2.7-.3 3.9-.8" />
+      <path d="M22 8C22 8 18 14 12 14C6 14 2 8 2 8" />
+      <path d="M15 13.5L16.5 16" />
+      <path d="M20 11L22 13" />
+      <path d="M2 13L4 11" />
+      <path d="M9 13.5L7.5 16" />
     </svg>
   );
 }

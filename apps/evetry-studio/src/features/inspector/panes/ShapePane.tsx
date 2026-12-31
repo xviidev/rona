@@ -14,6 +14,7 @@ import {
   SegmentedControl,
   SliderWithBadge,
   UnitNumberInput,
+  KeyframeStepper,
 } from "@/components/ui/inspector-controls";
 import { PanelGroup, PanelSection } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
@@ -821,8 +822,30 @@ export function ShapePane({
       updateMorph({ targets: next });
     };
 
-    const clipDur = Math.max(0.1, layer.duration ?? state?.scene.duration ?? 5);
-    const playheadPct = Math.min(100, Math.max(0, (localT / clipDur) * 100));
+    const morphKfPts = layer.morph_progress_kfs ?? [];
+    let displayProgress = morph.progress;
+    if (mode === "reel" && morphKfPts.length > 0) {
+      const exact = morphKfPts.find((k) => Math.abs(k.time - localT) <= 0.05);
+      if (exact) {
+        displayProgress = exact.value;
+      } else if (localT <= morphKfPts[0].time) {
+        displayProgress = morphKfPts[0].value;
+      } else if (localT >= morphKfPts[morphKfPts.length - 1].time) {
+        displayProgress = morphKfPts[morphKfPts.length - 1].value;
+      } else {
+        for (let i = 0; i < morphKfPts.length - 1; i++) {
+          const a = morphKfPts[i];
+          const b = morphKfPts[i + 1];
+          if (localT >= a.time && localT <= b.time) {
+            const span = Math.max(1e-4, b.time - a.time);
+            const u = (localT - a.time) / span;
+            displayProgress = a.value + (b.value - a.value) * u;
+            break;
+          }
+        }
+      }
+    }
+    displayProgress = Math.max(0, Math.min(1, displayProgress));
 
     return (
       <div className="space-y-3">
@@ -842,7 +865,7 @@ export function ShapePane({
           />
           <SliderWithBadge
             label="Progress"
-            value={Math.round(morph.progress * 100)}
+            value={Math.round(displayProgress * 100)}
             min={0}
             max={100}
             step={1}
@@ -850,84 +873,18 @@ export function ShapePane({
             onChange={(pct) => updateMorph({ progress: pct / 100 })}
           />
           {showKf && (
-            <div className="flex items-center justify-between gap-1.5 pt-0.5">
-              <span className="text-[11px] text-[#8a8a93]">Morph Keyframe</span>
-              <div className="flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={prevKfT === undefined || !onSeek}
-                  onClick={() => prevKfT !== undefined && onSeek?.(Math.max(0, absStart + prevKfT))}
-                  className="h-[22px] px-1.5 text-[10.5px]"
-                  title="Previous Keyframe"
-                >
-                  ‹
-                </Button>
-                <Button
-                  size="sm"
-                  variant={hasKfAtPlayhead ? "primary" : "secondary"}
-                  onClick={() => onTogglePropKeyframe?.(layer.id, "content.morph_progress", morph.progress)}
-                  className="h-[22px] px-2 text-[10.5px]"
-                  title={hasKfAtPlayhead ? "Remove Morph Keyframe" : "Add Morph Keyframe"}
-                >
-                  {hasKfAtPlayhead ? "◆ Keyed" : "◇ Keyframe"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={nextKfT === undefined || !onSeek}
-                  onClick={() => nextKfT !== undefined && onSeek?.(Math.max(0, absStart + nextKfT))}
-                  className="h-[22px] px-1.5 text-[10.5px]"
-                  title="Next Keyframe"
-                >
-                  ›
-                </Button>
-              </div>
-            </div>
-          )}
-          {showKf && (
-            <div className="space-y-1.5 pt-1">
-              <div
-                className="relative h-4 w-full cursor-pointer overflow-hidden rounded-[4px] border border-[#23232a] bg-[#141418]"
-                onClick={(e) => {
-                  if (!onSeek) return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                  onSeek(Math.max(0, absStart + ratio * clipDur));
-                }}
-                title="Click to scrub Morph clip timeline"
-              >
-                <div className="absolute inset-x-0 top-1/2 h-[1px] -translate-y-1/2 bg-[#2c2c34]" />
-                {morphKfTimes.map((t, i) => {
-                  const pct = Math.min(100, Math.max(0, (t / clipDur) * 100));
-                  const active = Math.abs(t - localT) <= 0.05;
-                  return (
-                    <button
-                      key={`${t}_${i}`}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSeek?.(Math.max(0, absStart + t));
-                      }}
-                      style={{ left: `${pct}%` }}
-                      className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 rounded-[1px] border transition-transform hover:scale-125 ${
-                        active
-                          ? "border-white bg-[#3b82f6]"
-                          : "border-[#3b82f6]/80 bg-[#1e3a5f]"
-                      }`}
-                      title={`Jump to ${t.toFixed(2)}s`}
-                    />
-                  );
-                })}
-                <div
-                  style={{ left: `${playheadPct}%` }}
-                  className="pointer-events-none absolute inset-y-0 w-[1.5px] -translate-x-1/2 bg-[#f4f4f5]/80"
-                />
-              </div>
-              <div className="flex items-center justify-between text-[10px] text-[#71717a]">
-                <span>0.0s</span>
-                <span className="mono">{localT.toFixed(2)}s / {clipDur.toFixed(2)}s</span>
-              </div>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11px] text-[#8a8a93]">Keyframe</span>
+              <KeyframeStepper
+                active={hasKfAtPlayhead}
+                hasTrack={morphKfTimes.length > 0}
+                hasPrev={prevKfT !== undefined && Boolean(onSeek)}
+                hasNext={nextKfT !== undefined && Boolean(onSeek)}
+                title={hasKfAtPlayhead ? "Remove Morph keyframe" : "Add Morph keyframe"}
+                onPrev={() => prevKfT !== undefined && onSeek?.(Math.max(0, absStart + prevKfT))}
+                onToggle={() => onTogglePropKeyframe?.(layer.id, "content.morph_progress", displayProgress)}
+                onNext={() => nextKfT !== undefined && onSeek?.(Math.max(0, absStart + nextKfT))}
+              />
             </div>
           )}
         </PanelGroup>

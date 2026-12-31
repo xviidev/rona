@@ -6,11 +6,8 @@ import {
   AlignLeftEdgeIcon,
   AlignRightEdgeIcon,
   AlignTopEdgeIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   FlipHIcon,
   FlipVIcon,
-  KeyframeIcon,
   LinkIcon,
   UndoIcon,
   UnlinkIcon,
@@ -23,6 +20,7 @@ import {
   SegmentedControl,
   SliderWithBadge,
   UnitNumberInput,
+  KeyframeStepper,
 } from "@/components/ui/inspector-controls";
 import { PanelGroup, PanelSection } from "@/components/ui/panel";
 import { PreviewGridCard } from "@/components/ui/preview-card";
@@ -281,43 +279,14 @@ function TransformNumberRow({
           )}
         </div>
         {showKeyframe && (
-          <div className="flex items-center gap-0.5">
-            <IconButton
-              size="sm"
-              disabled={!hasPrevKf}
-              onClick={onPrevKf}
-              title="Previous keyframe"
-              className="h-5 w-4 rounded-[4px]"
-            >
-              <ChevronLeftIcon size={11} strokeWidth={1.8} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              onClick={onToggleKf}
-              title={hasKfAtPlayhead ? "Remove keyframe" : "Add keyframe"}
-              className="h-5 w-5 rounded-[4px]"
-            >
-              <KeyframeIcon
-                
-                size={11}
-                strokeWidth={1.8}
-                className={
-                  hasKfAtPlayhead
-                    ? "text-[#fafafa] [&_path]:fill-current"
-                    : "text-[#71717a]"
-                }
-              />
-            </IconButton>
-            <IconButton
-              size="sm"
-              disabled={!hasNextKf}
-              onClick={onNextKf}
-              title="Next keyframe"
-              className="h-5 w-4 rounded-[4px]"
-            >
-              <ChevronRightIcon size={11} strokeWidth={1.8} />
-            </IconButton>
-          </div>
+          <KeyframeStepper
+            active={hasKfAtPlayhead}
+            hasPrev={hasPrevKf}
+            hasNext={hasNextKf}
+            onPrev={onPrevKf}
+            onToggle={onToggleKf}
+            onNext={onNextKf}
+          />
         )}
       </div>
     </div>

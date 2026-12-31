@@ -5534,6 +5534,20 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             }
             if let Some(morph) = morph {
                 map.insert("shape_morph".to_string(), json!(morph));
+                if let Some(tr) = node.anim.tracks.get(anim_prop::SHAPE_MORPH_PROGRESS) {
+                    let dur = node.timing.duration.unwrap_or(parent_dur).max(0.05);
+                    let mut kfs: Vec<(f64, f32)> = tr
+                        .keyframes
+                        .iter()
+                        .filter_map(|kf| kf.value.as_f32().map(|v| (kf.resolved_time(dur).max(0.0), v)))
+                        .collect();
+                    kfs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let arr: Vec<Value> = kfs
+                        .into_iter()
+                        .map(|(t, v)| json!({ "time": t, "value": v }))
+                        .collect();
+                    map.insert("morph_progress_kfs".to_string(), Value::Array(arr));
+                }
             }
         }
         if let Content::Text(ref doc) = node.content {
